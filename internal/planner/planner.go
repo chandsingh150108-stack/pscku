@@ -9,7 +9,9 @@
 // The planner performs no I/O, network access, cache/state writes, elevation,
 // prompting, or package mutation. Fixed v1 policy applies: provider ambiguity
 // is always reported as a typed error (REQUIRE_EXPLICIT), conflicts are always
-// blocking, and there are no policy-override knobs. HoldPkg is removal-only in
+// blocking, runtime dependency cycles use WARN_AND_ORDER (a canonical
+// planner.cycle.runtime warning plus deterministic ordering), and there are no
+// policy-override knobs. HoldPkg is removal-only in
 // the product contract; it is deliberately not part of this install/dependency
 // resolver or its Options.
 package planner
@@ -30,7 +32,9 @@ type Dependency struct {
 
 // Package is one candidate package from a source. Provides contains entries of
 // the form "name" or "name=version". Depends, Conflicts, and Replaces use the
-// same dependency-style constraint syntax as Dependency.
+// same dependency-style constraint syntax as Dependency. Replaces is carried as
+// input metadata; under v1 it is evaluated only by FULL_UPGRADE/sysupgrade
+// semantics, never to satisfy dependencies or as an ordinary install conflict.
 //
 // There is intentionally no HoldPkg or policy field: HoldPkg is removal-only
 // and never participates in install/dependency candidate resolution.
@@ -62,12 +66,15 @@ type Options struct {
 	SourcePriority func(Package) int
 }
 
-// Plan is the result of a successful resolution. Order is a topological order
-// with dependencies before dependents. Unchanged contains the sorted names of
-// installed packages that already satisfied a request or dependency. Warnings
-// contains deterministic, non-blocking diagnostic strings; skipped installed
-// packages are reported in Unchanged rather than Warnings, and blocking
-// conditions are returned as typed errors with a nil plan.
+// Plan is the result of a successful resolution. Order is a deterministic
+// topological order with dependencies before dependents; packages in a runtime
+// cycle are emitted as one contiguous group sorted by package name and reported
+// with a planner.cycle.runtime warning containing the canonical cycle path.
+// Unchanged contains the sorted names of installed packages that already
+// satisfied a request or dependency. Warnings contains deterministic,
+// non-blocking diagnostic strings; skipped installed packages are reported in
+// Unchanged rather than Warnings, and blocking conditions are returned as typed
+// errors with a nil plan.
 type Plan struct {
 	Order     []Package
 	Unchanged []string
@@ -114,9 +121,12 @@ func (e *MissingDependencyError) Code() string {
 // PackageNotFoundError is an alias for a missing explicit request.
 type PackageNotFoundError = MissingDependencyError
 
-// DependencyCycleError reports a dependency cycle. Path is canonicalized to
-// start at the lexicographically smallest member and closes by repeating the
-// starting package (for example ["a", "b", "a"]).
+// DependencyCycleError describes a dependency cycle path. Path is canonicalized
+// to start at the lexicographically smallest member and closes by repeating the
+// starting package (for example ["a", "b", "a"]). Under fixed v1
+// WARN_AND_ORDER policy runtime cycles are reported in Plan.Warnings rather
+// than returned as errors; this type keeps the canonical planner.cycle.runtime
+// code/path representation available to callers.
 type DependencyCycleError struct {
 	Path []string
 }
@@ -221,11 +231,15 @@ func (e *ConflictError) Error() string {
 type InvalidRequestError struct {
 	Request string
 	Reason  string
+	kind    string
 }
 
 // Code returns the canonical diagnostic code for invalid requests.
 func (e *InvalidRequestError) Code() string {
-	return "planner.request.invalid"
+	if e.kind == "constraint" {
+		return "planner.constraint.invalid"
+	}
+	return "planner.input.invalid_name"
 }
 
 // Error implements error.
@@ -262,6 +276,7 @@ type resolver struct {
 	unchanged      map[string]struct{}
 	warnings       map[string]struct{}
 	installedUsers map[string][]installedUse
+	virtualUsers   map[string]map[string]struct{}
 }
 
 // Resolve computes a deterministic transaction plan.
@@ -278,8 +293,10 @@ type resolver struct {
 // one satisfying provider returns *ProviderAmbiguityError with the ordered
 // candidate list (fixed REQUIRE_EXPLICIT policy). Already-installed packages
 // that satisfy a request or dependency are skipped and reported in Plan.Unchanged.
-// Blocking conditions (missing dependencies, conflicts, dependency cycles, and
-// provider ambiguity) return typed errors and a nil plan.
+// Runtime dependency cycles follow fixed v1 WARN_AND_ORDER: deterministic
+// ordering is returned with a planner.cycle.runtime warning containing the
+// canonical cycle path. Blocking conditions (missing dependencies, conflicts,
+// and provider ambiguity) return typed errors and a nil plan.
 func Resolve(requests []string, available []Package, installed map[string]string, opts Options) (*Plan, error) {
 	r := &resolver{
 		opts:           opts,
@@ -292,6 +309,7 @@ func Resolve(requests []string, available []Package, installed map[string]string
 		unchanged:      make(map[string]struct{}),
 		warnings:       make(map[string]struct{}),
 		installedUsers: make(map[string][]installedUse),
+		virtualUsers:   make(map[string]map[string]struct{}),
 	}
 	if r.compare == nil {
 		r.compare = DefaultCompare
@@ -316,10 +334,9 @@ func Resolve(requests []string, available []Package, installed map[string]string
 	if err := r.checkConflicts(); err != nil {
 		return nil, err
 	}
-	if err := r.checkCycles(); err != nil {
-		return nil, err
-	}
-	order, err := r.topologicalOrder()
+	comps := r.stronglyConnectedComponents(sortedPackageNames(r.selected))
+	r.recordCycleWarnings(comps)
+	order, err := r.orderComponents(comps)
 	if err != nil {
 		return nil, err
 	}
@@ -333,15 +350,15 @@ func Resolve(requests []string, available []Package, installed map[string]string
 
 func parseRequest(raw string) (Dependency, error) {
 	if raw == "" {
-		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "empty request"}
+		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "empty request", kind: "name"}
 	}
 	for i := 0; i < len(raw); i++ {
 		b := raw[i]
 		if b <= 0x20 || b == 0x7f {
 			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-				return Dependency{}, &InvalidRequestError{Request: raw, Reason: "whitespace is not allowed inside a request"}
+				return Dependency{}, &InvalidRequestError{Request: raw, Reason: "whitespace is not allowed inside a request", kind: "name"}
 			}
-			return Dependency{}, &InvalidRequestError{Request: raw, Reason: "control characters are not allowed in a request"}
+			return Dependency{}, &InvalidRequestError{Request: raw, Reason: "control characters are not allowed in a request", kind: "name"}
 		}
 	}
 
@@ -368,7 +385,7 @@ func parseRequest(raw string) (Dependency, error) {
 	if opPos < 0 {
 		name := raw
 		if err := validatePackageName(name); err != nil {
-			return Dependency{}, &InvalidRequestError{Request: raw, Reason: err.Error()}
+			return Dependency{}, &InvalidRequestError{Request: raw, Reason: err.Error(), kind: "name"}
 		}
 		return Dependency{Name: name}, nil
 	}
@@ -376,19 +393,19 @@ func parseRequest(raw string) (Dependency, error) {
 	name := raw[:opPos]
 	constraint := raw[opPos:]
 	if err := validatePackageName(name); err != nil {
-		return Dependency{}, &InvalidRequestError{Request: raw, Reason: err.Error()}
+		return Dependency{}, &InvalidRequestError{Request: raw, Reason: err.Error(), kind: "name"}
 	}
 	bound := constraint[len(op):]
 	if bound == "" {
-		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "missing constraint version"}
+		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "missing constraint version", kind: "constraint"}
 	}
 	if strings.ContainsAny(bound, "<>=") {
-		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "constraint contains multiple operators"}
+		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "constraint contains multiple operators", kind: "constraint"}
 	}
 	for i := 0; i < len(bound); i++ {
 		b := bound[i]
 		if b <= 0x20 || b >= 0x7f {
-			return Dependency{}, &InvalidRequestError{Request: raw, Reason: "constraint contains invalid characters"}
+			return Dependency{}, &InvalidRequestError{Request: raw, Reason: "constraint contains invalid characters", kind: "constraint"}
 		}
 	}
 	return Dependency{Name: name, Constraint: constraint}, nil
@@ -468,7 +485,8 @@ func (r *resolver) addWarning(warning string) {
 
 func (r *resolver) resolveRequest(dep Dependency) error {
 	// A package selected earlier may already satisfy this request.
-	if r.findSelectedSatisfier(dep) != "" {
+	if satisfier := r.findSelectedSatisfier(dep); satisfier != "" {
+		r.noteVirtualUse(dep.Name, satisfier)
 		return nil
 	}
 	if _, changing := r.selected[dep.Name]; changing {
@@ -482,6 +500,7 @@ func (r *resolver) resolveRequest(dep Dependency) error {
 	if err != nil {
 		return err
 	}
+	r.noteVirtualUse(dep.Name, pkg.Name)
 	return r.addAndResolve(pkg, nil)
 }
 
@@ -546,6 +565,7 @@ func (r *resolver) recordMetadataWarnings(pkg Package) {
 
 func (r *resolver) resolveDependency(dep Dependency, requester string, chain []string) error {
 	if satisfier := r.findSelectedSatisfier(dep); satisfier != "" {
+		r.noteVirtualUse(dep.Name, satisfier)
 		r.addEdge(satisfier, requester)
 		return nil
 	}
@@ -564,8 +584,28 @@ func (r *resolver) resolveDependency(dep Dependency, requester string, chain []s
 	if err != nil {
 		return err
 	}
+	r.noteVirtualUse(dep.Name, pkg.Name)
 	r.addEdge(pkg.Name, requester)
 	return r.addAndResolve(pkg, chain)
+}
+
+// noteVirtualUse records when a dependency or request name is satisfied by a
+// package with a different literal name (a virtual provider). Multiple distinct
+// providers for constraints sharing one virtual name are permitted per
+// libalpm semantics but emit an informational warning.
+func (r *resolver) noteVirtualUse(depName, providerName string) {
+	if depName == "" || providerName == "" || depName == providerName {
+		return
+	}
+	providers := r.virtualUsers[depName]
+	if providers == nil {
+		providers = make(map[string]struct{})
+		r.virtualUsers[depName] = providers
+	}
+	providers[providerName] = struct{}{}
+	if len(providers) > 1 {
+		r.addWarning("planner.dependency.split_virtual_constraints: " + depName)
+	}
 }
 
 func (r *resolver) installedSatisfies(dep Dependency) bool {
@@ -826,61 +866,137 @@ func (r *resolver) firstConflict(owner, other Package) (Dependency, bool) {
 	return Dependency{}, false
 }
 
-func (r *resolver) checkCycles() error {
-	names := sortedPackageNames(r.selected)
-	color := make(map[string]int, len(names)) // 0 unvisited, 1 active, 2 done
-	index := make(map[string]int, len(names))
+// stronglyConnectedComponents computes deterministic Tarjan SCCs over names
+// sorted by raw package-name bytes, with adjacency lists sorted. Components and
+// their members are returned sorted so downstream warnings/ordering are
+// independent of map iteration order.
+func (r *resolver) stronglyConnectedComponents(names []string) [][]string {
+	index := 0
+	indices := make(map[string]int, len(names))
+	lowlink := make(map[string]int, len(names))
+	onStack := make(map[string]bool, len(names))
 	stack := make([]string, 0, len(names))
+	comps := make([][]string, 0, len(names))
 
-	var visit func(name string) ([]string, bool)
-	visit = func(name string) ([]string, bool) {
-		color[name] = 1
-		index[name] = len(stack)
+	var strongConnect func(name string)
+	strongConnect = func(name string) {
+		indices[name] = index
+		lowlink[name] = index
+		index++
 		stack = append(stack, name)
+		onStack[name] = true
 
 		for _, next := range r.sortedPrerequisites(name) {
-			switch color[next] {
-			case 0:
-				if cycle, ok := visit(next); ok {
-					return cycle, true
+			if _, seen := indices[next]; !seen {
+				strongConnect(next)
+				if lowlink[next] < lowlink[name] {
+					lowlink[name] = lowlink[next]
 				}
-			case 1:
-				start := index[next]
-				cycle := append([]string(nil), stack[start:]...)
-				// Rotate so the lexicographically smallest member is first.
-				minIndex := 0
-				for i := 1; i < len(cycle); i++ {
-					if cycle[i] < cycle[minIndex] {
-						minIndex = i
-					}
-				}
-				rotated := append([]string(nil), cycle[minIndex:]...)
-				rotated = append(rotated, cycle[:minIndex]...)
-				path := append(rotated, rotated[0])
-				return path, true
+			} else if onStack[next] && indices[next] < lowlink[name] {
+				lowlink[name] = indices[next]
 			}
 		}
 
-		stack = stack[:len(stack)-1]
-		delete(index, name)
-		color[name] = 2
-		return nil, false
+		if lowlink[name] == indices[name] {
+			comp := make([]string, 0, 1)
+			for {
+				last := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				onStack[last] = false
+				comp = append(comp, last)
+				if last == name {
+					break
+				}
+			}
+			sort.Strings(comp)
+			comps = append(comps, comp)
+		}
 	}
 
 	for _, name := range names {
-		if color[name] != 0 {
-			continue
-		}
-		if cycle, ok := visit(name); ok {
-			return &DependencyCycleError{Path: cycle}
+		if _, seen := indices[name]; !seen {
+			strongConnect(name)
 		}
 	}
-	return nil
+	sort.Slice(comps, func(i, j int) bool {
+		return comps[i][0] < comps[j][0]
+	})
+	return comps
+}
+
+// recordCycleWarnings emits one canonical planner.cycle.runtime warning per
+// cyclic SCC. Runtime cycles are warning-only under fixed v1 WARN_AND_ORDER.
+func (r *resolver) recordCycleWarnings(comps [][]string) {
+	for _, comp := range comps {
+		if !r.isCyclicComponent(comp) {
+			continue
+		}
+		path := r.canonicalCyclePath(comp)
+		cycle := &DependencyCycleError{Path: path}
+		r.addWarning(cycle.Code() + ": " + strings.Join(path, " -> "))
+	}
+}
+
+func (r *resolver) isCyclicComponent(comp []string) bool {
+	if len(comp) > 1 {
+		return true
+	}
+	if len(comp) == 0 {
+		return false
+	}
+	name := comp[0]
+	_, selfLoop := r.prereqs[name][name]
+	return selfLoop
+}
+
+// canonicalCyclePath builds a deterministic cycle path within comp: start at
+// the lexicographically smallest member, follow the smallest next-node key, and
+// close by repeating the start node.
+func (r *resolver) canonicalCyclePath(comp []string) []string {
+	inComp := make(map[string]bool, len(comp))
+	for _, name := range comp {
+		inComp[name] = true
+	}
+	start := comp[0]
+
+	for _, next := range r.sortedPrerequisites(start) {
+		if next == start {
+			return []string{start, start}
+		}
+	}
+
+	path := []string{start}
+	visited := map[string]bool{start: true}
+	var seek func(current string) bool
+	seek = func(current string) bool {
+		for _, next := range r.sortedPrerequisites(current) {
+			if !inComp[next] {
+				continue
+			}
+			if next == start {
+				path = append(path, start)
+				return true
+			}
+			if visited[next] {
+				continue
+			}
+			visited[next] = true
+			path = append(path, next)
+			if seek(next) {
+				return true
+			}
+			path = path[:len(path)-1]
+			delete(visited, next)
+		}
+		return false
+	}
+	if !seek(start) {
+		return []string{start, start}
+	}
+	return path
 }
 
 // sortedPrerequisites returns the selected packages that name depends on.
-// Edges are stored as prerequisite -> dependent, so for cycle traversal we
-// need the reverse view (dependent -> prerequisite).
 func (r *resolver) sortedPrerequisites(name string) []string {
 	prereqs := r.prereqs[name]
 	if len(prereqs) == 0 {
@@ -894,49 +1010,73 @@ func (r *resolver) sortedPrerequisites(name string) []string {
 	return result
 }
 
-func (r *resolver) topologicalOrder() ([]Package, error) {
-	names := sortedPackageNames(r.selected)
-	indegree := make(map[string]int, len(names))
-	dependents := make(map[string][]string, len(names))
-	for _, name := range names {
-		indegree[name] = 0
-	}
-	for _, dependent := range names {
-		for prerequisite := range r.prereqs[dependent] {
-			indegree[dependent]++
-			dependents[prerequisite] = append(dependents[prerequisite], dependent)
+// orderComponents returns a deterministic topological order over the SCC
+// condensation DAG: dependencies precede dependents, and members of a runtime
+// cycle are emitted contiguously sorted by package name.
+func (r *resolver) orderComponents(comps [][]string) ([]Package, error) {
+	total := 0
+	compOf := make(map[string]int, len(r.selected))
+	for i, comp := range comps {
+		total += len(comp)
+		for _, name := range comp {
+			compOf[name] = i
 		}
 	}
-	for name := range dependents {
-		sort.Strings(dependents[name])
+	if total == 0 {
+		return nil, nil
 	}
 
-	ready := make([]string, 0, len(names))
-	for _, name := range names {
-		if indegree[name] == 0 {
-			ready = append(ready, name)
+	indegree := make([]int, len(comps))
+	compDependents := make([]map[int]struct{}, len(comps))
+	for dependent, prereqs := range r.prereqs {
+		cd := compOf[dependent]
+		for prereq := range prereqs {
+			cp := compOf[prereq]
+			if cp == cd {
+				continue
+			}
+			if compDependents[cp] == nil {
+				compDependents[cp] = make(map[int]struct{})
+			}
+			if _, exists := compDependents[cp][cd]; exists {
+				continue
+			}
+			compDependents[cp][cd] = struct{}{}
+			indegree[cd]++
 		}
 	}
-	sort.Strings(ready)
 
-	order := make([]Package, 0, len(names))
+	sortReady := func(ready []int) {
+		sort.Slice(ready, func(i, j int) bool {
+			return comps[ready[i]][0] < comps[ready[j]][0]
+		})
+	}
+	ready := make([]int, 0, len(comps))
+	for i := range comps {
+		if indegree[i] == 0 {
+			ready = append(ready, i)
+		}
+	}
+	sortReady(ready)
+
+	order := make([]Package, 0, total)
 	for len(ready) > 0 {
-		name := ready[0]
+		compID := ready[0]
 		ready = ready[1:]
-		order = append(order, r.selected[name])
-
-		for _, dependent := range dependents[name] {
-			indegree[dependent]--
-			if indegree[dependent] == 0 {
-				ready = append(ready, dependent)
-				sort.Strings(ready)
+		for _, name := range comps[compID] {
+			order = append(order, r.selected[name])
+		}
+		for dependentID := range compDependents[compID] {
+			indegree[dependentID]--
+			if indegree[dependentID] == 0 {
+				ready = append(ready, dependentID)
 			}
 		}
+		sortReady(ready)
 	}
 
-	if len(order) != len(names) {
-		// checkCycles should have caught this; keep the invariant explicit.
-		return nil, &DependencyCycleError{Path: []string{}}
+	if len(order) != total {
+		return nil, fmt.Errorf("planner: internal invariant: component ordering incomplete (%d of %d packages)", len(order), total)
 	}
 	return order, nil
 }

@@ -158,6 +158,36 @@ func TestResolveScenarios(t *testing.T) {
 			},
 		},
 		{
+			name:     "exact version constraint selects matching candidate",
+			requests: []string{"foo=2.0"},
+			available: []Package{
+				{Name: "foo", Version: "1.0", Source: "core"},
+				{Name: "foo", Version: "2.0", Source: "core"},
+				{Name: "foo", Version: "3.0", Source: "core"},
+			},
+			opts:      opts,
+			wantOrder: []string{"foo"},
+			check: func(t *testing.T, plan *Plan, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got := plan.Order[0].Version; got != "2.0" {
+					t.Fatalf("selected version = %q, want 2.0", got)
+				}
+			},
+		},
+		{
+			name:     "conflict matches virtual provider",
+			requests: []string{"a", "b"},
+			available: []Package{
+				{Name: "a", Version: "1.0", Source: "core", Conflicts: []Dependency{{Name: "virt"}}},
+				{Name: "b", Version: "1.0", Source: "core", Provides: []string{"virt=1.0"}},
+			},
+			opts:        opts,
+			wantErrKind: "conflict-inner",
+		},
+		{
 			name:     "source priority beats version",
 			requests: []string{"foo"},
 			available: []Package{
@@ -278,16 +308,33 @@ func TestResolveScenarios(t *testing.T) {
 			},
 			opts:        opts,
 			wantErrKind: "missing",
+			check: func(t *testing.T, plan *Plan, err error) {
+				t.Helper()
+				var missing *MissingDependencyError
+				if !errors.As(err, &missing) {
+					t.Fatalf("error = %T, want *MissingDependencyError", err)
+				}
+				if missing.RequiredBy != "app" || missing.Dependent != "app" {
+					t.Fatalf("missing requester = %q/%q, want app", missing.RequiredBy, missing.Dependent)
+				}
+				if missing.Name != "missing" || missing.Constraint != ">=2.0" {
+					t.Fatalf("missing dependency = %q %q, want missing >=2.0", missing.Name, missing.Constraint)
+				}
+				if !reflect.DeepEqual(missing.Chain, []string{"app"}) {
+					t.Fatalf("missing chain = %v, want [app]", missing.Chain)
+				}
+			},
 		},
 		{
-			name:     "dependency cycle",
+			name:     "dependency cycle warns with path and deterministic group order",
 			requests: []string{"b"},
 			available: []Package{
 				{Name: "a", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "b"}}},
 				{Name: "b", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "a"}}},
 			},
-			opts:        opts,
-			wantErrKind: "cycle",
+			opts:         opts,
+			wantOrder:    []string{"a", "b"},
+			wantWarnings: []string{"planner.cycle.runtime: a -> b -> a"},
 		},
 		{
 			name:     "deterministic topological order independent of request order",
@@ -481,6 +528,131 @@ func TestResolveProviderAmbiguityDeterministicAcrossAvailableOrder(t *testing.T)
 	}
 }
 
+func TestResolveRuntimeCyclesWarnAndOrderDeterministically(t *testing.T) {
+	t.Parallel()
+
+	opts := Options{Compare: testCompare, Satisfies: testSatisfies}
+
+	tests := []struct {
+		name         string
+		requests     []string
+		available    []Package
+		wantOrder    []string
+		wantWarnings []string
+	}{
+		{
+			name:     "three-node cycle path starts at smallest name",
+			requests: []string{"a"},
+			available: []Package{
+				{Name: "a", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "b"}}},
+				{Name: "b", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "c"}}},
+				{Name: "c", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "a"}}},
+			},
+			wantOrder:    []string{"a", "b", "c"},
+			wantWarnings: []string{"planner.cycle.runtime: a -> b -> c -> a"},
+		},
+		{
+			name:     "cycle group precedes external dependents",
+			requests: []string{"x", "y"},
+			available: []Package{
+				{Name: "x", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "a"}}},
+				{Name: "y", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "b"}}},
+				{Name: "a", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "b"}}},
+				{Name: "b", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "a"}}},
+			},
+			wantOrder:    []string{"a", "b", "x", "y"},
+			wantWarnings: []string{"planner.cycle.runtime: a -> b -> a"},
+		},
+		{
+			name:     "self dependency cycle",
+			requests: []string{"a"},
+			available: []Package{
+				{Name: "a", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "a"}}},
+			},
+			wantOrder:    []string{"a"},
+			wantWarnings: []string{"planner.cycle.runtime: a -> a"},
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			plan, err := Resolve(tc.requests, tc.available, nil, opts)
+			if err != nil {
+				t.Fatalf("Resolve() unexpected error: %v", err)
+			}
+			if got := packageNames(plan.Order); !reflect.DeepEqual(got, tc.wantOrder) {
+				t.Fatalf("Order = %v, want %v", got, tc.wantOrder)
+			}
+			if !reflect.DeepEqual(plan.Warnings, tc.wantWarnings) {
+				t.Fatalf("Warnings = %v, want %v", plan.Warnings, tc.wantWarnings)
+			}
+			if len(plan.Unchanged) != 0 {
+				t.Fatalf("Unchanged = %v, want empty", plan.Unchanged)
+			}
+		})
+	}
+}
+
+func TestResolveSplitVirtualConstraintWarning(t *testing.T) {
+	t.Parallel()
+
+	plan, err := Resolve(
+		[]string{"app1", "app2"},
+		[]Package{
+			{Name: "app1", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "virt", Constraint: ">=3"}}},
+			{Name: "app2", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "virt", Constraint: "<=2"}}},
+			{Name: "p1", Version: "1.0", Source: "core", Provides: []string{"virt=3"}},
+			{Name: "p2", Version: "1.0", Source: "core", Provides: []string{"virt=2"}},
+		},
+		nil,
+		Options{Compare: testCompare, Satisfies: testSatisfies},
+	)
+	if err != nil {
+		t.Fatalf("Resolve() unexpected error: %v", err)
+	}
+	if got := packageNames(plan.Order); !reflect.DeepEqual(got, []string{"p1", "app1", "p2", "app2"}) {
+		t.Fatalf("Order = %v, want [p1 app1 p2 app2]", got)
+	}
+	wantWarnings := []string{"planner.dependency.split_virtual_constraints: virt"}
+	if !reflect.DeepEqual(plan.Warnings, wantWarnings) {
+		t.Fatalf("Warnings = %v, want %v", plan.Warnings, wantWarnings)
+	}
+}
+
+func TestInvalidRequestCanonicalCodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		request  string
+		wantCode string
+	}{
+		{request: "foo bar", wantCode: "planner.input.invalid_name"},
+		{request: "-foo", wantCode: "planner.input.invalid_name"},
+		{request: "foo>=", wantCode: "planner.constraint.invalid"},
+		{request: "foo>=1<2", wantCode: "planner.constraint.invalid"},
+		{request: "foo=1=2", wantCode: "planner.constraint.invalid"},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.request, func(t *testing.T) {
+			t.Parallel()
+			plan, err := Resolve([]string{tc.request}, nil, nil, Options{})
+			if err == nil || plan != nil {
+				t.Fatalf("Resolve(%q) = (%#v, %v), want nil plan and error", tc.request, plan, err)
+			}
+			var invalid *InvalidRequestError
+			if !errors.As(err, &invalid) {
+				t.Fatalf("Resolve(%q) error = %T, want *InvalidRequestError", tc.request, err)
+			}
+			if got := invalid.Code(); got != tc.wantCode {
+				t.Fatalf("Resolve(%q) Code() = %q, want %q", tc.request, got, tc.wantCode)
+			}
+		})
+	}
+}
+
 func TestResolveInvalidRequest(t *testing.T) {
 	t.Parallel()
 
@@ -570,20 +742,6 @@ func assertErrorKind(t *testing.T, err error, kind string) {
 		}
 		if missing.Code() != "planner.package.not_found" {
 			t.Fatalf("Code() = %q, want planner.package.not_found", missing.Code())
-		}
-	case "cycle":
-		var cycle *DependencyCycleError
-		if !errors.As(err, &cycle) {
-			t.Fatalf("error = %T (%v), want *DependencyCycleError", err, err)
-		}
-		if want := []string{"a", "b", "a"}; !reflect.DeepEqual(cycle.Path, want) {
-			t.Fatalf("cycle path = %v, want %v", cycle.Path, want)
-		}
-		if !strings.Contains(err.Error(), "a -> b -> a") {
-			t.Fatalf("cycle error = %q, want path text", err.Error())
-		}
-		if cycle.Code() != "planner.cycle.runtime" {
-			t.Fatalf("Code() = %q, want planner.cycle.runtime", cycle.Code())
 		}
 	case "ambiguous":
 		var ambiguous *ProviderAmbiguityError
