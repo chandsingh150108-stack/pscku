@@ -113,7 +113,7 @@ func scanUnresolvedState(p paths.Paths) ([]unresolvedInfo, error) {
 		cpInfo, lerr := os.Lstat(cpPath)
 		if lerr != nil {
 			if os.IsNotExist(lerr) {
-				continue
+				return nil, fmt.Errorf("operation or repair state is missing checkpoint.json")
 			}
 			return nil, lerr
 		}
@@ -128,19 +128,39 @@ func scanUnresolvedState(p paths.Paths) ([]unresolvedInfo, error) {
 			return nil, rerr
 		}
 		var cp struct {
+			Schema         string `json:"schema"`
+			SchemaVersion  int    `json:"schema_version"`
 			State          string `json:"state"`
 			Classification string `json:"classification"`
+			Unresolved     *bool  `json:"unresolved"`
 		}
 		if uerr := json.Unmarshal(data, &cp); uerr != nil {
 			return nil, uerr
 		}
-		if cp.State == "partial" || cp.State == "unknown_needs_review" ||
-			cp.Classification == "partial" || cp.Classification == "unknown_needs_review" {
+		if cp.Schema != "pscku.operation.checkpoint.v1" {
+			return nil, fmt.Errorf("operation checkpoint has unexpected schema %q", cp.Schema)
+		}
+		if cp.Unresolved != nil {
+			// Repair checkpoint format: authoritative unresolved flag.
+			if *cp.Unresolved {
+				cls := cp.Classification
+				if cls == "" {
+					cls = "UNKNOWN_NEEDS_REVIEW"
+				}
+				out = append(out, unresolvedInfo{ID: name, Classification: cls})
+			}
+			continue
+		}
+		switch cp.State {
+		case "partial", "unknown_needs_review":
 			cls := cp.Classification
 			if cls == "" {
 				cls = cp.State
 			}
 			out = append(out, unresolvedInfo{ID: name, Classification: cls})
+		case "intent", "submitting", "succeeded_verified", "no_change_verified", "acknowledged", "resolved":
+		default:
+			return nil, fmt.Errorf("operation checkpoint has missing or invalid state %q", cp.State)
 		}
 	}
 	return out, nil
@@ -164,8 +184,8 @@ func (a *App) readUnresolvedOperations(inv *invocation) ([]plannerbridge.Unresol
 func (a *App) doctorConfigSummary(inv *invocation) doctor.ConfigSummary {
 	p := inv.p
 	pathsSummary := doctor.Paths{
-		StateRoot:    p.StateRoot,
-		CacheRoot:    p.CacheRoot,
+		StateRoot:    p.StateV1Dir,
+		CacheRoot:    p.CacheDir,
 		ConfigRoot:   p.ConfigDir,
 		RegistryFile: p.SourcesRegistry,
 	}
@@ -238,10 +258,11 @@ func (a *App) doctorRegistrySummary(inv *invocation) (doctor.RegistrySummary, er
 
 func (a *App) doctorStateSummary(inv *invocation) (doctor.StateSummary, error) {
 	sum := doctor.StateSummary{Exists: false}
-	if !inv.p.StateAvailable || inv.p.StateRoot == "" {
+	stateRoot := inv.p.StateV1Dir
+	if !inv.p.StateAvailable || stateRoot == "" {
 		return sum, nil
 	}
-	info, err := os.Lstat(inv.p.StateRoot)
+	info, err := os.Lstat(stateRoot)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return sum, nil
@@ -304,7 +325,10 @@ func (a *App) cmdDoctor(ctx context.Context, inv *invocation, operands []string)
 	}
 }
 
-func (a *App) cmdRepair(ctx context.Context, inv *invocation) outcome {
+func (a *App) cmdRepair(ctx context.Context, inv *invocation, operands []string) outcome {
+	if fail := requireNoOperands("repair", operands); fail != nil {
+		return outcome{fail: fail}
+	}
 	if err := inv.p.RequireState(); err != nil {
 		return outcome{fail: mapError(err)}
 	}

@@ -1204,8 +1204,12 @@ func CompareVersions(a, b string) int {
 	return ver.Compare(a, b)
 }
 
-// SatisfiesConstraint checks a version constraint using internal/version.
+// SatisfiesConstraint checks a version constraint using internal/version. An
+// empty constraint matches any non-empty version (unversioned relation).
 func SatisfiesConstraint(versionValue, constraint string) bool {
+	if strings.TrimSpace(constraint) == "" {
+		return versionValue != ""
+	}
 	_, _, err := ver.ParseConstraint(constraint)
 	if err != nil {
 		return false
@@ -1392,6 +1396,11 @@ func RequestDigest(req Request) (string, error) {
 	return hashBytes(b), nil
 }
 
+// canonicalRequest hashes only semantic plan identity (operation, targets,
+// and source-offline semantics). Invocation controls such as dry-run,
+// non-interactive, and consent-confirmed flags are deliberately excluded so a
+// digest previewed with --dry-run stays valid for the real mutation of the
+// same resolved plan.
 func canonicalRequest(req Request) any {
 	schema := req.Schema
 	if schema == "" {
@@ -1411,21 +1420,15 @@ func canonicalRequest(req Request) any {
 		})
 	}
 	return struct {
-		Schema           string       `json:"schema"`
-		Operation        Operation    `json:"operation"`
-		Targets          []TargetSpec `json:"targets"`
-		DryRun           bool         `json:"dry_run"`
-		Offline          bool         `json:"offline"`
-		NonInteractive   bool         `json:"non_interactive"`
-		ConsentConfirmed bool         `json:"consent_confirmed"`
+		Schema    string       `json:"schema"`
+		Operation Operation    `json:"operation"`
+		Targets   []TargetSpec `json:"targets"`
+		Offline   bool         `json:"offline"`
 	}{
-		Schema:           schema,
-		Operation:        req.Operation,
-		Targets:          targets,
-		DryRun:           req.DryRun,
-		Offline:          req.Offline,
-		NonInteractive:   req.NonInteractive,
-		ConsentConfirmed: req.ConsentConfirmed,
+		Schema:    schema,
+		Operation: req.Operation,
+		Targets:   targets,
+		Offline:   req.Offline,
 	}
 }
 
@@ -1803,10 +1806,13 @@ type Plan struct {
 }
 
 // CanonicalPlanBytes returns the canonical JSON encoding of the semantic plan
-// excluding the plan_digest field itself.
+// excluding the plan_digest field itself and invocation-only authorization
+// state. Authorization is re-evaluated for the live request and must not make
+// a dry-run preview digest differ from the real mutation it previews.
 func CanonicalPlanBytes(plan Plan) ([]byte, error) {
 	copyPlan := plan
 	copyPlan.PlanDigest = ""
+	copyPlan.AuthorizesHostMutation = false
 	return json.Marshal(copyPlan)
 }
 

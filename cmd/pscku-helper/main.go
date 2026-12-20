@@ -26,6 +26,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"pscku/internal/elevation"
 	"pscku/internal/helperproto"
@@ -175,14 +176,16 @@ func (f RunnerFunc) Run(cmd Command) (Result, error) {
 // Dependencies are the injectable seams used by Run. Production main supplies
 // real euid, ExecRunner, the fixed FileAuditSink, os.Stdin/os.Stderr, and
 // time.Now. Nil seams fail closed: nil Euid is treated as non-root, nil Audit
-// prevents any spawn, and nil Runner reports a spawn failure.
+// prevents any spawn, nil CheckTTY rejects unattended invocation, and nil
+// Runner reports a spawn failure.
 type Dependencies struct {
-	Euid   func() int
-	Runner Runner
-	Audit  AuditSink
-	Stdin  io.Reader
-	Stderr io.Writer
-	Now    func() time.Time
+	Euid     func() int
+	Runner   Runner
+	Audit    AuditSink
+	Stdin    io.Reader
+	Stderr   io.Writer
+	Now      func() time.Time
+	CheckTTY func() bool
 }
 
 // ExecRunner is the production Runner. It uses os/exec directly (never a
@@ -246,10 +249,24 @@ func productionDependencies() Dependencies {
 			FileName:    AuditFileName,
 			ExpectedUID: 0,
 		},
-		Stdin:  os.Stdin,
-		Stderr: os.Stderr,
-		Now:    time.Now,
+		Stdin:    os.Stdin,
+		Stderr:   os.Stderr,
+		Now:      time.Now,
+		CheckTTY: productionTTYCheck,
 	}
+}
+
+// productionTTYCheck requires both stdin and stderr to be interactive
+// terminals. The helper is the authoritative privileged boundary and must not
+// rely solely on the unprivileged caller to preserve pacman prompts.
+func productionTTYCheck() bool {
+	return isTerminalFD(os.Stdin.Fd()) && isTerminalFD(os.Stderr.Fd())
+}
+
+func isTerminalFD(fd uintptr) bool {
+	var termios syscall.Termios
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, uintptr(syscall.TCGETS), uintptr(unsafe.Pointer(&termios)))
+	return errno == 0
 }
 
 func main() {
@@ -293,6 +310,12 @@ func Run(args []string, deps Dependencies) int {
 		recordDenied(deps.Audit, now(), reasonMappingFailed, code)
 		writeBoundedError(stderr, rejectionLine(reasonMappingFailed))
 		return ExitProtocolError
+	}
+
+	if deps.CheckTTY == nil || !deps.CheckTTY() {
+		recordDenied(deps.Audit, now(), "unattended_unsupported", "policy.unattended_unsupported")
+		writeBoundedError(stderr, rejectionLine("unattended_unsupported"))
+		return ExitRejected
 	}
 
 	cmd := Command{

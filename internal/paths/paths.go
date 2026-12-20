@@ -719,6 +719,9 @@ func EnsurePrivateDirForUID(path string, uid int) error {
 			if err := checkDirComponent(cur, info); err != nil {
 				return err
 			}
+			if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+				return fmt.Errorf("%w: existing directory %q has group/world write permissions", ErrNotPrivate, cur)
+			}
 			continue
 		}
 		if !errors.Is(err, os.ErrNotExist) {

@@ -690,12 +690,31 @@ func sanitizeJSONValue(v any, diagnostic bool) any {
 				limit = MaxDiagnosticCodeRunes
 			}
 			cleanKey := sanitizeString(key, false, false, false, limit)
+			if sensitiveJSONKey(cleanKey) {
+				out[cleanKey] = "[REDACTED]"
+				continue
+			}
 			out[cleanKey] = sanitizeJSONValue(item, diagnostic)
 		}
 		return out
 	default:
 		return v
 	}
+}
+
+func sensitiveJSONKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	k = strings.ReplaceAll(k, "-", "_")
+	for _, frag := range []string{
+		"password", "passwd", "passphrase", "secret", "token", "api_key",
+		"apikey", "access_key", "private_key", "privatekey", "credential",
+		"authorization", "cookie", "askpass", "client_secret", "session_id",
+	} {
+		if strings.Contains(k, frag) {
+			return true
+		}
+	}
+	return false
 }
 
 // Redact removes common secret forms from s without needing external state.
@@ -707,6 +726,8 @@ func Redact(s string) string {
 		return s
 	}
 	s = privateKeyPattern.ReplaceAllString(s, "[REDACTED PRIVATE KEY]")
+	s = jsonKVPattern.ReplaceAllString(s, `${1}"[REDACTED]"`)
+	s = flagSpacePattern.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = authHeaderPattern.ReplaceAllStringFunc(s, func(match string) string {
 		groups := authHeaderPattern.FindStringSubmatch(match)
 		if len(groups) >= 3 {
@@ -733,7 +754,9 @@ func Redact(s string) string {
 }
 
 var (
-	privateKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	privateKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	jsonKVPattern     = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|session[_-]?id)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
+	flagSpacePattern  = regexp.MustCompile(`(?i)(--?(?:password|passwd|passphrase|token|secret|api-key|apikey|askpass)(?:=|\s+))("[^"]*"|'[^']*'|[^\s,;]+)`)
 	authHeaderPattern = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)(\s*[:=]\s*)[^\r\n]+`)
 	urlTokenPattern   = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]+`)
 	authSchemePattern = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]{6,}`)

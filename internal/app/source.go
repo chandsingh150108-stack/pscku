@@ -230,14 +230,17 @@ func (a *App) cmdSourceRemove(ctx context.Context, inv *invocation, operands []s
 	if err := a.recordSourceRemoveConsent(inv, id); err != nil {
 		return outcome{fail: mapError(err)}
 	}
+	// Commit the registry removal before deleting rollback/keyring state so a
+	// failed registry write never leaves the source configured without its
+	// recovery memory.
+	if err := store.Remove(id); err != nil {
+		return outcome{fail: mapError(err)}
+	}
 	if err := removeOwnedPath(statePath); err != nil {
 		return outcome{fail: newFailure(errs.CodeIOError, "failed to remove pscku-owned source state", "inspect the pscku state directory before retrying", map[string]any{"id": id}, errs.ExitRuntime)}
 	}
 	if err := removeOwnedPath(keyDir); err != nil {
 		return outcome{fail: newFailure(errs.CodeIOError, "failed to remove managed source keyring", "inspect the pscku state directory before retrying", map[string]any{"id": id}, errs.ExitRuntime)}
-	}
-	if err := store.Remove(id); err != nil {
-		return outcome{fail: mapError(err)}
 	}
 	data := sourceRemovedData{}
 	data.Removed.ID = id

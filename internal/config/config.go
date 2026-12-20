@@ -550,11 +550,10 @@ func LoadFiles(opts Options, deps Deps) (*Loaded, error) {
 	var roots []rootDesc
 	switch {
 	case opts.ConfigPath != "":
-		if opts.ConfigPath == "-" {
+		if !validExplicitConfigPath(opts.ConfigPath) {
 			return nil, &Error{
 				Code:    CodeUnreadable,
-				Message: "configuration path '-' is not allowed; standard input is not a config source",
-				File:    opts.ConfigPath,
+				Message: "configuration path is not a usable non-URI path within 4096 bytes",
 				Path:    "/",
 			}
 		}
@@ -563,11 +562,10 @@ func LoadFiles(opts Options, deps Deps) (*Loaded, error) {
 		loaded.configPath = opts.ConfigPath
 	default:
 		if v, ok := d.LookupEnv("PSCKU_CONFIG"); ok && v != "" {
-			if v == "-" {
+			if !validExplicitConfigPath(v) {
 				return nil, &Error{
 					Code:    CodeUnreadable,
-					Message: "configuration path '-' is not allowed; standard input is not a config source",
-					File:    v,
+					Message: "PSCKU_CONFIG is not a usable non-URI path within 4096 bytes",
 					Path:    "/",
 					Source:  "environment PSCKU_CONFIG",
 				}
@@ -624,13 +622,40 @@ func LoadFiles(opts Options, deps Deps) (*Loaded, error) {
 }
 
 func userConfigPath(lookup func(string) (string, bool)) (string, bool) {
-	if v, ok := lookup("XDG_CONFIG_HOME"); ok && v != "" && filepath.IsAbs(v) {
+	if v, ok := lookup("XDG_CONFIG_HOME"); ok && usableAbsolutePath(v) {
 		return filepath.Join(v, "pscku", "config.json"), true
 	}
-	if v, ok := lookup("HOME"); ok && v != "" && filepath.IsAbs(v) {
+	if v, ok := lookup("HOME"); ok && usableAbsolutePath(v) {
 		return filepath.Join(v, ".config", "pscku", "config.json"), true
 	}
 	return "", false
+}
+
+const maxConfigPathBytes = 4096
+
+func usableAbsolutePath(v string) bool {
+	if v == "" || len(v) > maxConfigPathBytes || !filepath.IsAbs(v) {
+		return false
+	}
+	for _, r := range v {
+		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validExplicitConfigPath(v string) bool {
+	return v != "-" && usableAbsolutePath(v) || (v != "-" && v != "" && len(v) <= maxConfigPathBytes && !filepath.IsAbs(v) && !strings.Contains(v, "://") && !containsControlRune(v))
+}
+
+func containsControlRune(v string) bool {
+	for _, r := range v {
+		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeLayer(dst, src *Loaded) {
@@ -695,7 +720,7 @@ func (st *loadState) loadFile(path string, requireRoot, isRoot bool, depth int, 
 	if path == "" || path == "-" || strings.IndexByte(path, 0) >= 0 {
 		return nil, &Error{
 			Code:    CodeUnreadable,
-			Message: fmt.Sprintf("invalid configuration path %q", clip(path, 64)),
+			Message: "invalid configuration path",
 			File:    path,
 			Path:    "/",
 			Chain:   append([]string(nil), chain...),
@@ -704,6 +729,9 @@ func (st *loadState) loadFile(path string, requireRoot, isRoot bool, depth int, 
 	f, err := st.deps.Open(path, MaxFileBytes)
 	if err != nil {
 		if missingOK && errors.Is(err, os.ErrNotExist) {
+			if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return nil, mapOpenError(path, err, chain, "")
+			}
 			return nil, nil
 		}
 		return nil, mapOpenError(path, err, chain, "")
@@ -964,7 +992,7 @@ func Resolve(loaded *Loaded, opts Options, deps Deps) (*Effective, error) {
 				Code:    CodeUsageInvalidArg,
 				Path:    "/ui/color",
 				Source:  "command line",
-				Message: fmt.Sprintf("invalid --color value %q", clip(*opts.Color, 64)),
+				Message: "invalid --color value",
 				Hint:    `expected "auto", "always", or "never"`,
 			}
 		}
@@ -976,7 +1004,7 @@ func Resolve(loaded *Loaded, opts Options, deps Deps) (*Effective, error) {
 				Code:    CodeUsageInvalidArg,
 				Path:    "/ui/verbosity",
 				Source:  "command line",
-				Message: fmt.Sprintf("invalid --verbosity value %q", clip(*opts.Verbosity, 64)),
+				Message: "invalid --verbosity value",
 				Hint:    `expected "quiet", "normal", or "verbose"`,
 			}
 		}
@@ -1017,7 +1045,7 @@ func selectProfile(loaded *Loaded, opts Options, d Deps, noConfig bool) (string,
 				Code:    CodeProfileUnknown,
 				Path:    "/profile",
 				Source:  "command line",
-				Message: fmt.Sprintf("invalid profile name %q", clip(opts.Profile, 64)),
+				Message: "invalid profile name on command line",
 				Hint:    "profile names must match ^[a-z0-9][a-z0-9_-]{0,31}$",
 			}
 		}
@@ -1029,7 +1057,7 @@ func selectProfile(loaded *Loaded, opts Options, d Deps, noConfig bool) (string,
 				Code:    CodeEnvValue,
 				Path:    "/profile",
 				Source:  "environment PSCKU_PROFILE",
-				Message: fmt.Sprintf("invalid profile name %q in PSCKU_PROFILE", clip(v, 64)),
+				Message: "invalid profile name in PSCKU_PROFILE",
 				Hint:    "profile names must match ^[a-z0-9][a-z0-9_-]{0,31}$",
 			}
 		}
@@ -1075,7 +1103,7 @@ func parseOfflineEnv(v string) (bool, *Error) {
 			Code:    CodeEnvValue,
 			Path:    "/network/offline",
 			Source:  "environment PSCKU_OFFLINE",
-			Message: fmt.Sprintf("invalid PSCKU_OFFLINE value %q", clip(v, 64)),
+			Message: "invalid PSCKU_OFFLINE value",
 			Hint:    `expected "true", "false", "1", or "0"`,
 		}
 	}
@@ -1705,7 +1733,7 @@ func parseDocument(data []byte, file string, chain []string, allowProfile bool) 
 					Path:    path,
 					Line:    val.line,
 					Column:  val.col,
-					Message: fmt.Sprintf("invalid profile name %q", clip(val.strVal, 64)),
+					Message: "invalid profile name in configuration",
 					Hint:    "profile names must match ^[a-z0-9][a-z0-9_-]{0,31}$",
 				}, file, chain)
 			}
@@ -1793,7 +1821,7 @@ func parseProfiles(val *jsonValue, path string) (map[string]partialSettings, *Er
 				Path:    p,
 				Line:    m.keyLine,
 				Column:  m.keyCol,
-				Message: fmt.Sprintf("invalid profile name %q", clip(name, 64)),
+				Message: "invalid profile name in included configuration",
 				Hint:    "profile names must match ^[a-z0-9][a-z0-9_-]{0,31}$",
 			}
 		}
@@ -2032,7 +2060,7 @@ func expectEnum(val *jsonValue, path string, allowed []string) (string, *Error) 
 		Path:    path,
 		Line:    val.line,
 		Column:  val.col,
-		Message: fmt.Sprintf("invalid value %q", clip(val.strVal, 64)),
+		Message: "invalid enum value",
 		Hint:    "expected " + strings.Join(quoted, ", "),
 	}
 }

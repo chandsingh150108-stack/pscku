@@ -314,8 +314,8 @@ func TestSearchLiteralANDAndDeterministicOrdering(t *testing.T) {
 			if item.Source.Kind != KindOfficial {
 				t.Errorf("item source kind = %q, want official", item.Source.Kind)
 			}
-			if item.Arch != "" {
-				t.Errorf("search item arch = %q, want empty (-Ss has no arch field)", item.Arch)
+			if item.Arch != "unknown" {
+				t.Errorf("search item arch = %q, want unknown (-Ss has no arch field)", item.Arch)
 			}
 			if item.Description == nil {
 				t.Errorf("item %s description = nil, want value", item.Name)

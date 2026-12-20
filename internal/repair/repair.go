@@ -479,53 +479,59 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	// Execute state actions under the short exclusive state lock, revalidating
-	// state after acquiring it.
+	// state after acquiring it. Run inside a closure so the deferred unlock and
+	// close complete before any separate cache-maintenance lock section starts.
 	if hasStateAction {
-		stateRoot, exists, err := openPrivateRoot(cfg.StateRoot)
-		if err != nil {
-			return nil, err
-		}
-		if exists {
-			defer stateRoot.close()
-			unlock, err := acquireRootLock(ctx, stateRoot, "locks", "state.lock", cfg.LockTimeout)
+		if err := func() error {
+			stateRoot, exists, err := openPrivateRoot(cfg.StateRoot)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			defer unlock()
-		} else if cfg.AcknowledgeOperation != "" {
-			return nil, errOperationNotFound(cfg.AcknowledgeOperation)
-		}
+			if exists {
+				defer stateRoot.close()
+				unlock, err := acquireRootLock(ctx, stateRoot, "locks", "state.lock", cfg.LockTimeout)
+				if err != nil {
+					return err
+				}
+				defer unlock()
+			} else if cfg.AcknowledgeOperation != "" {
+				return errOperationNotFound(cfg.AcknowledgeOperation)
+			}
 
-		if cfg.Checkpoint {
-			recs, err := applyCheckpoint(ctx, stateRoot, exists, cfg)
-			if err != nil {
-				return nil, err
+			if cfg.Checkpoint {
+				recs, err := applyCheckpoint(ctx, stateRoot, exists, cfg)
+				if err != nil {
+					return err
+				}
+				result.Repaired = append(result.Repaired, recs...)
 			}
-			result.Repaired = append(result.Repaired, recs...)
-		}
-		if cfg.Quarantine {
-			recs, err := applyQuarantine(ctx, stateRoot, exists, cfg)
-			if err != nil {
-				return nil, err
+			if cfg.Quarantine {
+				recs, err := applyQuarantine(ctx, stateRoot, exists, cfg)
+				if err != nil {
+					return err
+				}
+				result.Repaired = append(result.Repaired, recs...)
 			}
-			result.Repaired = append(result.Repaired, recs...)
-		}
-		if cfg.ReleasePins {
-			recs, err := applyReleasePins(ctx, stateRoot, exists, cfg)
-			if err != nil {
-				return nil, err
+			if cfg.ReleasePins {
+				recs, err := applyReleasePins(ctx, stateRoot, exists, cfg)
+				if err != nil {
+					return err
+				}
+				result.Repaired = append(result.Repaired, recs...)
 			}
-			result.Repaired = append(result.Repaired, recs...)
-		}
-		if cfg.AcknowledgeOperation != "" {
-			recs, acknowledged, err := applyAcknowledge(ctx, stateRoot, exists, cfg)
-			if err != nil {
-				return nil, err
+			if cfg.AcknowledgeOperation != "" {
+				recs, acknowledged, err := applyAcknowledge(ctx, stateRoot, exists, cfg)
+				if err != nil {
+					return err
+				}
+				result.Repaired = append(result.Repaired, recs...)
+				if acknowledged {
+					result.AcknowledgedOperations = append(result.AcknowledgedOperations, cfg.AcknowledgeOperation)
+				}
 			}
-			result.Repaired = append(result.Repaired, recs...)
-			if acknowledged {
-				result.AcknowledgedOperations = append(result.AcknowledgedOperations, cfg.AcknowledgeOperation)
-			}
+			return nil
+		}(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2707,8 +2713,11 @@ func buildCacheRefs(scan *stateScan, now time.Time) *cacheRefs {
 	refs := buildOpRefs(scan)
 	for _, ps := range scan.pins {
 		if ps.Expires != nil && !now.Before(*ps.Expires) {
-			// Expired pin still protects bytes if its operation remains pending.
-			if ps.Pin.OperationID == "" || !refs.pendingOpIDs[ps.Pin.OperationID] {
+			// Expired pin/lease still protects bytes if its operation remains
+			// pending or its referenced child process is still alive.
+			pendingOp := ps.Pin.OperationID != "" && refs.pendingOpIDs[ps.Pin.OperationID]
+			livePID := ps.Pin.PID > 0 && processAlive(ps.Pin.PID)
+			if !pendingOp && !livePID {
 				continue
 			}
 		}

@@ -499,6 +499,7 @@ func (s *Sanitizer) redactNonURL(v string) string {
 	v = redactAuthSchemes(v)
 	v = jwtRE.ReplaceAllString(v, SecretMarker)
 	v = knownTokenRE.ReplaceAllString(v, SecretMarker)
+	v = flagSpaceRE.ReplaceAllString(v, "${1}"+SecretMarker)
 	v, _ = redactAssignments(v)
 	v = s.applyPersonal(v)
 	return v
@@ -635,6 +636,7 @@ var (
 	jwtRE = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*`)
 
 	knownTokenRE = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{8,}|sk-(?:live-|test-)?[A-Za-z0-9_-]{6,}|sk_(?:live|test)_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|npm_[A-Za-z0-9]{8,}|AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z_-]{8,})`)
+	flagSpaceRE  = regexp.MustCompile(`(?i)(--?(?:password|passwd|passphrase|token|secret|api-key|apikey|askpass)\s+)(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
 
 	homePathRE = regexp.MustCompile(`(?:/home|/Users|/var/home)/[A-Za-z0-9._-]+`)
 )

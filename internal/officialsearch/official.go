@@ -319,7 +319,7 @@ var (
 	repoNameRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	versionRE      = regexp.MustCompile(`^[A-Za-z0-9@._+~:-]{1,255}$`)
 	archRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	searchHeaderRE = regexp.MustCompile(`^([^/\s]+)/([^\s]+)\s+([^\s]+)(?:\s+\[installed(?::[^\]\r\n]*)?\])?(?:\s+\([^()\r\n]+\))?$`)
+	searchHeaderRE = regexp.MustCompile(`^([^/\s]+)/([^\s]+)\s+([^\s]+)(?:\s+\[installed(?::[^\]\r\n]*)?\])?(?:\s+\([^()\r\n]+\))?(?:\s+\[installed(?::[^\]\r\n]*)?\])?$`)
 )
 
 func containsControl(s string) bool {
@@ -690,6 +690,9 @@ func parseSearchOutput(output string) ([]rawSearch, error) {
 	current := -1
 	for i, raw := range strings.Split(output, "\n") {
 		lineNo := i + 1
+		if !utf8.ValidString(raw) {
+			return nil, fmt.Errorf("%w: search output line %d is not valid UTF-8", ErrInvalidOutput, lineNo)
+		}
 		if containsControl(raw) {
 			return nil, fmt.Errorf("%w: search output line %d contains control characters", ErrInvalidOutput, lineNo)
 		}
@@ -794,6 +797,9 @@ func parseInfoOutput(output string) ([]rawInfo, error) {
 
 	for i, raw := range strings.Split(output, "\n") {
 		lineNo := i + 1
+		if !utf8.ValidString(raw) {
+			return nil, fmt.Errorf("%w: info output line %d is not valid UTF-8", ErrInvalidOutput, lineNo)
+		}
 		if containsControl(raw) {
 			return nil, fmt.Errorf("%w: info output line %d contains control characters", ErrInvalidOutput, lineNo)
 		}
@@ -849,6 +855,9 @@ func parseInstalledOutput(output string) ([]installedEntry, error) {
 	entries := make([]installedEntry, 0)
 	for i, raw := range strings.Split(output, "\n") {
 		lineNo := i + 1
+		if !utf8.ValidString(raw) {
+			return nil, fmt.Errorf("%w: installed output line %d is not valid UTF-8", ErrInvalidOutput, lineNo)
+		}
 		if containsControl(raw) {
 			return nil, fmt.Errorf("%w: installed output line %d contains control characters", ErrInvalidOutput, lineNo)
 		}
@@ -882,6 +891,9 @@ func parseUpgradeableOutput(output string) ([]rawUpgradeable, error) {
 	entries := make([]rawUpgradeable, 0)
 	for i, raw := range strings.Split(output, "\n") {
 		lineNo := i + 1
+		if !utf8.ValidString(raw) {
+			return nil, fmt.Errorf("%w: upgradeable output line %d is not valid UTF-8", ErrInvalidOutput, lineNo)
+		}
 		if containsControl(raw) {
 			return nil, fmt.Errorf("%w: upgradeable output line %d contains control characters", ErrInvalidOutput, lineNo)
 		}
@@ -1130,7 +1142,7 @@ func (s *Service) Search(ctx context.Context, terms []string) (SearchData, error
 		items = append(items, SearchItem{
 			Name:        r.name,
 			Version:     r.version,
-			Arch:        "",
+			Arch:        "unknown",
 			Description: desc,
 			Source:      SourceRef{Kind: KindOfficial, ID: r.repo},
 		})
@@ -1398,11 +1410,15 @@ func (s *Service) Upgradeable(ctx context.Context) (UpgradeableData, error) {
 	}
 	items := make([]UpgradeableItem, 0, len(raw))
 	for _, entry := range raw {
+		repo := repos[entry.name]
+		if repo == "" {
+			return UpgradeableData{}, fmt.Errorf("%w: no official repository resolved for %s", ErrInvalidOutput, entry.name)
+		}
 		items = append(items, UpgradeableItem{
 			Name:             entry.name,
 			CurrentVersion:   entry.current,
 			CandidateVersion: entry.candidate,
-			Source:           SourceRef{Kind: KindOfficial, ID: repos[entry.name]},
+			Source:           SourceRef{Kind: KindOfficial, ID: repo},
 			Ignored:          entry.ignored,
 		})
 	}

@@ -1217,14 +1217,23 @@ func parseImportStatus(out []byte) error {
 				return err
 			}
 		case "IMPORT_OK":
-			if len(fields) < 2 {
+			if len(fields) != 2 {
 				return newErr("parse import status", ErrGPGStatus, "malformed IMPORT_OK")
 			}
-			if _, err := normalizeStatusFingerprint(fields[0]); err != nil {
-				return err
-			}
-			if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
-				return newErr("parse import status", ErrGPGStatus, "malformed IMPORT_OK result")
+			// GnuPG status format is IMPORT_OK <reason> <fingerprint>, while
+			// older test fixtures historically emitted fingerprint first. Accept
+			// exactly one unambiguous numeric reason and one valid fingerprint.
+			if _, err := strconv.ParseUint(fields[0], 10, 64); err == nil {
+				if _, err := normalizeStatusFingerprint(fields[1]); err != nil {
+					return err
+				}
+			} else {
+				if _, err := normalizeStatusFingerprint(fields[0]); err != nil {
+					return err
+				}
+				if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
+					return newErr("parse import status", ErrGPGStatus, "malformed IMPORT_OK result")
+				}
 			}
 			sawOK = true
 		case "IMPORT_RES":
@@ -1232,10 +1241,10 @@ func parseImportStatus(out []byte) error {
 				return newErr("parse import status", ErrGPGStatus, "duplicate IMPORT_RES")
 			}
 			sawRes = true
-			if len(fields) != 14 {
+			if len(fields) != 14 && len(fields) != 15 {
 				return newErr("parse import status", ErrGPGStatus, "malformed IMPORT_RES field count")
 			}
-			vals := make([]uint64, 14)
+			vals := make([]uint64, len(fields))
 			for i, f := range fields {
 				v, err := strconv.ParseUint(f, 10, 64)
 				if err != nil {
@@ -1243,7 +1252,15 @@ func parseImportStatus(out []byte) error {
 				}
 				vals[i] = v
 			}
-			if vals[7] != 0 || vals[8] != 0 || vals[9] != 0 || vals[10] != 0 {
+			if len(vals) == 15 {
+				// GnuPG 2.4 IMPORT_RES: count,no_user_id,imported,rsa,
+				// unchanged,n_uids,n_subk,n_sigs,n_revoc,sec_read,
+				// sec_imported,sec_dups,skipped_new_keys,not_imported,
+				// skipped_v3_keys.
+				if vals[9] != 0 || vals[10] != 0 || vals[11] != 0 {
+					return newErr("parse import status", ErrSecretKey, "import reported secret key material")
+				}
+			} else if vals[7] != 0 || vals[8] != 0 || vals[9] != 0 || vals[10] != 0 {
 				return newErr("parse import status", ErrSecretKey, "import reported secret key material")
 			}
 			if vals[13] != 0 {

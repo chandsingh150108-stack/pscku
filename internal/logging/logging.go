@@ -1707,6 +1707,7 @@ var (
 	cookieHeaderRe = regexp.MustCompile(`(?im)\b(?:set-)?cookie\s*:\s*[^\r\n]*`)
 
 	keyValueSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase|secret|token|access_token|refresh_token|api_key|apikey|api-key|client_secret|session_id|auth_token|signature|sig)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
+	jsonSecretRe     = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|credential|credentials|askpass)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
 	keySpaceSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase|secret|token|access_token|refresh_token|api_key|apikey|api-key|client_secret|session_id|auth_token|signature)\b\s+(?:is\s+)?(?:"[^"]*"|'[^']*'|[A-Za-z0-9._~+/=-]{6,})`)
 	queryParamRe     = regexp.MustCompile(`(?i)([?&](?:token|key|sig|signature|password|passwd|secret|code|auth|access_token|x-amz-[a-z0-9-]+)=)[^&\s#]+`)
 
@@ -1738,6 +1739,7 @@ func sanitizeString(s string, max int) string {
 
 	s = pemBlockRe.ReplaceAllString(s, MarkerPrivateKey)
 	s = pemOpenRe.ReplaceAllString(s, MarkerPrivateKey)
+	s = jsonSecretRe.ReplaceAllString(s, `${1}"`+MarkerSecret+`"`)
 	s = authHeaderRe.ReplaceAllString(s, MarkerHeader)
 	s = cookieHeaderRe.ReplaceAllString(s, MarkerHeader)
 	s = urlRe.ReplaceAllStringFunc(s, sanitizeURLInText)

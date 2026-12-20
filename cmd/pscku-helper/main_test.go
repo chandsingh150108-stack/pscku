@@ -173,12 +173,13 @@ func successRunner() *fakeRunner {
 
 func testDeps(euid int, runner Runner, audit AuditSink, stderr io.Writer) Dependencies {
 	return Dependencies{
-		Euid:   func() int { return euid },
-		Runner: runner,
-		Audit:  audit,
-		Stdin:  strings.NewReader("test-stdin"),
-		Stderr: stderr,
-		Now:    func() time.Time { return testNow },
+		Euid:     func() int { return euid },
+		Runner:   runner,
+		Audit:    audit,
+		Stdin:    strings.NewReader("test-stdin"),
+		Stderr:   stderr,
+		Now:      func() time.Time { return testNow },
+		CheckTTY: func() bool { return true },
 	}
 }
 
@@ -468,6 +469,43 @@ func TestRunRejectsNonRootWithoutSpawn(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), "helper.rejected: not_root") {
 			t.Errorf("stderr = %q", stderr.String())
+		}
+	})
+
+	t.Run("non-TTY unattended denied", func(t *testing.T) {
+		audit := &fakeAuditSink{}
+		runner := successRunner()
+		var stderr bytes.Buffer
+		deps := testDeps(0, runner, audit, &stderr)
+		deps.CheckTTY = func() bool { return false }
+		code := Run(validArgs, deps)
+		if code != ExitRejected {
+			t.Fatalf("exit = %d, want %d", code, ExitRejected)
+		}
+		if len(runner.snapshot()) != 0 {
+			t.Fatalf("non-TTY invocation spawned a runner")
+		}
+		if got := stderr.String(); !strings.Contains(got, "helper.rejected: unattended_unsupported") {
+			t.Errorf("stderr = %q", got)
+		}
+		records := audit.snapshot()
+		if len(records) != 1 || records[0].Decision != auditDecisionDenied ||
+			records[0].Reason != "unattended_unsupported" || records[0].ErrorCode != "policy.unattended_unsupported" {
+			t.Errorf("non-TTY denial record = %#v", records)
+		}
+	})
+
+	t.Run("nil TTY check fail closed", func(t *testing.T) {
+		audit := &fakeAuditSink{}
+		runner := successRunner()
+		var stderr bytes.Buffer
+		deps := testDeps(0, runner, audit, &stderr)
+		deps.CheckTTY = nil
+		if code := Run(validArgs, deps); code != ExitRejected {
+			t.Fatalf("exit = %d, want %d", code, ExitRejected)
+		}
+		if len(runner.snapshot()) != 0 {
+			t.Fatalf("nil TTY check spawned a runner")
 		}
 	})
 }
@@ -929,7 +967,7 @@ func TestProductionDependenciesAreFixed(t *testing.T) {
 	}
 
 	deps := productionDependencies()
-	if deps.Euid == nil || deps.Runner == nil || deps.Audit == nil || deps.Stdin == nil || deps.Stderr == nil || deps.Now == nil {
+	if deps.Euid == nil || deps.Runner == nil || deps.Audit == nil || deps.Stdin == nil || deps.Stderr == nil || deps.Now == nil || deps.CheckTTY == nil {
 		t.Fatalf("production dependencies incomplete: %#v", deps)
 	}
 	if deps.Euid() != os.Geteuid() {

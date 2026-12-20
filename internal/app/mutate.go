@@ -361,16 +361,14 @@ func installedFromList(data officialsearch.ListData) []plannerbridge.InstalledPa
 }
 
 func plannerConfigFromObserved(observedRepos []string, observedArch string) *pacmanconf.Config {
-	if observedArch == "" {
-		observedArch = hostArchitecture(observedArch)
-	}
+	_ = observedArch
 	repos := make([]pacmanconf.Repository, 0, len(observedRepos))
 	for _, name := range observedRepos {
 		repos = append(repos, pacmanconf.Repository{Name: name})
 	}
 	return &pacmanconf.Config{
 		Options: pacmanconf.Options{
-			Architecture: []string{observedArch},
+			Architecture: []string{hostArchitecture()},
 			RootDir:      "/",
 			DBPath:       "/var/lib/pacman",
 			CacheDir:     "/var/cache/pacman/pkg",
@@ -381,9 +379,9 @@ func plannerConfigFromObserved(observedRepos []string, observedArch string) *pac
 }
 
 // resolvePacmanArchitectures applies pacman's "Architecture = auto" rule using
-// the observed target architecture (or the local runtime mapping) instead of
+// the host architecture, never candidate package metadata, instead of
 // forwarding the literal token to the planner, which expects concrete names.
-func resolvePacmanArchitectures(configured []string, observed string) []string {
+func resolvePacmanArchitectures(configured []string) []string {
 	out := make([]string, 0, len(configured))
 	for _, arch := range configured {
 		trimmed := strings.TrimSpace(arch)
@@ -391,20 +389,17 @@ func resolvePacmanArchitectures(configured []string, observed string) []string {
 			continue
 		}
 		if strings.EqualFold(trimmed, "auto") {
-			trimmed = hostArchitecture(observed)
+			trimmed = hostArchitecture()
 		}
 		out = append(out, trimmed)
 	}
 	if len(out) == 0 {
-		out = append(out, hostArchitecture(observed))
+		out = append(out, hostArchitecture())
 	}
 	return out
 }
 
-func hostArchitecture(observed string) string {
-	if observed = strings.TrimSpace(observed); observed != "" && !strings.EqualFold(observed, "auto") && !strings.EqualFold(observed, "any") {
-		return observed
-	}
+func hostArchitecture() string {
 	switch runtime.GOARCH {
 	case "amd64":
 		return "x86_64"
@@ -506,7 +501,7 @@ func (a *App) buildPlan(ctx context.Context, inv *invocation, req plannerbridge.
 	}
 	planCfg := *pcfg
 	if len(pcfg.Options.Architecture) > 0 {
-		planCfg.Options.Architecture = resolvePacmanArchitectures(pcfg.Options.Architecture, observedArch)
+		planCfg.Options.Architecture = resolvePacmanArchitectures(pcfg.Options.Architecture)
 	}
 	cfg, perr := plannerbridge.AdaptPacmanConfig(&planCfg)
 	if perr != nil {

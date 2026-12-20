@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -184,6 +185,11 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	case cliargs.OutcomeHelp:
 		return a.emit("help", opts, nil, helpOutcome(res.Help))
 	case cliargs.OutcomeVersion:
+		if len(res.Operands) > 0 {
+			return a.emit("version", opts, nil, outcome{fail: newFailure(
+				errs.CodeUsageInvalidArgument, "version does not accept operands",
+				"run 'pscku version' without operands", nil, errs.ExitUsage)})
+		}
 		return a.emit("version", opts, nil, versionOutcome())
 	}
 	if res.Command == "" {
@@ -273,7 +279,7 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	case "doctor":
 		out = a.cmdDoctor(ctx, inv, res.Operands)
 	case "repair":
-		out = a.cmdRepair(ctx, inv)
+		out = a.cmdRepair(ctx, inv, res.Operands)
 	default:
 		out = outcome{fail: newFailure(errs.CodeUsageUnknownCommand, "unknown command", "run 'pscku --help'", map[string]any{"command": res.Command}, -1)}
 	}
@@ -790,6 +796,9 @@ func mapOfficialSearchError(err error) *appFailure {
 	}
 	if errors.Is(err, officialsearch.ErrRunnerRequired) {
 		return newFailure(errs.CodeEnvironmentMissingTool, "official package query runner is not configured", "use RunMain or inject a pacman runner", nil, errs.ExitConfig)
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+		return newFailure(errs.CodeEnvironmentMissingTool, "required pacman executable was not found", "install pacman or ensure it is available on the system", nil, errs.ExitConfig)
 	}
 	if errors.Is(err, officialsearch.ErrInvalidOutput) {
 		return newFailure(errs.CodeRuntimeError, "official package query returned malformed output", "verify the local pacman installation and locale", nil, errs.ExitRuntime)
