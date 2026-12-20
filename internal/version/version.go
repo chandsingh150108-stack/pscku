@@ -175,9 +175,11 @@ func isAlnum(c byte) bool { return isDigit(c) || isAlpha(c) }
 
 // ParseConstraint parses a version constraint operand. Supported operators
 // are ">=", "<=", ">", "<", and "="; a bare version is treated as equality.
-// It returns the operator and the non-empty ASCII version bound. Empty
-// constraints, missing operands, whitespace, non-ASCII or control bytes,
-// extra operator characters, and malformed epoch prefixes are rejected.
+// It returns the operator and the version bound. Bounds use the closed v1
+// token grammar [A-Za-z0-9@._+~:-]{1,255}. Empty constraints, missing
+// operands, whitespace, non-ASCII or control bytes, characters outside the
+// grammar, oversized tokens, extra operator characters, and malformed epoch
+// prefixes are rejected.
 func ParseConstraint(s string) (op, bound string, err error) {
 	if s == "" {
 		return "", "", errors.New("empty version constraint")
@@ -239,20 +241,21 @@ func CheckConstraint(version, constraint string) (bool, error) {
 	}
 }
 
-// validateVersionToken requires a non-empty, printable ASCII version token
-// without whitespace or constraint operator characters, and validates any
-// epoch prefix strictly.
+// maxVersionTokenLen is the v1 bound for version and constraint operands.
+const maxVersionTokenLen = 255
+
+// validateVersionToken enforces the closed v1 version token grammar
+// [A-Za-z0-9@._+~:-]{1,255} and validates any epoch prefix strictly.
 func validateVersionToken(v string) error {
 	if v == "" {
 		return errors.New("empty version")
 	}
+	if len(v) > maxVersionTokenLen {
+		return fmt.Errorf("version exceeds %d bytes", maxVersionTokenLen)
+	}
 	for i := 0; i < len(v); i++ {
-		c := v[i]
-		if c < 0x21 || c > 0x7e {
-			return fmt.Errorf("invalid character at byte %d", i)
-		}
-		if c == '<' || c == '>' || c == '=' {
-			return fmt.Errorf("unexpected operator character %q", c)
+		if !isVersionTokenChar(v[i]) {
+			return fmt.Errorf("invalid character %q at byte %d", v[i], i)
 		}
 	}
 
@@ -270,4 +273,18 @@ func validateVersionToken(v string) error {
 		}
 	}
 	return nil
+}
+
+// isVersionTokenChar reports whether c is allowed by the closed v1 version
+// token grammar [A-Za-z0-9@._+~:-].
+func isVersionTokenChar(c byte) bool {
+	if isAlnum(c) {
+		return true
+	}
+	switch c {
+	case '@', '.', '_', '+', '~', ':', '-':
+		return true
+	default:
+		return false
+	}
 }

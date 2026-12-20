@@ -1,6 +1,9 @@
 package version
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCompare(t *testing.T) {
 	tests := []struct {
@@ -78,6 +81,8 @@ func TestParseConstraint(t *testing.T) {
 		{"=1.0~rc1", "=", "1.0~rc1"},
 		{">=1.0_a+b", ">=", "1.0_a+b"},
 		{"<2_0", "<", "2_0"},
+		{"=12:user@host-1.0+git~rc_2-3", "=", "12:user@host-1.0+git~rc_2-3"},
+		{"=" + strings.Repeat("a", 255), "=", strings.Repeat("a", 255)},
 	}
 	for _, tt := range valid {
 		op, ver, err := ParseConstraint(tt.in)
@@ -109,9 +114,33 @@ func TestParseConstraint(t *testing.T) {
 		":1.0",
 		"abc:1.0",
 		"1:1.0:2",
+		"1.0:2",
 		"1.0\x00",
+		"1.0\x7f",
 		"1.0\xff",
 		"1.0\n",
+		"1.0\t",
+		">=1.0;rm",
+		">=/1.0",
+		">=1.0$",
+		`>=1.0\`,
+		">=1.0'",
+		`>=1.0"`,
+		">=1.0!",
+		">=1.0#",
+		">=1.0%",
+		">=1.0&",
+		">=1.0*",
+		">=1.0(",
+		">=1.0)",
+		">=1.0[",
+		">=1.0]",
+		">=1.0{",
+		">=1.0}",
+		">=1.0|",
+		">=1.0`",
+		strings.Repeat("a", 256),
+		"=" + strings.Repeat("a", 256),
 	}
 	for _, in := range invalid {
 		if op, ver, err := ParseConstraint(in); err == nil {
@@ -138,7 +167,7 @@ func TestCheckConstraint(t *testing.T) {
 		{"less or equal same version", "1.5-2", "<=1.5-2", true},
 		{"less than older", "1.4-1", "<1.5", true},
 		{"less than newer is false", "1.6-1", "<1.5", false},
-		{"hingher epoch satisfies greater", "1:1.0-1", ">=1.0", true},
+		{"higher epoch satisfies greater", "1:1.0-1", ">=1.0", true},
 		{"constraint epoch defaults zero", "1:1.0-1", "=1.0", false},
 		{"explicit epoch matches", "1:1.0-1", "=1:1.0", true},
 		{"explicit zero epoch matches missing", "1.0-1", "=0:1.0-1", true},
@@ -185,6 +214,11 @@ func TestCheckConstraintErrors(t *testing.T) {
 		{"bad epoch prefix", "1.0", "abc:1.0"},
 		{"empty epoch prefix", "1.0", ":1.0"},
 		{"control character", "1.0", ">=1.0\n"},
+		{"non-leading colon", "1.0", ">=1.0:2"},
+		{"disallowed version character", "1.0;rm", ">=1.0"},
+		{"disallowed constraint character", "1.0", ">=1.0$"},
+		{"oversized version", strings.Repeat("a", 256), ">=1.0"},
+		{"oversized constraint", "1.0", ">=" + strings.Repeat("a", 256)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
