@@ -1,0 +1,2542 @@
+# pscku CLI v1 contract
+
+**Status:** Design contract for implementation. This repository has no pscku binary,
+CLI parser, or tests yet; every command, output, and result below is normative
+proposed behavior, not an observation of current code. Examples use illustrative
+package versions and outputs.
+
+**Scope:** The command surface, option syntax, input validation, source-selection
+options, helper and prompting rules, output streams, machine-readable JSON
+envelope, exit statuses, interaction and elevation rules, XDG paths and
+environment overrides, external-source registry, offline/staleness behavior, and
+secret-handling invariants for CLI v1.
+
+**Related contracts:** This document refines the CLI proposals in
+[`../research/cli-ux.md`](../research/cli-ux.md) and must remain consistent with
+[`../research/config-format.md`](../research/config-format.md),
+[`../research/cache-offline.md`](../research/cache-offline.md),
+[`../research/external-sources.md`](../research/external-sources.md),
+[`../research/pacman-backend.md`](../research/pacman-backend.md),
+[`../research/privilege-boundary.md`](../research/privilege-boundary.md),
+[`../research/recovery-model.md`](../research/recovery-model.md),
+[`../research/aur-workflow.md`](../research/aur-workflow.md),
+[`../research/hooks-policy.md`](../research/hooks-policy.md),
+[`../research/signatures.md`](../research/signatures.md),
+[`../research/x11-xfce.md`](../research/x11-xfce.md),
+[`../research/wayland.md`](../research/wayland.md),
+[`../research/minimal-runtime.md`](../research/minimal-runtime.md),
+[`../research/logging-privacy.md`](../research/logging-privacy.md),
+[`security-model.md`](security-model.md), and
+[`transaction-planner.md`](transaction-planner.md). Where older research proposals
+conflict with this v1 contract, the stricter decisions listed in Section 14
+supersede them.
+
+## 1. Principles
+
+1. **One binary, explicit commands.** Commands are lowercase ASCII and have no
+   aliases or abbreviations in v1. Official-repository mutations, AUR workflows,
+   and external-source selection are explicit and separate. Arbitrary
+   `pacman`/`makepkg` flags are never passed through.
+2. **Unprivileged orchestration with one fixed helper.** `pscku` never installs
+   setuid and refuses package mutations and AUR builds as root (`euid 0`). The only
+   privileged pscku component is the fixed root-owned, non-setuid helper at
+   `/usr/lib/pscku/pscku-helper`. Administrator-configured `sudo`/`doas`/`pkexec`
+   policy launches only that helper; pscku never launches direct `sudo pacman`,
+   never uses a fallback chain, and has no configurable helper path.
+3. **Streams are a contract.** `stdout` carries requested data, a help/version
+   response, or exactly one JSON envelope. `stderr` carries diagnostics, warnings,
+   progress, and prompts. Child-tool output never corrupts JSON stdout.
+4. **Interaction is never implicit.** Real package mutations require an
+   interactive TTY and preserve pacman prompts. `--yes` only suppresses pscku's
+   own confirmation prompt on a resolved, revalidated plan. Unattended,
+   non-TTY, or `--no-input` mutations fail closed before elevation with
+   `policy.unattended_unsupported` (`5`).
+5. **Fail closed and report structurally.** Invalid input, config, trust, or
+   preconditions stop before mutation or elevation. Errors have stable exit codes
+   and dot-namespaced codes; raw child exit statuses are not exposed as pscku exit
+   statuses. Stale plans fail with `plan.stale` (`5`) and never execute.
+6. **Secrets never enter pscku argv, logs, state, or cache.** There is no password
+   flag or credential config field. pscku performs no GUI password, askpass,
+   `zenity`/`kdialog`, or `sudo -S` handling; authentication belongs solely to the
+   administrator-configured fixed system elevator.
+
+## 2. Invocation grammar and parsing
+
+```text
+pscku [options] <command> [command-arguments and options] [--] [operands...]
+pscku source <add|list|remove|enable|disable> [options] [--] [operands...]
+pscku aur <search|info|review|build|install> [options] [--] [operands...]
+pscku help [command...]
+```
+
+- Options use the `--long` form; `-h` is the only short option.
+  Value options accept `--flag value` or `--flag=value`.
+  The next token after a separate-form value option must not begin with `-`; a
+  value beginning with `-` must use `--flag=value`, unless that option rejects
+  such values outright (`--config`, `--root`, source locations, `--plan-digest`).
+  Boolean options take no value; `--json=true` is a usage error.
+- Options may appear before or after the command path and before `--`. `--` ends
+  option parsing. Operands after `--` are still validated; `--` does not make a
+  flag-looking or path-like operand legal.
+- `-h`/`--help` and `--version` are resolved after the command path is known. A
+  valid command with `--help` prints its help and exits `0` without validating
+  other flags/operands or loading config. `pscku unknown --help` is still an
+  unknown-command error. `--version` prints version information and exits `0`
+  without loading config.
+- **Help grammar:** accepted forms are `pscku help` (root), space-separated paths
+  such as `pscku help source add` and `pscku help aur review`, canonical dotted
+  token form such as `pscku help source.add` and `pscku help aur.review`, group
+  help via `pscku source --help`, `pscku aur --help`, `pscku help source`,
+  `pscku help aur`, and per-command `pscku <command> --help`/`-h`. An unknown
+  topic is `usage.unknown_command` (`2`); extra/invalid topic tokens are
+  `usage.invalid_argument` (`2`). Help and version never load config.
+- A bare `pscku` with both stdin and stdout terminals prints concise help on
+  stdout and exits `0`. Otherwise it is `usage.no_command` with exit `2`.
+- Unknown commands/options are errors, never ignored. A close spelling may be
+  suggested in diagnostics but is never executed automatically.
+- Every option is single-occurrence and a repeated occurrence is `usage.conflict`,
+  except `--fingerprint`, `--allowed-origin`, and `--key-file` (repeatable for
+  `source add`). Conflicting flags are errors, not "last one wins."
+- `--json` is recognized by a pre-scan of argv before `--`. If present, every
+  outcome from a structurally parseable invocation, including usage errors, emits
+  one JSON envelope on stdout (with `"command": null` only when no valid command
+  path could be identified). Without `--json`, usage errors are plain stderr text.
+- No command reads stdin as a package/config/source input. A bare `-` is never a
+  target and never activates a child's stdin-target mode.
+
+### 2.1 Validation order
+
+For deterministic failures, validation proceeds in this order:
+
+1. pure argv command/option syntax, applicability, duplicate/conflict checks
+   (`2`), with two pre-config exception buckets: an explicit non-official
+   `--source external|aur` on a mutating command deterministically reports
+   `policy.source_unsupported` (`5`), and `--kind pacman-repo` is
+   recognized-but-unsupported in v1 and also reports `policy.source_unsupported`
+   (`5`), both before config loading/resolution and without reading user state.
+   Any other unknown `--kind` value is `usage.invalid_argument` (`2`);
+2. **euid-0 root-execution gate (side-effect-free):** before config loading,
+   operand processing, network access, or any user config/state/cache/log
+   access, real mutating/build/state/config-writing commands fail immediately
+   with `policy.root_execution_denied` (`5`); euid-0 read-only invocations are
+   admitted only when every config/registry/keyring/root path they would access
+   is root-owned and non-user-writable, otherwise they are refused before
+   reading user paths (Section 6.7);
+3. config/environment selection and strict config loading (`3`) under the
+   admission decision from step 2;
+4. operand/argument validation (`2`); all usage validation that does not require
+   host state must pass before any host query or side effect;
+5. host/precondition checks in this order: `--root` mutation refusal
+   (`policy.root_override_denied`, `5`), offline mutation refusal
+   (`offline.refused`, `3`), unattended/non-TTY/`--no-input` package-mutation
+   refusal (`policy.unattended_unsupported`, `5`), command-specific non-package
+   confirmation checks (`consent.required` for `source remove`/`repair`;
+   `review.required` for `aur review`), unresolved-operation state
+   check (`state.unresolved_operation`, `5`), and helper/elevation/sandbox
+   capability (`elevation.unavailable`/`sandbox.unavailable`, `3`;
+   `policy.verified_staging_unavailable`, `5`). For real package mutations, the
+   unattended gate runs before config-dependent/planner resolution and any
+   provider-choice, dependency, stale-plan, or HoldPkg evaluation, and always
+   returns `policy.unattended_unsupported` (`5`), including for held removals;
+   `policy.holdpkg`/`planner.hold.refused` applies only to planner/API-level
+   noninteractive held-removal evaluation outside the CLI unattended gate;
+6. resolution, including missing packages/repositories/sources and stale/missing
+   metadata (`4`/`3`/`5`);
+7. consent, provider-choice, review, verification, plan-digest revalidation, and
+   confirmation gates (`5`);
+8. execution and post-run verification (`0`, `1`, or `130`).
+
+Syntax/option conflicts are always checked before loading files. The step-2
+euid-0 gate is side-effect-free and must run before config loading or operand
+processing for refused mutating/build commands, even if config or user state is
+missing, invalid, or unreadable. Fatal config/environment selection errors are
+reported before planning. Real mutations that fail step 5 never perform network
+resolution or elevation.
+
+## 3. Commands
+
+| Command | Operands | Effect | Notes |
+| --- | --- | --- | --- |
+| `search <term>...` | One to sixteen search terms | Read-only | Searches selected sources via `--source`; no elevation. Literal fixed-string AND matching for official sources; empty matches are success. |
+| `info <target>...` | One or more package targets | Read-only | Shows available/installed metadata; no elevation. AUR lookups are batched. |
+| `install <target>...` | One or more official package targets | Mutating unless `--dry-run` | Official repositories only; never searches/selects/builds AUR or external sources. Interactive TTY only for real mutations; plan digest binding applies. |
+| `remove <pkg>...` | One or more exact installed package names | Mutating unless `--dry-run` | Official/local installed names only; default `pacman -R` preserving `.pacsave`. Recursive/no-save options are deferred. |
+| `upgrade` | None | Mutating unless `--dry-run` | Full official system upgrade only; never standalone sync-database refresh. |
+| `upgradeable` | None | Read-only | Lists available upgrades from existing sync databases; never refreshes; cites sync-database age/staleness. |
+| `list` | None | Read-only | Lists installed packages from the local package database. |
+| `source add <id> <location>` | Source id and location | Mutates pscku source registry | Records an external source and optionally imports explicit public keys; no package-system mutation or network fetch. |
+| `source list` | None | Read-only | Lists configured external sources in registry order. |
+| `source remove <id>` | One source id | Mutates pscku source registry/state | Requires explicit destructive confirmation before deleting rollback/replay state. |
+| `source enable <id>` / `source disable <id>` | One source id | Mutates pscku source registry | Toggles `enabled`; no package-system mutation or network fetch. |
+| `aur search <query>...` | AUR search query terms | Read-only | AUR metadata only; no PKGBUILD execution; min 2 characters per query and bounded results. |
+| `aur info <pkgbase>...` | One or more AUR package names/bases | Read-only | AUR metadata only; batched exact lookup; no elevation. |
+| `aur review <pkgbase>` | One AUR package base | Writes approval state after interactive review | Displays all files and diff for an exact commit; requires typed `approve`; noninteractive runs cannot create approval. |
+| `aur build <pkgbase>` | One AUR package base | Builds in unprivileged sandbox | Requires valid approval for exact pkgbase+commit; fixed `bwrap`; network off unless `--allow-network` with TTY confirmation; never installs. |
+| `aur install <pkgbase>` | One AUR package base | Refused in v1 | Separate explicit install step; always fails closed with `policy.verified_staging_unavailable` (`5`) until root-side staged verification exists. |
+| `repair` | None (action flags) | Mutates pscku-owned state | Idempotent pscku-owned recovery/acknowledgment only; confirmation required; never touches pacman DB/locks/package files. |
+| `doctor` | None | Read-only | Local diagnostics only; no network, writes, elevation, or mutation. |
+| `version` | None | Read-only | Prints version information; no config load. |
+| `help [command...]` | Zero or more valid path/dotted command tokens (or group path) | Read-only | Prints help for root/group/command; accepted forms in Section 3.12; unknown/extra topic is usage error `2`; no config load. |
+
+### 3.1 `search`
+
+- Usage: `pscku search <term>...` with options `--source <auto|official|external|aur>`,
+  `--config`/`--no-config`/`--profile`, `--offline`, `--root`, and common output
+  flags. `--aur`/`--no-aur` are not v1 options.
+- Terms are literal data, not shell fragments or regular expressions. Official
+  repository search uses literal, escaped fixed-string AND matching: each supplied
+  term is matched literally (no user ERE metacharacters are interpreted) and all
+  terms must match. Externally sourced metadata uses the same literal AND
+  semantics. AUR search is described in Section 6.5. All terms are validated and
+  passed as separate argv elements; no term is interpolated into a shell or
+  regex. No match is successful: `data.items` is empty and exit is `0`.
+- Default `--source auto` uses the read-only `sources.order` from effective config
+  (default `["official", "external", "aur"]`). `--source` restricts the read-only
+  lookup to that class and does not silently fall through to another class.
+- AUR search is advisory metadata only and performs no build or execution.
+- `data` shape: `{"items": [SearchItem], "freshness": [DataFreshness]}`
+  where a `SearchItem` is
+  `{"name": string, "version": string, "arch": string,
+  "description": string|null,
+  "source": {"kind": "official"|"external"|"aur", "id": string}}`.
+  Items are returned in deterministic flattened source order, then package-name
+  bytes, then arch bytes, then version bytes; duplicates from different sources,
+  and same-source exact-architecture (`arch` matching target) and `any` entries,
+  remain distinct entries and are never silently collapsed. `freshness` is
+  defined in Section 7.3 and labels cached/offline/stale metadata with
+  `fetched_at`, `revision`, and `age_seconds`.
+
+### 3.2 `info`
+
+- Usage: `pscku info <target>...` with the same options as `search`.
+- Targets are package names, or official repository-qualified `repo/name` when the
+  selected source includes official repositories. Targets do not accept version
+  constraints or group names; group targets are rejected as
+  `usage.invalid_target` (`2`) rather than expanded. Every requested target must
+  resolve; if any is missing, the command fails with `package.not_found` (`4`)
+  and `data: null` rather than returning a partial list. AUR exact lookups are
+  batched by pscku (Section 6.5); a missing name in any batch yields
+  `package.not_found`.
+- `data` shape: `{"items": [InfoItem], "freshness": [DataFreshness]}` where an
+  `InfoItem` includes `name`, `version`, `arch`, `description`, `source`,
+  `installed` (boolean), and `installed_version` (string or `null`). External
+  same-source exact-arch and `any` entries are returned as distinct entries
+  ordered deterministically by source order, package-name bytes, arch bytes, then
+  version bytes; they are never silently collapsed (resolution prefers exact arch
+  over `any` within the same source). AUR entries are metadata only and never
+  imply review, approval, or build eligibility.
+
+### 3.3 `install`
+
+- Usage: `pscku install <target>...` with `--dry-run`, `--yes`,
+  `--plan-digest <sha256>`, `--config`/`--no-config`/`--profile`, `--offline`,
+  `--root` (read-only/dry-run only), and output flags. `--source`, `--aur`, and
+  `--no-aur` are not mutating-install selectors; see Section 4.2.
+- **Official repositories only.** v1 resolves package targets solely against the
+  host's configured official pacman sync repositories (honoring pacman config
+  order, `Usage`, architecture, ignores, and policy). It never searches, selects,
+  downloads, or builds AUR packages, never consults external sources, and never
+  automatically falls back to the AUR or to any other source class. `sources.order`
+  remains a read-only ordering setting for `search`/`info` only. An explicit
+  attempt to select a non-official source for a mutation fails with
+  `policy.source_unsupported` (`5`) before resolution/elevation.
+- Targets are `[repo/]name` for official candidates or `name` plus optional
+  version constraint. Validation follows Section 5. Group targets (a name that
+  resolves to a pacman group) are rejected as `usage.invalid_target` (`2`) and
+  are never expanded or selected interactively. A plan resolves all targets
+  before confirmation. `--dry-run` is read-only planning and exits without
+  package/config/durable-state mutation or elevation; it still fails on unresolved
+  choices or invalid inputs. In online mode the CLI may perform read-only network
+  metadata requests to build an in-memory snapshot, but dry-run must not write
+  cache, state, journal, or approvals and must not mutate the package system.
+  The planner's `resolve` stage itself remains pure; see Section 6.4 and
+  Section 14.
+- A resolved dry-run plan has `requires_confirmation: true` for a non-empty
+  mutation and `requires_review: false` (AUR is never part of `install`). Dry-run
+  never prompts and never approves anything. It returns exit `0` with
+  `data.plan_digest`, `data.changes`, and optional bounded plan details. If the plan
+  is blocked, the command fails as in Section 7.3 with `ok: false`, `data: null`,
+  and `error.details.diagnostics`.
+- Real execution requires an interactive TTY (`stdin` and `stderr` terminals)
+  and no `--no-input`. Non-TTY, piped/non-interactive, or `--no-input` invocations
+  fail closed before resolution/network/elevation with
+  `policy.unattended_unsupported` (`5`), even when `--yes` is present. There is no
+  unattended mutation mode in v1.
+- Real execution after plan resolution:
+  - pscku prints the resolved plan and asks for confirmation on stderr with default
+    **no**; explicit `y`/`yes` confirms;
+  - `--yes` suppresses only that pscku confirmation prompt for a fully resolved
+      plan; it never maps to `pacman --noconfirm`, does not answer pacman prompts,
+    does not resolve provider choices, and does not bypass `HoldPkg`,
+    signature/sandbox checks, locks, root restrictions, or authentication;
+  - `--plan-digest <sha256>` binds execution to a previously previewed plan. If
+    supplied, the revalidated resolved plan digest must equal it; mismatch or
+    context drift fails with `plan.stale` (`5`) and no elevation;
+  - with or without `--plan-digest`, `--yes` binds to the digest of the revalidated
+    resolved plan and pscku revalidates snapshot/config/installed/root/policy
+    context immediately before elevation. Any drift fails `plan.stale` (`5`) with
+    no elevation. A prior preview can never authorize execution unless its digest
+    still matches;
+  - after revalidation and confirmation, elevation occurs only through the fixed
+    helper action `install <targets...>` (Section 9.2). The helper preserves
+    pacman's interactive prompts; pscku never passes `--noconfirm`.
+- **Resolution policy (v1):** the only interactive choice is provider selection
+  (`PROVIDER`) when an ambiguous provider remains unresolved on a TTY; an
+  unresolved provider in a noninteractive invocation fails `choice.required`
+  (`5`). There are no group, conflict-removal, ignored-explicit opt-in,
+  origin-change, or AUR-pkgbase interactive choice flows. Pre-known inner/outer
+  conflicts and replacement conflicts fail `policy.refused` (`5`) with no
+  conflict-removal override or consent. Ignored explicit install targets fail
+  `policy.refused` (`5`) (never auto-accepted or offered as an opt-in). Ignored
+  dependency/provider candidates are skipped with a warning-only
+  `planner.dependency.ignored` diagnostic (exit `0` if an otherwise successful
+  plan remains); if no eligible candidate remains, resolution blocks as
+  `planner.dependency.missing`/`dependency.unresolved` (`4`). An origin change
+  for an installed package with recorded provenance fails `policy.refused` (`5`)
+  rather than prompting.
+- `--offline` real mutations fail with `offline.refused` (`3`) before network or
+  elevation; dry-run is allowed only with usable cached metadata and never writes
+  cache/state.
+- `--root` is read-only alternate-root inspection only (Section 6.8). A real
+  mutation with `--root` fails `policy.root_override_denied` (`5`) before
+  elevation, and non-host-root plans can never authorize mutation.
+- v1 has no external-source or AUR install selection in `install`. External
+  metadata is read-only and lacks dependency metadata (Section 6.2); AUR
+  installation uses the separate `aur` command group and fails closed in v1
+  (Section 3.9).
+
+### 3.4 `remove`
+
+- Usage: `pscku remove <pkg>...` with `--dry-run`, `--yes`,
+  `--plan-digest <sha256>`, `--config`/`--no-config`/`--profile`, `--offline`,
+  `--root` (read-only/dry-run only), and output flags. `--recursive` and
+  `--no-save` are not v1 options; supplying them is `usage.unknown_flag` (`2`).
+- Targets are exact installed package names only: no repository qualification,
+  version constraints, groups, paths, or option-looking strings; group targets
+  are rejected as `usage.invalid_target` (`2`). A missing target is
+  `package.not_found` (`4`).
+- Default and only v1 remove semantics use the helper action
+  `remove <exact installed names...>` mapping to
+  `pacman -R --color never -- <names>`. Dependencies remain installed and
+  modified backup files are preserved as `.pacsave` by pacman. `--recursive`,
+  `--no-save`, and any `--include-foreign`/`--include-optional` behavior are
+  deferred until reviewed chroot/helper action variants and the protected-root
+  remove-orphans policy exist. The CLI does not expose, simulate, or promise them
+  in v1, and planner requests expose no recursive/no-save options for this CLI.
+- `HoldPkg` protection is removal-only. Interactive TTY removals of held targets
+  report the warning `planner.hold.target`/plan flag and proceed to pacman's
+  preserved default-No `HoldPkg` prompt; pscku never passes `--noconfirm`, and
+  `--yes` cannot pre-answer or bypass pacman's prompt. CLI unattended/non-TTY/
+  `--no-input` mutations fail deterministically with
+  `policy.unattended_unsupported` (`5`) before config/planner resolution,
+  including held removals; `policy.holdpkg`/`planner.hold.refused` applies only
+  to planner/API-level noninteractive held-removal evaluation outside the CLI
+  unattended gate.
+- A dry-run plan lists explicit removals and backup-file risk (`.pacsave`), is
+  advisory, includes `plan_digest`, and is re-resolved and digest-revalidated
+  immediately before any real execution. Real mutations require an interactive TTY
+  and fail closed with `policy.unattended_unsupported` (`5`) otherwise. Plan-digest
+  binding and `plan.stale` behavior are the same as Section 3.3.
+- `--offline` real removals fail `offline.refused` (`3`); `--root` real removals
+  fail `policy.root_override_denied` (`5`).
+
+### 3.5 `upgrade`
+
+- Usage: `pscku upgrade` with no operands and options `--dry-run`, `--yes`,
+  `--plan-digest <sha256>`, config, `--offline`, `--root` (read-only/dry-run
+  only), and output flags. Any operand is `usage.invalid_argument` (`2`).
+- Always a full official system upgrade flow via helper action `full-upgrade`
+  (no operands) mapping to `pacman -Syu --color never`; never a standalone
+  database refresh and never an implicit downgrade. A failed full upgrade after a
+  refresh is reported as a failure and must be resolved before unrelated package
+  operations.
+- `--dry-run` uses existing cached sync databases and never refreshes them. It
+  returns candidate upgrades with `source`, `from_version`/`to_version`,
+  `plan_digest`, and a stale-age warning/label when the existing sync databases
+  are old; it does not write cache/state. Real offline upgrades are refused with
+  `offline.refused` (`3`). Real upgrades require an interactive TTY and fail
+  `policy.unattended_unsupported` (`5`) otherwise; `--yes` and `--plan-digest`
+  follow Section 3.3.
+- AUR and external packages are never automatically upgraded by `upgrade`;
+  `upgradeable` likewise reports official-repository candidates only and never
+  refreshes databases.
+
+### 3.6 `upgradeable`
+
+- Usage: `pscku upgradeable` with no operands and read-only options config,
+  `--offline` (accepted as a no-op/for cached labeling), `--root`, and common
+  output flags.
+- Lists available official upgrades from existing local sync databases only; it
+  never refreshes (`-Sy` is forbidden), never uses the network, never elevates,
+  and never writes cache/state. Empty result is success exit `0`.
+- `data` shape:
+  `{"items": [{"name": string, "current_version": string,
+  "candidate_version": string, "source": SourceRef, "ignored": boolean}],
+  "freshness": [DataFreshness]}`. `ignored` reflects `IgnorePkg`/`IgnoreGroup` or
+  a repository without `Upgrade` usage. Stale or old sync databases are labeled
+  with `fetched_at`/`age_seconds` and a warning; they are never silently treated
+  as current.
+
+### 3.7 `list`
+
+- Usage: `pscku list` with no operands. Lists installed packages from the
+  effective local package database; supports `--root` read-only inspection.
+- `data` shape: `{"items": [{"name": string, "version": string,
+  "reason": "explicit"|"dependency"|"unknown"}]}` sorted by package-name bytes.
+  `unknown` is reported, never treated as dependency.
+
+### 3.8 `source add|list|remove|enable|disable`
+
+`source` manages pscku's external-source registry at
+`$XDG_CONFIG_HOME/pscku/sources.json` (`pscku.sources.v1`). It does not modify
+`config.json`, install packages, or perform network requests.
+
+#### Registry schema (`pscku.sources.v1`)
+
+The registry is strict UTF-8 JSON (no BOM, duplicate keys, trailing data, `null`,
+or unknown keys), file mode `0600` directly inside a directory mode `0700`, owned
+by the invoking UID (or root under a root-owned authorized path), regular
+non-symlink file, with parent path components verified and no symlink traversal.
+Existing unreadable, corrupt, wrong-owner, wrong-mode, or symlinked registry fails
+closed.
+
+```json
+{
+  "schema": "pscku.sources.v1",
+  "sources": [
+    {
+      "id": "example",
+      "kind": "manifest",
+      "location": "https://example.invalid/manifest.json",
+      "fingerprints": ["0123456789ABCDEF0123456789ABCDEF01234567"],
+      "allowed_origins": [],
+      "enabled": true,
+      "limits": {
+        "manifest_bytes": 1048576,
+        "signature_bytes": 65536,
+        "max_packages": 4096,
+        "max_package_bytes": 2147483648,
+        "staleness_seconds": 86400
+      }
+    }
+  ]
+}
+```
+
+Schema rules (all fields required; no unknown keys anywhere):
+
+| Field | Type and rule |
+| --- | --- |
+| `schema` | Exactly `"pscku.sources.v1"`. |
+| `sources` | Array of source objects; unique `id`s; registry order is resolution order. |
+| `id` | Must match `^[a-z0-9][a-z0-9_-]{0,31}$`; reserved names (`official`, `external`, `aur`, `local`) rejected. |
+| `kind` | Exactly `"manifest"` in v1. Any registry `kind` other than `"manifest"` (including historical `"pacman-repo"`) fails closed at load with `policy.source_unsupported` (`5`) until a verified adapter contract exists. |
+| `location` | Remote: absolute `https://` URL with no userinfo/query/fragment/backslash/control. Local: absolute directory path without NUL/control/traversal ambiguity (`manifest` points to the directory containing `manifest.json` and `manifest.json.sig`). Plain HTTP, other schemes, and `file://` URLs are rejected. |
+| `fingerprints` | Non-empty array of unique full 40- or 64-hex OpenPGP fingerprints, normalized uppercase. v1 rejects unsigned/no-fingerprint sources; local sources require signatures too in this narrower v1 policy. |
+| `allowed_origins` | Array (possibly empty) of exact `https://host[:port]` origins with no path/query/fragment/userinfo; exact-match semantics. |
+| `enabled` | JSON boolean; toggled only by `source enable|disable`. |
+| `limits.manifest_bytes` | Positive integer, `1..16777216` (default `1048576`). |
+| `limits.signature_bytes` | Positive integer, `1..1048576` (default `65536`). |
+| `limits.max_packages` | Positive integer, `1..65536` (default `4096`). |
+| `limits.max_package_bytes` | Positive integer, `1..17179869184` (default `2147483648`). |
+| `limits.staleness_seconds` | Positive integer, `1..2592000` (default `86400`). |
+
+Registry writes are serialized by an advisory lock and committed with a
+same-directory temporary file, `fsync`, atomic rename, and directory `fsync`;
+existing registry state that is unreadable, corrupt, or insecure fails closed
+without truncation or repair.
+
+- `pscku source add <id> <location> [--kind manifest]
+  [--fingerprint <hex>]... [--allowed-origin <https-origin>]...
+  [--key-file <path>]...`
+  - `<id>` validates as above; duplicate id is `source.exists` (`5`).
+  - `--kind` defaults to and accepts only `"manifest"` in v1. `--kind
+    pacman-repo` is recognized-but-unsupported and fails
+    `policy.source_unsupported` (`5`) before config loading/resolution and before
+    writing the registry; any other unknown `--kind` value fails
+    `usage.invalid_argument` (`2`). A registry entry with `kind` other than
+    `"manifest"` fails closed at load with `policy.source_unsupported` (`5`).
+  - At least one `--fingerprint` is required. Fingerprints are normalized to
+    uppercase. `--allowed-origin` is repeatable and accepts only exact HTTPS
+    origins as defined above.
+  - `--key-file <path>` is repeatable and explicitly imports public key material
+    into pscku's managed per-source keyring under
+    `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (private directory `0700`, files
+    `0600`, no symlinks, atomic publication). Key files are validated with the
+    fixed `/usr/bin/gpg` contract of Section 6.2 using a private homedir and
+    sanitized environment; every configured `--fingerprint` must resolve to a
+    primary key present in the managed keyring, and every primary fingerprint
+    supplied by an imported key file must be listed in `--fingerprint`. Any
+    mismatch, missing key, private/secret key packet, malformed key file, or
+    expired/revoked key fails closed (`verification.failed`, `5`) and no registry
+    entry is written. Without `--key-file`, all fingerprints must already exist
+    in the managed keyring; otherwise `source add` fails closed with
+    `verification.failed` (`5`).
+  - A `manifest` location points to the manifest file (remote) or the directory
+    containing `manifest.json` and `manifest.json.sig` (local). Unsigned or
+    no-fingerprint trust modes are not accepted in v1.
+  - Success writes the source into the registry in append order with the
+    documented default limits and returns `{"source": Source}`. No manifest is
+    fetched until a later read-only resolution.
+- `pscku source list` returns `{"sources": [Source]}` in registry/resolution
+  order. `Source` contains all fields of the schema above
+  (`id`, `kind`, `location`, `fingerprints`, `allowed_origins`, `enabled`,
+  `limits`). A `source add` request with `--kind pacman-repo` fails
+  `policy.source_unsupported` (`5`); pacman-repo adapter support is deferred.
+- `pscku source enable <id>` / `source disable <id>` atomically set `enabled` and
+  return `{"source": Source}`. Missing id is `source.not_found` (`4`). Missing
+  id/idempotent same-state behavior is deterministic: enabling an enabled source
+  or disabling a disabled source succeeds without rewriting unrelated fields.
+- `pscku source remove <id>` requires explicit destructive confirmation on an
+  interactive TTY before deleting anything: pscku prints that the registry entry,
+  per-source durable revision/rollback/replay state at
+  `$XDG_STATE_HOME/pscku/v1/sources/<id>.json`, and the managed keyring
+  `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` will be deleted and that re-adding the
+  id starts with fresh rollback/equivocation memory. The user must type the exact
+  `<id>` to confirm; any other input, EOF, or `cancel` cancels with `cancelled`
+  (`5`). A non-TTY or `--no-input` invocation fails with `consent.required` (`5`)
+  and deletes nothing. `--yes` is not accepted by `source`. Successful removal
+  records a durable `SOURCE_REMOVE` consent record under
+  `$XDG_STATE_HOME/pscku/v1/consents/` (Section 10.1). Missing id is
+  `source.not_found` (`4`). Success data is `{"removed": {"id": "<id>"}}`.
+- `--config`, `--no-config`, `--profile`, `--offline`, `--root`, `--source`,
+  `--dry-run`, `--yes`, and `--plan-digest` restrictions for `source` are listed
+  in Section 4. `--quiet`/`--verbose` are accepted common presentation flags
+  for `source`.
+
+### 3.9 `aur search|info|review|build|install`
+
+The `aur` group is the only v1 path for AUR work. It never runs as root, never
+sources or executes a `PKGBUILD` for metadata, and keeps review, build, and
+install as separate gates. `install` never consults the AUR.
+
+- **Multi-pkgbase ambiguity:** if an AUR operand package name maps to more than one
+  package base (for example split-package ambiguity), pscku returns an ordered
+  `choice.required` (`5`) error listing the candidate pkgbases deterministically
+  and instructing the user to rerun the `aur` command with an exact `<pkgbase>`.
+  There is no interactive pkgbase-selection prompt; v1 provider-only choice rules
+  apply (Section 9.1).
+- `pscku aur search <query>...`: read-only AUR RPC metadata search. Each query
+  term is validated as in Section 6.5 (minimum two characters). No PKGBUILD,
+  `makepkg`, or shell is executed. `data` is
+  `{"items": [SearchItem], "freshness": [DataFreshness]}` with `source.kind:
+  "aur"` and `source.id: "aur"`.
+- `pscku aur info <pkgbase-or-pkgname>...`: read-only exact metadata lookup,
+  resolving names to `pkgbase` via batched AUR RPC requests (Section 6.5).
+  Missing names fail `package.not_found` (`4`) with `data: null`; no partial
+  list. Entries never imply review or approval.
+- `pscku aur review <pkgbase> [--commit <full-sha>]`:
+  - Resolves/validates `pkgbase`; if `--commit` is absent, resolves the current
+    remote `HEAD` to an exact full commit SHA and displays it. `--commit` accepts
+    only an exact full 40- or 64-lowercase-hex commit object that exists in the
+    fetched repository; abbreviated refs and moving branch names are rejected
+    (`usage.invalid_argument`, `2`) or missing objects are `review.not_found`
+    (`4`).
+  - Fetches/checks out only the exact commit into a controlled temporary review
+    workspace (no submodules, no repository hooks, sanitized Git environment) and
+    presents the complete tracked file list and complete diff from the last
+    approved commit (or all files for a new base). It highlights `.install`,
+    hooks, scripts, patches, symlinks, source URLs, checksum/`SKIP`/weak-hash
+    findings, VCS sources, local paths, and `validpgpkeys`; `.SRCINFO` is parsed
+    only by a bounded pure parser.
+  - Review requires an interactive TTY. After displaying the review, pscku prompts
+    on stderr for the literal typed word `approve` (default/cancel on anything
+    else). Only an interactive typed `approve` creates an approval; `--yes` is
+    not applicable to `aur` commands (`usage.unsupported_flag`, `2`) and can
+    never substitute for approval. Non-TTY, `--no-input`, EOF, or mismatch fails
+    `review.required` (`5`) or `cancelled` (`5`) as applicable and writes no
+    approval record.
+  - On approval, pscku atomically writes a durable record with schema
+    `pscku.aur.approval.v1` under
+    `$XDG_STATE_HOME/pscku/v1/approvals/<approval-key>.json` (directory `0700`,
+    file `0600`, no symlinks), where `<approval-key>` is the lowercase SHA-256
+    hex of `pkgbase + "\0" + commit`. The record contains `schema`,
+    `pkgbase`, `commit` (exact full SHA), `files` (complete ordered list of
+    `{"path": string, "mode": "100644"|"100755", "sha256": string}` over all
+    reviewed files, where `mode` records the executable bit as git-style mode),
+    and `created_at` (UTC RFC 3339). Approval binds `pkgbase` + exact commit +
+    per-file mode + SHA-256 content hashes; any commit/file/rename/delete/symlink
+    or mode change invalidates it and requires re-review.
+  - `--dry-run` is not a v1 `aur review` option; review is interactive by design.
+  - On success data is `{"approval": {"pkgbase", "commit", "schema":
+    "pscku.aur.approval.v1", "files": [...], "created_at"}}` (or a summary
+    including those fields). In `--json` mode the review presentation goes to
+    stderr and stdout carries only the envelope.
+- `pscku aur build <pkgbase> [--commit <full-sha>] [--allow-network]`:
+  - Resolves the exact commit (selected `--commit` or current HEAD resolved to
+    full SHA) and requires a valid `pscku.aur.approval.v1` record matching that
+    `pkgbase`, exact commit, and current reviewed file paths/modes/SHA-256 hashes.
+    Missing required approval fails `review.required` (`5`); an explicitly
+    referenced/queried missing approval record is `review.not_found` (`4`); an
+    existing mismatched/invalid approval record fails `verification.failed` (`5`)
+    with diagnostic `planner.review.invalid_approval`. Invalid/mismatched approval
+    is never mapped to `review.required`. All fail before fetching a build
+    workspace, invoking `makepkg`, or any build action. Diagnostics preserve the
+    planner code in `error.details.diagnostics`.
+  - v1 uses the fixed `bwrap` sandbox only; builds run as the invoking unprivileged
+    user in a fresh private workspace with sanitized environment, no host home/
+    agents/sockets, no `--install`/`--syncdeps`, no integrity-bypass flags, and
+    validated untrusted outputs. `aur.build.backend` is a closed schema enum
+    `bwrap|nspawn|podman` (default `bwrap`); `aur.build.network` (default
+    `false`) and `aur.build.install_after_build` (default `false`) are recognized
+    closed-schema config keys, not unknown-key errors. Invalid enum/type/unknown
+    keys fail in the config error family (`config.enum`/`config.type`/`config.unknown_key`, exit `3`).
+    Schema-valid non-`bwrap` values `nspawn`/`podman` are recognized but
+    unsupported in v1 and fail `sandbox.unavailable` (`3`) before build;
+    effective `install_after_build = true` is rejected before build with
+    `policy.install_after_build_unsupported` (`5`); effective `network = true` is
+    rejected with `policy.refused` (`5`) in v1. Network-enabled builds are only
+    possible per invocation via `--allow-network` plus explicit interactive TTY
+    confirmation (default no) recorded as an `AUR_BUILD_NETWORK` consent (Section
+    10.1), and are never allowed noninteractively/`--no-input`
+    (`consent.required`, `5`).
+  - **Build dependency surface:** `build_depends` and `check_depends` must already
+    be satisfied in the fixed administrator-provisioned `bwrap` rootfs. v1 never
+    auto-installs AUR build/check dependencies (no `makepkg --syncdeps`, no pacman
+    mutation). Any unmet build or check dependency fails the build with
+    `build.failed` (`1`) and `error.details.diagnostics` containing the canonical
+    `Diagnostic` code `planner.build.dependency_unmet` (with dependency and
+    declaring package details).
+  - Build success never authorizes installation. Success data includes
+    `{"pkgbase", "commit", "artifacts": [{"filename", "sha256", "size"}],
+    "approval": "<approval-key>"}` (bounded; raw build logs stay on stderr/
+    verbose output). `--dry-run` is not a v1 `aur build` option.
+  - Build is unprivileged; an existing valid approval permits non-interactive
+    build only when no interactive confirmation (`--allow-network`) is requested
+    and sandbox preflight succeeds. Noninteractive runs cannot create or modify
+    approvals.
+- `pscku aur install <pkgbase>`:
+  - Separate explicit install step and never implied by `aur build`.
+  - Fails closed in v1 before any fetch/build/elevation with
+    `policy.verified_staging_unavailable` (`5`) until a root-side staged
+    verification capability exists for AUR artifacts. It does not pass a
+    user-writable package path to root or weaken pacman signature policy.
+- `--offline` for AUR search/info uses cached metadata only with freshness labels;
+  missing/stale data blocks a new plan/build as described in Section 6.4. Offline
+  build/review cannot fetch a missing commit and fails closed (`source.unavailable`,
+  `3`). `--root` is rejected on AUR commands as `usage.unsupported_flag` (`2`).
+
+### 3.10 `repair`
+
+- Usage:
+  `pscku repair [--checkpoint] [--quarantine] [--release-pins]
+  [--cache-maintenance] [--acknowledge-operation <operation-id> --resolution
+  <no-change-verified|partial-accepted|administrator-will-repair>]`.
+  At least one action flag is required; none is `usage.missing_argument` (`2`).
+  `<operation-id>` must be a random opaque safe filename of 1-128 ASCII bytes
+  matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; malformed ids are
+  `usage.invalid_argument` (`2`), and a well-formed id with no matching
+  operation/journal is `state.operation_not_found` (`4`).
+- `repair` performs only idempotent pscku-owned recovery under the appropriate
+  state/cache lock and only after re-validating state:
+  - `--checkpoint`: rebuild a missing or stale `checkpoint.json` from a valid
+    contiguous immutable event log (atomic temp+fsync+rename+dir fsync), preserving
+    all events;
+  - `--quarantine`: quarantine corrupt pscku-owned state/journal files with a
+    bounded reason record without resetting history automatically;
+  - `--release-pins`: release stale pscku pins/leases only after confirming no
+    unresolved operation or active child references them;
+  - `--cache-maintenance`: acquire the exclusive pscku cache-maintenance lock
+    under the private state/cache lock hierarchy, remove only known pscku-owned
+    temp/orphan files and workspaces, recompute cache usage from real files, and
+    quarantine corrupt pscku cache entries with reason records. It preserves
+    blobs/entries referenced by unresolved operations or active pins/leases and
+    never deletes/modifies pacman cache, pacman databases, `db.lck`, keyring, or
+    package files;
+  - `--acknowledge-operation <id> --resolution ...`: record explicit
+    operator acknowledgment/evidence (actor, time, resolution) for an unresolved
+    operation after read-only evidence; never rewrites/purges prior events and
+    never marks host package state changed by pscku.
+- **Ordinary read/verify quarantine exception:** ordinary cache reads/verification
+  may atomically quarantine only the specific corrupt blob or metadata entry they
+  just verified, under short resource+state locks and with a reason record. That
+  narrow exception performs no bulk cleanup, no usage recomputation, and requires
+  no confirmation. Bulk cache maintenance remains exclusively
+  `pscku repair --cache-maintenance` under the exclusive cache-maintenance lock
+  and TTY confirmation.
+- `repair` never deletes/modifies pacman's `db.lck`, pacman sync/local databases,
+  pacman cache/log/keyring, package files, or any host package state; it never
+  elevates, runs `pacman` mutations, downgrades, or retries an uncertain
+  transaction. Corrupt/unresolved evidence is preserved/quarantined, never
+  silently reset.
+- Confirmation is required: `repair` prints the planned pscku-owned actions and
+  requires an interactive TTY confirmation with default no (`y`/`yes` only);
+  non-TTY, `--no-input`, EOF, or decline fails with `consent.required`/`cancelled`
+  (`5`) and makes no change. `--yes` is not accepted by `repair` in v1.
+- Success data is
+  `{"repaired": [{"action": string, "target": string, "result": "ok"}],
+  "acknowledged_operations": [string]}`. Action names include
+  `"checkpoint_rebuild"`, `"quarantine"`, `"release_pins"`,
+  `"cache_maintenance"`, and `"acknowledge_operation"`.
+- An unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` operation blocks new package
+  mutations with `state.unresolved_operation` (`5`) until resolved by `repair`
+  acknowledgment and/or new evidence. `doctor` remains read-only and reports the
+  condition but never repairs it. `repair --cache-maintenance` is the only v1
+  cache-maintenance API; it never acts as a generic cache/GC or package-system
+  repair command.
+
+### 3.11 `doctor`
+
+- Usage: `pscku doctor` with no operands. `doctor` is always read-only and
+  offline: it performs no network access, writes, cache/state creation, lock
+  creation or deletion, elevation, or package mutation.
+- Checks include, as available: config/environment resolution; pacman and
+  `pacman-conf` presence/version; effective package paths and lock path; source
+  registry validity; state/cache directory ownership, modes and filesystem
+  assumptions; unresolved transaction journal state; read-only lock observations;
+  cached artifact/reference consistency; managed keyring presence/validity; and
+  helper/builder/stager capability availability. It never deletes or repairs
+  locks, state, or packages.
+- Check entries are `{"id": string, "status": "ok"|"warn"|"error",
+  "message": string, "details": object}` (`details` optional). With only
+  `ok`/`warn`, `data` is `{"healthy": true, "checks": [...]}` and exit is `0`.
+  Any `error` makes the envelope `ok: false` with `error.code: "doctor.findings"`
+  (`1`), `data: null`, and the checks in `error.details.checks`. Warnings do not
+  make the envelope fail.
+
+### 3.12 `version` and `help`
+
+- `pscku version` and `pscku --version` do not load configuration. JSON data is
+  `{"name": "pscku", "version": string}`; human output is one line
+  `pscku <version>`.
+- Accepted help forms: `pscku help`, `pscku help <command...>` space-separated
+  paths (`pscku help source add`, `pscku help aur review`), canonical dotted
+  token form (`pscku help source.add`, `pscku help aur.review`), group help via
+  `pscku source --help`, `pscku aur --help`, `pscku help source`, `pscku help
+  aur`, and per-command `pscku <command> --help`/`-h`. Generates help to stdout
+  and exits `0` without loading config. Unknown topic is exit `2` with
+  `usage.unknown_command`; extra/invalid topic tokens are exit `2` with
+  `usage.invalid_argument`. JSON data is `{"topic": string, "text": string}`
+  where `topic` is the canonical dotted command path or group path (or `"pscku"`
+  at the root).
+
+## 4. Options
+
+### 4.1 Common options
+
+| Option | Value | Applicability | Behavior |
+| --- | --- | --- | --- |
+| `-h`, `--help` | none | All | Help for selected root/group/command path or command via `--help`/`-h`; accepts group help (`source --help`, `aur --help`) and `help` forms in Section 3.12; wins over validation once path valid; no config load; exit `0`. |
+| `--version` | none | All | Version output; no config load; exit `0`. |
+| `--json` | none | All | One `pscku.output.v1` envelope on stdout; disables color/progress/pager; does not imply `--yes`, `--no-input`, or `--offline`. |
+| `--color <auto\|always\|never>` | enum | All | Controls ANSI color for human output. Explicit CLI value overrides config/profile, `NO_COLOR`, and TTY detection. Config/profile `ui.color` (`always`/`never`) overrides `NO_COLOR`; `auto` honors non-empty `NO_COLOR`, `TERM=dumb`, and per-stream TTY detection. `--json` is always uncolored. |
+| `--no-color` | none | All | Equivalent to `--color=never`. A conflicting explicit `--color=always` is `usage.conflict`. |
+| `--quiet` | none | All operational commands | Sets presentation verbosity to `quiet` (overrides `ui.verbosity`); suppresses non-essential human progress, headers, and chatter. Never suppresses requested data, errors, warnings/security warnings, required mutation results, or changes JSON fields/schema. Conflicts with `--verbose`. |
+| `--verbose` | none | All | Sets presentation verbosity to `verbose` (overrides `ui.verbosity`); extra diagnostics on stderr only; never changes JSON stdout, never dumps env/config/secrets. Conflicts with `--quiet`. |
+| `--no-input` | none | All operational commands | Disables every prompt, including confirmation, provider choice, AUR review, and elevation prompt forwarding, even on a TTY. Does not imply consent. Real package mutations with `--no-input` fail closed with `policy.unattended_unsupported` (`5`) before elevation. |
+| `--config <path>` | path | Operational commands; ignored without loading by help/version | Uses only this config file (and its includes). No `~`, env, glob, or URI expansion; `-` is rejected. Mutually exclusive with `--no-config`. |
+| `--no-config` | none | Same as `--config`; rejected by `source` | Disables config discovery, `PSCKU_CONFIG`, `PSCKU_PROFILE`, profiles, and managed external-source registry for this invocation. Mutually exclusive with `--config`/`--profile`. |
+| `--profile <name>` | `^[a-z0-9][a-z0-9_-]{0,31}$` | Same as `--config`; rejected by `source` | Selects a profile per the config contract; unknown profile is `config.profile_unknown` (`3`). Mutually exclusive with `--no-config`. |
+| `--offline` | none | `search`, `info`, `upgradeable`, `list`, `doctor`, `aur search`, `aur info`, `aur review`, `aur build`, `aur install`, and `install`/`remove`/`upgrade` with `--dry-run` | No network attempts. Real package mutations are refused with `offline.refused` (`3`) before network/elevation; read-only queries use fully verified cached metadata only, labeled offline/stale with `fetched_at`/`revision`/`age_seconds`; stale/missing cached metadata blocks new plans requiring fresh data. No silent stale override exists in v1; official sync-DB preview staleness is warned explicitly (Section 6.4). |
+| `--root <path>` | absolute existing directory | `search`, `info`, `list`, `upgradeable`, `doctor`, and `install`/`remove`/`upgrade` with `--dry-run` | Unprivileged read-only alternate package root. Uses consistent `--root`-aware pacman-conf/query resolution; canonical root plus DBPath/CacheDir/db.lck/hook paths are included in plan context/digest. Never forwarded to the helper; real mutations fail `policy.root_override_denied` (`5`); non-host-root plans cannot authorize mutation. Unsupported commands (including all `aur` commands) reject it as `usage.unsupported_flag` (`2`). |
+
+`source` subcommands reject `--config`, `--no-config`, `--profile`, `--offline`,
+`--root`, `--source`, `--dry-run`, `--yes`, and `--plan-digest` with
+`usage.unsupported_flag` (except where a specific confirmation/error rule above
+applies to `source remove`); `--quiet`/`--verbose` are accepted common
+presentation flags. `aur search`/`info` accept config/profile/offline;
+`aur review`/`build`/`install` accept config/profile/offline (subject to the
+offline/confirmation rules above) and reject `--root` and `--source` with
+`usage.unsupported_flag`. `aur install` always fails closed with
+`policy.verified_staging_unavailable` (`5`) when reached. Help/version accept but ignore operational flags and
+never load config. `list` and `doctor` accept `--offline` as a no-op because
+they make no network calls.
+
+### 4.2 Local options
+
+| Option | Value | Commands | Behavior |
+| --- | --- | --- | --- |
+| `--dry-run` | none | `install`, `remove`, `upgrade` | Read-only plan/preview; no confirmation prompt, elevation, or package/config/durable-state mutation (including cache/state/journal/approvals). Online mode may perform read-only network metadata requests to build an in-memory snapshot. With `--yes` it still produces only a dry-run. |
+| `--yes` | none | `install`, `remove`, `upgrade` | Suppresses pscku's confirmation prompt only for a fully resolved, revalidated plan on an interactive TTY. Binds to the revalidated resolved plan digest; never maps to `pacman --noconfirm`, never answers pacman prompts, and never bypasses unattended policy, provider choices, review, `HoldPkg`, verification, root/offline policy, or authentication. |
+| `--plan-digest <sha256>` | exact `sha256:<64 lowercase hex>` | `install`, `remove`, `upgrade` | Binds execution (or a new dry-run comparison) to a prior preview's exact `plan_digest`. Drift or mismatch fails `plan.stale` (`5`) with no elevation. |
+| `--source <auto\|official\|external\|aur>` | enum, default `auto` | `search`, `info` only | Read-only source restriction/order selector. Not a mutating-install selector. On `install`/`remove`/`upgrade`, source selection is unsupported: `--source external`/`aur` fails `policy.source_unsupported` (`5`), and any other inapplicable `--source` use is `usage.unsupported_flag` (`2`). |
+| `--kind <manifest>` | enum, default `manifest` | `source add` | Selects the external-source format. Only `manifest` is accepted in v1; `--kind pacman-repo` is recognized-but-unsupported and fails `policy.source_unsupported` (`5`) before config loading/resolution (same pre-config exception bucket as `--source external|aur` on mutations); any other unknown value is `usage.invalid_argument` (`2`). |
+| `--fingerprint <hex>` | 40 or 64 hex chars, repeatable | `source add` | Required at least once; trusted full OpenPGP fingerprint(s), normalized uppercase. |
+| `--allowed-origin <origin>` | exact `https://host[:port]`, repeatable | `source add` | Optional allowed package origins. |
+| `--key-file <path>` | literal path, repeatable | `source add` | Explicitly imports public key material into pscku's managed per-source keyring at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`; fingerprints must match configured `--fingerprint` values. |
+| `--commit <full-sha>` | 40 or 64 lowercase hex | `aur review`, `aur build` | Selects an exact commit object; abbreviated refs/branches are rejected. |
+| `--allow-network` | none | `aur build` | Requests network for this build only; requires explicit interactive TTY confirmation (default no) and is refused noninteractively/with `--no-input`. |
+| `--checkpoint`, `--quarantine`, `--release-pins`, `--cache-maintenance` | none | `repair` | Idempotent pscku-owned recovery actions defined in Section 3.10; `--cache-maintenance` acquires the exclusive cache-maintenance lock and touches only pscku-owned cache temp/orphans/usage/quarantine. |
+| `--acknowledge-operation <operation-id>` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` | `repair` | Explicit acknowledgment of an unresolved operation; malformed id is `usage.invalid_argument` (`2`), missing operation is `state.operation_not_found` (`4`). |
+| `--resolution <no-change-verified\|partial-accepted\|administrator-will-repair>` | enum | `repair` with `--acknowledge-operation` | Evidence/resolution recorded with the acknowledgment; never rewrites prior events. |
+
+Removed/deferred v1 options/selectors: `--aur`, `--no-aur`, `--recursive`,
+`--no-save`, `--include-foreign`, `--include-optional`, any hook-review
+flag/command, any GUI/askpass/elevation selector (`PSCKU_ELEVATE`,
+`PSCKU_DESKTOP_OVERRIDE`), and any silent stale override (`--allow-stale`). No
+arbitrary `pacman`/`makepkg` options are accepted. Supplying `--recursive`,
+`--no-save`, `--include-foreign`, or `--include-optional` to `remove` (or any
+command) deterministically fails `usage.unknown_flag` (`2`) before config loading
+or planner input construction; no such planner options are generated.
+
+### 4.3 Placement and conflicts
+
+- Common and local options may be placed before or after the command path and
+  before `--`; applicability is checked against the final command.
+- Conflicts (exit `2`, `usage.conflict`): `--config` + `--no-config`; `--profile` +
+  `--no-config`; `--quiet` + `--verbose`; `--no-color` + `--color=always`;
+  repeated single-value options; and any value option given twice. `--source` on
+  a mutating command is not a conflict; it follows the deterministic
+  `policy.source_unsupported`/`usage.unsupported_flag` rules in Section 4.2.
+- `--json` + `--color=...` is not a conflict; JSON output is always uncolored.
+- `--dry-run` + `--yes` is allowed; `--yes` has no effect on a dry-run.
+  `--dry-run` + `--plan-digest` is allowed and compares the newly resolved dry-run
+  digest against the supplied value (`plan.stale` on mismatch, no elevation).
+- `--yes` + `--no-input` is syntactically allowed but any real package mutation
+  with `--no-input` fails `policy.unattended_unsupported` (`5`) before elevation;
+  the pair is never a supported unattended mutation mode. Neither implies the
+  other.
+- Offline/root/unattended restrictions are precondition/policy failures
+  (`3`/`5`), not usage conflicts, because the option is meaningful for that
+  command.
+
+## 5. Argument validation and option-injection rules
+
+### 5.1 Accepted values
+
+| Item | Rule |
+| --- | --- |
+| Package name | 1-255 ASCII bytes, matching `^[A-Za-z0-9@_+][A-Za-z0-9@._+-]{0,254}$`; never starts with `.` or `-`. Exact case is preserved. |
+| Official repo qualification | Optional single `repo/` prefix on official targets; `repo` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and must exist in resolved pacman repositories; `local` is not a sync target. |
+| Install version constraint | Optional `>=`, `<=`, `=`, `>`, or `<` after the name followed by a non-empty ASCII version token (`[A-Za-z0-9@._+~:-]{1,255}`); longest operator first; no whitespace or extra operator. Not accepted by `info`, `remove`, or `aur` commands. |
+| Search term | 1-16 terms, each 1-256 bytes valid UTF-8, no NUL/control characters, not empty, not starting with `-` or `.`, and not bare `-`. Terms are literal data; regex/ERE syntax is never interpreted. AUR-eligible searches require each query term to be at least 2 bytes/chars; otherwise `usage.invalid_argument` (`2`). |
+| Source id | `^[a-z0-9][a-z0-9_-]{0,31}$`; reserved names rejected; not a path component supplied by untrusted content. |
+| Fingerprint | Exactly 40 or 64 hexadecimal characters, no spaces; normalized to uppercase. |
+| Origin | Exact HTTPS origin (`https://host` or `https://host:port`) with no path/query/fragment/userinfo; port decimal 1-65535 if present. |
+| Source location | Remote: absolute `https://` URL with no userinfo/query/fragment/backslash/control. Local: absolute directory path with no NUL/control and no traversal ambiguity. Plain HTTP, other schemes, and `file://` URLs are rejected. |
+| Key file path | Literal path, bounded 4096 bytes, no NUL/control, no `-`, no `~`/env/glob expansion; must resolve to a regular non-symlinked public key file. |
+| Config path | Literal path (relative to startup cwd allowed); no tilde/env/glob expansion; `-`, URL, empty, NUL, and non-regular final target are rejected. |
+| Root path | Absolute existing directory; no NUL/control; canonicalized before display/use; `-` rejected. Under euid 0, the alternate root and all resolved package paths must be root-owned and not user-writable. |
+| Operation id | 1-128 ASCII bytes matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; random opaque safe filename (no path separators/leading dot/hyphen); not derived from package names. Used only by `repair --acknowledge-operation`. |
+| Plan digest | Exact canonical string `sha256:` followed by 64 lowercase hexadecimal characters; must match a dry-run `data.plan_digest` exactly. |
+| AUR commit | Exact full 40- or 64-lowercase-hex commit SHA; abbreviated refs and branch names rejected. |
+| Limits | At most 256 package targets or 16 search terms per invocation; total operand bytes bounded to 64 KiB; source locations bounded to 2048 bytes; paths bounded to 4096 bytes. Exceeding a limit is a usage error, never truncation. |
+
+All validation failures use exit `2` with `usage.invalid_argument`,
+`usage.invalid_target`, or another applicable specific usage code; `details.field`
+identifies the offending argument when useful. Error messages identify the field,
+index, and rule without echoing unbounded untrusted text or credentials.
+
+### 5.2 Option injection and child execution
+
+- Operands that begin with `-` or `.`, a bare `-`, empty operands, whitespace,
+  semicolons, shell metacharacters outside the allowed grammar, paths, URLs, and
+  `..` segments are rejected even after `--`. `--` terminates pscku option parsing;
+  it does not make an invalid target valid.
+- No shell is used anywhere. Every child process is executed with a separate argv
+  slice, not `sh -c`, `sudo sh`, or a command string.
+- Internal `pacman`/`pacman-conf` invocations add `--` before targets, use fixed
+  supported flags only, set a fixed C locale for parsing (`LC_ALL=C`/`LANG=C`), and
+  force `--color never` for captured output. No arbitrary `pacman`, `makepkg`, or
+  `git` options are accepted from pscku users.
+- The privileged helper is fixed at `/usr/lib/pscku/pscku-helper`, root-owned,
+  non-setuid (`0755`), and is the only privileged pscku executable. It validates
+  the closed request grammar again; it never accepts caller-supplied
+  `--root`/`--dbpath`/`--config`/`--hookdir`/`--gpgdir`/`--cachedir`/`--logfile`
+  overrides, raw flags, paths, URLs, `-U`, `--noconfirm`, environment overrides,
+  or package-file paths. See Section 9.2 for the exact action set.
+- `pscku` never uses user-configurable helper paths, never invokes direct
+  `sudo pacman`/`doas pacman`/`pkexec pacman`, never uses `sudo -E`, `-i`, `-s`,
+  or shell fallbacks, never constructs a chain of elevation backends, and never
+  selects helper/elevator paths from `PATH`, `PSCKU_ELEVATE`,
+  `PSCKU_DESKTOP_OVERRIDE`, `SUDO_ASKPASS`, or `ASKPASS`.
+- Target count, length, and path validation occurs before any planning,
+  network, elevation, lock, or state operation. Search terms are passed as
+  literal fixed strings (escaped/filtered as needed for the backend); user ERE
+  syntax is never exposed to official search.
+
+## 6. Source selection, offline behavior, and source-specific gates
+
+### 6.1 Effective source eligibility
+
+1. Read-only effective class order comes from `sources.order` in config (default
+   `["official", "external", "aur"]`, strictly an exact permutation of those
+   three tokens), with official repositories ordered by resolved `pacman.conf`
+   order and enabled external sources ordered by registry order. `--no-config`
+   disables external sources. `sources.order` only influences read-only
+   `search`/`info`; it never enables automatic install fallback or AUR/external
+   mutation.
+2. `--source auto` uses that order for read-only `search`/`info`; `--source
+   official`, `external`, or `aur` restricts resolution to that class and does not
+   silently fall through to another class.
+3. AUR is never silently substituted for a binary candidate and is never selected
+   by `install`/`remove`/`upgrade`. `install`/`remove`/`upgrade` resolve official
+   repositories only; any explicit non-official selection attempt for a mutation
+   fails `policy.source_unsupported` (`5`). AUR work is exclusively explicit via
+   `pscku aur ...`.
+4. No source substitution is silent. Shadows, enabled/disabled choices, rejected
+   invalid sources, version deltas, and stale metadata are reported as warnings or
+   plan fields.
+5. `--offline` allows only cached verified metadata/artifacts for read-only
+   operations; missing/stale data blocks new plans and is never a network attempt
+   or silent stale override.
+
+### 6.2 External source gate, trust, and metadata limits
+
+External sources are read-only catalogs in v1. `search`, `info`, and read-only
+source inspection are available; external package installation is not part of
+the v1 CLI and any attempt to plan/install from an external source fails closed
+(see below) before consent or elevation.
+
+- **Registry admission:** `$XDG_CONFIG_HOME/pscku/sources.json` conforms to the
+  strict `pscku.sources.v1` schema in Section 3.8. Unsigned or local
+  no-fingerprint sources are explicitly rejected by a narrower v1 policy; only
+  `--kind manifest` is accepted in v1 and it requires configured full
+  fingerprints, including for local sources. `--kind pacman-repo` is
+  recognized-but-unsupported and fails `policy.source_unsupported` (`5`) before
+  config loading/resolution (any other unknown `--kind` value is
+  `usage.invalid_argument`, `2`); a registry entry with `kind` `pacman-repo` (or
+  any value other than `manifest`) fails closed with `policy.source_unsupported`
+  (`5`) at load until a verified adapter contract exists.
+- **Key material:** explicit public-key import happens only through
+  `source add --key-file` into the pscku-managed per-source keyring under
+  `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`; no keys are fetched from keyservers or
+  auto-imported during verification. Fingerprints in the keyring and registry
+  must match exactly.
+- **Manifest verification:** detached OpenPGP signature verification uses the
+  fixed absolute `/usr/bin/gpg` executable (never PATH lookup) with a sanitized
+  environment, a private per-source homedir containing only managed public
+  keyring/config, `--status-fd` machine parsing, and no inherited user
+  `gpg.conf`, `GNUPGHOME`, `GPG_AGENT_INFO`, SSH/GPG agent sockets, or arbitrary
+  agent environment. Verification is over the exact raw `manifest.json` bytes
+  before JSON parsing. Parsing requires a valid signature from an expected full
+  fingerprint and fails closed on expiry, revocation, disabled/unknown key,
+  missing/invalid signature, malformed/truncated status output, or clock-skew
+  conditions. Schema, signature, origin, revision/rollback, size/package-count
+  limits from the registry, and all-or-nothing validation are enforced; failures
+  contribute no candidates and report a structured error/warning without silent
+  fallback.
+- **No dependency metadata in manifest v1:** external signed manifests carry
+  identity and artifact verification data only and lack dependency/provides/
+  conflict metadata. `search`/`info` and a `--dry-run` may list verified metadata
+  as read-only catalog information, but any external package resolution requiring
+  dependency metadata must fail closed (clear metadata-unavailable error
+  `policy.metadata_unavailable`, `5`, or `policy.verified_staging_unavailable`,
+  `5`, where installation would otherwise be reached) until a verified
+  pacman-repo adapter contract and/or verified dependency metadata exists. pscku never infers dependencies
+  from unverified artifacts or silently extends manifest v1.
+- A source whose signature/schema/trust/rollback/revision validation fails
+  contributes no candidates and reports a structured error/warning; it never
+  causes a silent fallback to AUR or another source.
+
+### 6.3 AUR review and build gate
+
+- AUR operations are explicit: `pscku aur search|info|review|build|install` as
+  defined in Section 3.9. `search`/`info` are read-only metadata and never execute
+  `PKGBUILD`, `makepkg`, or Bash.
+- `aur review` presents every repository file and the complete diff for the exact
+  commit and binds typed approval to `pkgbase` + exact commit SHA + per-file
+  mode (`100644`/`100755`) + SHA-256 content hashes in a durable
+  `pscku.aur.approval.v1` record under `$XDG_STATE_HOME/pscku/v1/approvals/`.
+  Any commit/file/rename/delete/symlink/mode change or missing commit invalidates
+  approval. Noninteractive runs cannot create approval, and `--yes` cannot satisfy
+  review.
+- `aur build` requires a valid matching approval and uses the fixed `bwrap`
+  sandbox; network is off by default and `--allow-network` requires explicit
+  interactive TTY confirmation recorded as `AUR_BUILD_NETWORK` consent;
+  `install_after_build = true` is rejected. `aur.build.backend` is a closed
+  schema enum `bwrap|nspawn|podman` (default `bwrap`); `aur.build.network`
+  (default `false`; effective `true` rejected `policy.refused`, `5`) and
+  `aur.build.install_after_build` (default `false`; effective `true` rejected
+  `policy.install_after_build_unsupported`, `5`) are recognized closed-schema
+  keys, not unknown-key config errors. Invalid enum/type/unknown config keys fail
+  in the config error family (`config.enum`/`config.type`/`config.unknown_key`, exit `3`);
+  schema-valid non-`bwrap` values `nspawn`/`podman` are recognized but
+  unsupported in v1 and fail `sandbox.unavailable` (`3`) before build.
+  `--allow-network` per-invocation TTY consent is the only way to enable a
+  network build in v1.
+  Build/check dependencies must already be present in the fixed
+  administrator-provisioned rootfs; unmet dependencies fail `build.failed` (`1`)
+  with canonical `planner.build.dependency_unmet` diagnostic details and are
+  never auto-installed.
+- `aur install` is a separate explicit step that fails closed in v1 with
+  `policy.verified_staging_unavailable` (`5`) until root-side staged verification
+  exists. No `makepkg --install`/`--syncdeps` or privileged build path is used.
+- AUR/external/local package-file installation is blocked in v1; the root-owned
+  hook-policy enforcement required for such packages is deferred (Section 6.6).
+
+### 6.4 Offline, staleness, and dry-run boundary
+
+- **Offline mutations:** `--offline` (or effective `network.offline = true`/
+  `PSCKU_OFFLINE=true`) refuses every real package mutation (`install`, `remove`,
+  `upgrade`) with `offline.refused` (`3`) before network, plan execution, or
+  elevation. `aur install` fails `policy.verified_staging_unavailable` (`5`).
+  AUR build/review needing network for a missing commit fails closed.
+- **Freshness labeling:** cached metadata is labeled offline/stale with
+  `offline`, `stale`, `fetched_at` (UTC RFC 3339 or null), `revision` (source
+  revision integer/string or null), and `age_seconds` (integer or null). Age is
+  computed from local successful fetch/verification time; clock rollback or
+  unknown age is treated as stale/unknown, never fresh.
+- **No stale override:** v1 has no `--allow-stale`, config stale bypass, or silent
+  stale override. Stale or missing cached metadata beyond registry limits blocks
+  any new plan/install/upgrade resolution (and external/AUR build) that requires
+  fresh data rather than authorizing it; missing offline artifacts/commits/
+  metadata fail with `offline.metadata_unavailable` (`3`) or `source.unavailable`
+  (`3`). Verified cached read-only results may be shown only with explicit
+  offline/stale labels.
+- **Official sync databases:** pscku never refreshes sync databases for
+  `install` or standalone refresh. `upgrade --dry-run`, `upgradeable`, and
+  read-only queries explicitly use existing cached sync databases and report
+  stale age warnings/labels (a visible condition, not a silent fresh claim);
+  `upgrade` real execution is full `-Syu` and is refused offline. Missing sync
+  databases required for a new plan fail closed; there is no silent stale
+  override.
+- **Dry-run boundary:** `--dry-run` performs no package/config/durable-state
+  mutation and no elevation. In online mode the CLI may perform read-only network
+  metadata requests to build an in-memory snapshot (for example verifying a
+  manifest or checking read-only metadata), but it must not write cache, state,
+  journal, or approvals and must not mutate the package system. The
+  planner's `resolve` stage itself remains pure and deterministic; these
+  read-only transport steps belong to the CLI/intake boundary. See Section 14.
+- `--dry-run` never prompts or creates approvals. A blocked preview returns
+  `ok: false`/`data: null` with structured diagnostics in `error.details`; it does
+  not return a success envelope with a blocked `data.plan`.
+
+### 6.5 Search and info semantics
+
+- **Official search:** search terms are literal data passed as separate argv
+  elements; pscku escapes/filters so terms are matched as fixed strings, not user
+  EREs. Multiple terms are ANDed across official package name/description
+  matching; no regex/ERE syntax is exposed in v1. No matches returns exit `0` with
+  empty `items`.
+- **External search/info:** verified metadata entries are searched with the same
+  literal AND semantics; invalid/unverified sources contribute nothing. Same-source
+  exact-architecture and `any` entries are distinct output entries (same
+  deterministic ordering as Section 3.1/3.2) and are never silently collapsed;
+  package resolution prefers the exact target architecture over `any` within that
+  source.
+- **AUR search:** each query term is a separate validated AUR RPC query (minimum
+  2 characters/bytes, 1-16 terms, valid UTF-8, no controls, not leading `-`/`.`);
+  pscku intersects results by package name to preserve AND semantics and sorts
+  deterministically. RPC results are bounded: a v1 query/result cap of 500 items
+  per normalized result set and the server's `Too many package results.` error
+  fail closed with `usage.invalid_argument` (`2`, hint to narrow the query) or
+  `upstream.failed` (`1`) for transport/response-bound failures; responses are
+  never silently truncated. `Query arg too small.` maps to `usage.invalid_argument`
+  (`2`), `Incorrect by field specified.` (if a future validated `by` is exposed)
+  maps to `usage.invalid_argument` (`2`), 404/plain-text/transport/malformed
+  responses map to `upstream.failed` (`1`), and empty exact info results map to
+  `package.not_found` (`4`). AUR RPC/metadata cache is never approval.
+- **Info batching:** `info`/`aur info` deduplicate and batch AUR exact lookups at
+  up to 100 package names/request with bounded URL/body lengths; batch failure is
+  `upstream.failed` (`1`); every requested name must resolve or the whole command
+  fails `package.not_found` (`4`).
+
+### 6.6 Hook policy v1
+
+- pscku v1 installs official-repository packages only and **preserves host pacman
+  hook/scriptlet configuration** (`HookDir`, pacman.conf settings, `NoUpgrade`,
+  `NoExtract`) via the fixed helper's normal pacman invocation. pscku never uses
+  `--dbonly`/`--noscriptlet`/other hook bypasses and never reimplements hook
+  execution.
+- There are **no hook review commands, options, or config keys in v1**.
+  `hooks-policy.md` review/allowlist/deny modes are deferred; unrelated config
+  keys are rejected as unknown.
+- AUR/external/local package-file installation remains blocked in v1 until future
+  root-owned hook-policy enforcement exists inside the privileged boundary (along
+  with verified staging). pscku never claims such installs are hook-reviewed.
+- Completed mutation results include `manual_effect_flags` using the fixed token
+  set `"hooks"`, `"scriptlets"`, `".pacnew"`, `"reboot"` for effects that pacman
+  may have performed or that require manual verification. Hook/scriptlet success
+  is never inferred from pacman exit `0`; exit `0` only reports pacman's exit and
+  pscku records manual/unverified effects honestly.
+- Dry-run previews are advisory: `pacman --print`/planner previews do not execute
+  hooks/scriptlets and cannot prove actual post-transaction hook effects.
+
+### 6.7 Root invocation rules
+
+- If pscku is invoked with `euid 0`, the root-execution gate runs before config
+  loading, operand processing, network access, or any user config/state/cache/log
+  access, and refuses side-effect-free: mutating/build/state/config-writing
+  commands (`install`, `remove`, `upgrade` without `--dry-run`,
+  `aur review`/`build`/`install`, `repair`, and
+  `source add`/`remove`/`enable`/`disable`) fail immediately with
+  `policy.root_execution_denied` (`5`). The helper is the only root pscku
+  component and is never used to orchestrate root builds.
+- Root read-only invocations (`search`, `info`, `upgradeable`, `list`, `doctor`,
+  `source list`, `aur search`, `aur info`, `version`, `help`, and
+  `install`/`remove`/`upgrade --dry-run`) are allowed only when every accessed
+  config, source registry, managed keyring, alternate root, DB/cache/lock/hook path
+  is root-owned and not group/world-writable, and when no user config/state/cache/
+  log path is read or written. Root invocation ignores `$HOME`/user XDG-derived
+  user config, state, cache, and logs; it never reads a user's registry/keyring or
+  writes user logs/state/approvals. If a requested read-only operation would
+  require a user-owned or non-root path (for example a user `$XDG_CONFIG_HOME`
+  registry/config or `--config` not root-owned), it refuses with
+  `policy.root_execution_denied` (`5`) rather than adopting it. These read-only
+  root admission checks/refusals are side-effect-free and occur before reading
+  file contents or any user state. `version`/`help` never load config.
+- Root invocation never creates caches/locks/logs/state; the only root-owned
+  pscku audit record is the helper audit sink written by the helper itself
+  (`/var/log/pscku/helper-audit.jsonl`, Section 9.2). The root helper never reads
+  user config, source registry, keyring, state, cache, or logs.
+
+### 6.8 `--root` semantics and plan context
+
+- `--root <path>` selects an unprivileged **read-only alternate package root**.
+  It is allowed only for read-only commands and `--dry-run` (Section 4.1). The
+  canonical absolute root path is resolved once and passed consistently to
+  read-only `pacman-conf` and pacman query/preview invocations using their root
+  option semantics (same root flags for both; no hand-built path joins).
+- The canonical root, resolved `DBPath`, `CacheDir`, `db.lck` path, hook
+  directories, effective config fingerprint, installed snapshot identity, source
+  snapshot/revision, and policy identity are included in the plan context and
+  `plan_digest`. A plan computed against a different root/db/cache/lock/hook
+  identity cannot match or authorize a host-root mutation.
+- `--root` is never forwarded to the privileged helper. Real mutations with
+  `--root` fail `policy.root_override_denied` (`5`) before elevation; any
+  non-host-root plan can never authorize mutation even if a digest matches. Under
+  euid 0, the alternate root must be root-owned and satisfy Section 6.7.
+
+## 7. Streams, human output, and JSON envelope
+
+### 7.1 Stream rules
+
+- `stdout`: requested data, plans, lists, help/version output, or one JSON
+  envelope. It never contains prompts, progress, spinners, ANSI color when
+  disabled, warnings, or child output.
+- `stderr`: human errors, warnings, prompts, progress/status on interactive
+  stderr, verbose diagnostics, and bounded child diagnostics. `--verbose` adds
+  detail only here.
+- **Mutating helper/child stdio mapping:** pscku `stdout` remains reserved for
+  requested human data or the single JSON envelope. For a real mutating helper
+  execution, the helper inherits pscku's stdin TTY as pacman's stdin and pscku's
+  stderr TTY as pacman's stderr; pacman's stdout is redirected to pscku's stderr
+  and never appears on pscku stdout. The helper closes unrelated inherited file
+  descriptors and exposes only the TTY streams pacman needs (`stdin`/`stderr`);
+  both stdin and stderr must be TTYs for a real mutation. In `--json` mode on a
+  TTY, stdout still receives only the final single envelope while prompts and
+  pacman output remain on stderr.
+- `--json` emits exactly one UTF-8 JSON object with a trailing newline per
+  invocation. The document is assembled before writing; child output never
+  interleaves with it. Progress and pager are disabled and color is always off in
+  JSON mode. `--json` does not change the TTY prompt rules.
+- **Color precedence:** `--json` forces no color. Otherwise explicit CLI
+  `--color`/`--no-color` overrides everything. Without CLI color flags, effective
+  config/profile `ui.color` applies: `always` forces color for human output even
+  when `NO_COLOR` is non-empty or output is not a TTY (except `--json`); `never`
+  disables color; `auto` honors per-stream TTY detection, non-empty `NO_COLOR`,
+  and `TERM=dumb`. Thus config/profile `ui.color=always` may override `NO_COLOR`,
+  and explicit CLI overrides config/profile and `NO_COLOR`.
+- **Quiet/verbosity:** `--quiet` and `--verbose` override effective
+  config/profile `ui.verbosity` (`quiet`/`normal`/`verbose`, default `normal`).
+  `--quiet` suppresses non-essential progress, headers, pager, and human chatter
+  on stderr; it never suppresses requested data, errors, security warnings,
+  mutation results, or changes the JSON envelope/schema. Progress/animation is
+  only for interactive stderr and never in `--json`, `--quiet`, or `TERM=dumb`.
+- Human output is line-oriented and not a stable machine API. Scripts must use
+  `--json` and exit codes, not tables or prose.
+
+### 7.2 JSON envelope
+
+Every JSON response has this shape:
+
+Success:
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "search",
+  "data": {},
+  "error": null,
+  "warnings": []
+}
+```
+
+Failure:
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "install",
+  "data": null,
+  "error": {
+    "code": "policy.unattended_unsupported",
+    "message": "non-interactive package mutations are not supported in v1",
+    "details": {
+      "operation": "install",
+      "reason": "a controlling interactive TTY is required and --no-input/non-TTY is refused before elevation"
+    }
+  },
+  "warnings": []
+}
+```
+
+Rules:
+
+- `schema` is exactly `"pscku.output.v1"`. `command` is the canonical command path
+  with dots (`search`, `info`, `install`, `remove`, `upgrade`, `upgradeable`,
+  `list`, `source.add`, `source.list`, `source.remove`, `source.enable`,
+  `source.disable`, `aur.search`, `aur.info`, `aur.review`, `aur.build`,
+  `aur.install`, `repair`, `doctor`, `version`, `help`), or `null` only for an
+  error before command resolution. `ok` is a JSON boolean.
+- On success, `error` is `null` and `data` is the command-specific object from
+  Section 3. On failure, `data` is `null`, `error` is non-null, and `error` has
+  exactly the required fields `code` (stable dot-namespaced string), `message`
+  (concise English), and `details` (JSON object, possibly empty). `error.details`
+  never contains secrets, credentials, raw environment, or unbounded child output.
+- **Blocked previews/mutations:** a blocked plan (including a blocked `--dry-run`)
+  returns `ok: false`, `data: null`, and `error.details` containing at least
+  `operation`, `plan_status: "BLOCKED"` (when a plan was produced), and a bounded
+  `diagnostics` array of canonical `Diagnostic` objects exactly as defined in
+  Section 7.3 (`severity`, `code`, `stage` lowercase enum, `message`, optional
+  `subject`, `details`, optional `hint`, optional `retryable`), plus the primary
+  error code/message. The blocked plan is never returned as a successful
+  `data.plan`.
+- `warnings` is an array of `{"code": string, "message": string}` objects,
+  including on failures when warnings were produced. Warnings never change exit
+  status or `ok`.
+- Field names are lowercase `snake_case`; versions are strings; counts and byte
+  sizes are integers; booleans are booleans; timestamps, when present, are UTC
+  RFC 3339. No ANSI, localized labels, humanized sizes, or nondeterministic
+  ordering is used in data.
+- Additive optional fields within `pscku.output.v1` are allowed with
+  documentation; renaming/removing/retyping fields or changing semantics requires
+  a new schema identifier. Human output has no compatibility guarantee.
+
+### 7.3 Common data objects
+
+- `SourceRef`: `{"kind": "official"|"external"|"aur", "id": string}` (`id` is the
+  official repository name, external source id, or `"aur"`).
+- `DataFreshness`: `{"source": SourceRef, "offline": boolean, "stale": boolean,
+  "fetched_at": string|null, "revision": integer|string|null,
+  "age_seconds": integer|null}`. Commands that return cached/offline/stale
+  metadata (`search`, `info`, `upgradeable`, `upgrade --dry-run`, and AUR
+  search/info cache views) include a `freshness` array; stale/missing data that
+  would authorize a new plan is an error instead of a result.
+- `Diagnostic`: canonical shared planner/CLI diagnostic object used everywhere
+  (`error.details.diagnostics`, warnings/plan details, and planner mapping) with
+  exactly:
+  `{"severity": "warning"|"error", "code": string,
+  "stage": "resolve"|"fetch"|"verify"|"build"|"elevate_install"|
+  "record_state"|"all", "message": string, "subject"?: string,
+  "details": object, "hint"?: string,
+  "retryable"?: "none"|"bounded_idempotent"|"after_replan"}`.
+  No `schema` field and no uppercase stage values are emitted; optional fields
+  are omitted when absent.
+- `SearchItem`: `{"name": string, "version": string, "arch": string,
+  "description": string|null, "source": SourceRef}`. Same-source exact-arch and
+  `any` entries are distinct entries; ordering is flattened source order,
+  package-name bytes, arch bytes, then version bytes.
+- `InfoItem`: `{"name": string, "version": string, "arch": string,
+  "description": string|null, "source": SourceRef, "installed": boolean,
+  "installed_version": string|null}` with the same distinct-entry/ordering rules
+  as `SearchItem`.
+- `PackageChange` (plan): `{"name", "version", "source": SourceRef|null,
+  "action": "install"|"remove"}`. `source` is null only for an installed-package
+  removal whose origin is unknown.
+- `UpgradeChange` (plan): `{"name", "from_version", "to_version", "source"}`.
+- Mutation dry-run `data`:
+  `{"dry_run": true, "operation": "install"|"remove"|"upgrade",
+  "plan_digest": "sha256:<64 lowercase hex>",
+  "requires_confirmation": bool, "requires_review": false,
+  "changes": {"install": [PackageChange], "upgrade": [UpgradeChange],
+  "remove": [PackageChange]},
+  "manual_effect_flags": ["hooks"|"scriptlets"|".pacnew"|"reboot", ...],
+  "freshness": [DataFreshness],
+  "plan": {...}}` where `plan` is an optional bounded object of `pscku.plan.v1`
+  details (status, context digests, groups, stages, diagnostics) that remains
+  inside `data` and never conflicts with the envelope's success/failure rules.
+  Inside optional `plan` details, all field names, enum values, action/status/
+  operation tokens, and stage names use lowercase `snake_case` canonical planner
+  serialization (for example status `resolved`/`blocked`, stages `resolve`/
+  `fetch`/`verify`/`build`/`elevate_install`/`record_state`/`all`, matching the
+  canonical `Diagnostic` enum); no uppercase enum/stage tokens are emitted.
+  `dry_run` data is returned only with `ok: true`; blocked previews use
+  `ok: false`/`data: null` as in Section 7.2.
+- Mutation completed `data`:
+  `{"dry_run": false, "operation": "install"|"remove"|"upgrade",
+  "completed": true, "changes": {"installed": [{"name", "version",
+  "source"}], "upgraded": [{"name", "from_version", "to_version", "source"}],
+  "removed": [{"name", "version", "source": SourceRef|null}]},
+  "manual_effect_flags": ["hooks"|"scriptlets"|".pacnew"|"reboot", ...]}`.
+  `manual_effect_flags` is always present on completed results and never claims
+  hooks/scriptlets succeeded merely because pacman exited `0`.
+- `AurApproval`: record/content shape used by `aur review`/`aur build` and stored
+  as `pscku.aur.approval.v1`:
+  `{"schema": "pscku.aur.approval.v1", "pkgbase": string,
+  "commit": string, "files": [{"path": string, "mode": "100644"|"100755",
+  "sha256": string}], "created_at": string}`. Approval binds pkgbase + exact
+  commit + per-file mode and SHA-256 content hash; a mode or content/rename/delete/
+  symlink/commit change invalidates it.
+- `Source`: all `pscku.sources.v1` fields in `source add/list/enable/disable`
+  responses (`id`, `kind`, `location`, `fingerprints`, `allowed_origins`,
+  `enabled`, `limits`).
+
+## 8. Exit codes and errors
+
+### 8.1 Exit status table
+
+| Exit | Meaning | Examples |
+| --- | --- | --- |
+| `0` | Success | Completed operation; empty search/list/upgradeable/doctor-warning result; resolved `--dry-run` plan; help/version; idempotent no-op. |
+| `1` | General/runtime failure | Unclassified child/transaction failure, I/O/state corruption, internal/build/upstream failure, doctor error findings, partial/unknown interrupted transaction. |
+| `2` | Command-line usage error | Unknown command/flag, missing/extra operand, invalid package/path/digest/value, conflicting/unsupported option, bare no-command in non-TTY. |
+| `3` | Environment/precondition/config failure | Invalid config/env, missing required tool, unsafe state/cache permission, elevation/sandbox/source/offline metadata unavailable, offline-refused mutation. |
+| `4` | Requested target/resource not found | Missing package, repository, external source, dependency, review/approval record, AUR commit, or operation id (`state.operation_not_found`). |
+| `5` | Refused/policy/consent/review/cancelled | Unattended/non-TTY/`--no-input` mutation (including held removals), unresolved provider choice, missing `--yes`, AUR review required, planner/API-only noninteractive held-removal refusal (`policy.holdpkg`; CLI unattended mutations use `policy.unattended_unsupported`), root override/root execution denial, non-official selection, verified staging unavailable, stale plan, unresolved operation, verification failure, user cancellation, duplicate source, source removal unconfirmed. |
+| `130` | Interrupted before an unresolved mutation | SIGINT converted to a clean cancellation; shell convention `128 + 2`. An interrupted package mutation that may have changed the host reports `1` (`transaction.partial`/`transaction.unknown`) instead of success. |
+
+Raw child exit statuses (including pacman `1`/`127`, `makepkg`, or elevator
+codes) are never passed through as pscku exit codes. If useful, bounded child
+status/context is in `error.details`.
+
+### 8.2 Stable error-code families
+
+Every nonzero result has one of these families in JSON and a matching human
+diagnostic where practical:
+
+- **Usage (`2`):** `usage.no_command`, `usage.unknown_command`,
+  `usage.unknown_flag`, `usage.missing_argument`, `usage.invalid_argument`,
+  `usage.invalid_target`, `usage.conflict`, `usage.unsupported_flag`.
+- **Config/environment (`3`):** `config.unreadable`, `config.permission`,
+  `config.syntax`, `config.duplicate_key`, `config.limit`,
+  `config.schema_missing`, `config.schema_unsupported`, `config.unknown_key`,
+  `config.type`, `config.enum`, `config.range`, `config.profile_unknown`,
+  `config.include_cycle`, `config.include_forbidden_key`, `config.env_value`,
+  `environment.unsupported`, `environment.missing_tool`,
+  `environment.permission`, `environment.lock_busy`,
+  `environment.state_unavailable`, `elevation.unavailable`,
+  `sandbox.unavailable`, `offline.refused`, `offline.metadata_unavailable`,
+  `source.unavailable`.
+- **Not found (`4`):** `package.not_found`, `repository.not_found`,
+  `source.not_found`, `review.not_found`, `dependency.unresolved`,
+  `state.operation_not_found`.
+- **Refused/policy (`5`):** `consent.required`, `choice.required`,
+  `review.required`, `verification.failed`, `policy.refused`,
+  `policy.holdpkg`, `policy.root_override_denied`,
+  `policy.root_execution_denied`, `policy.verified_staging_unavailable`,
+  `policy.unattended_unsupported`, `policy.source_unsupported`,
+  `policy.metadata_unavailable`, `policy.install_after_build_unsupported`,
+  `plan.stale`, `state.unresolved_operation`, `elevation.denied`,
+  `helper.rejected`, `source.exists`, `cancelled`.
+- **Runtime (`1`):** `runtime.error`, `io.error`, `upstream.failed`,
+  `build.failed`, `transaction.failed`, `transaction.partial`,
+  `transaction.unknown`, `transaction.interrupted`, `state.corrupt`,
+  `doctor.findings`.
+- **Interrupted (`130`):** `interrupted`.
+
+### 8.3 Planner-to-CLI code and exit mapping
+
+Planner diagnostics use `planner.*`, `fetch.*`, `verify.*`, `build.*`,
+`elevation.*`, `helper.*`, `install.*`, `transaction.*`, `journal.*`, `record.*`,
+`cache.*`, and `internal.*` codes (`transaction-planner.md`) and are emitted in
+the canonical `Diagnostic` shape of Section 7.3 (lowercase stage values, no
+schema/uppercase fields). The CLI maps them deterministically as follows; raw
+child statuses remain in `error.details`.
+
+| Planner / stage code(s) | CLI code/family | Exit |
+| --- | --- | --- |
+| `planner.input.invalid_name` | `usage.invalid_target` | `2` |
+| `usage.*`, `planner.constraint.invalid`, `planner.version.invalid` | `usage.invalid_argument` (usage-family codes preserved when already `usage.*`) | `2` |
+| Group target detected by CLI/planner target validation | `usage.invalid_target` | `2` |
+| CLI action-flag surface (never reaches planner: `--recursive`, `--no-save`, raw action flags) | `usage.unknown_flag` | `2` |
+| `planner.metadata.invalid`, `planner.arch.invalid`, `planner.source.invalid`, `planner.source.missing`, `planner.source.disabled`, `planner.source.stale` | `source.unavailable` | `3` |
+| `planner.metadata.unsupported_arch`, `planner.metadata.candidate_skipped` | warning only (provider-scan skip; no failure) | `0` if otherwise successful |
+| `planner.external.metadata_unavailable` | `policy.metadata_unavailable` | `5` |
+| `planner.source.not_found` | `repository.not_found` (official repository subject) / `source.not_found` (external source subject) | `4` |
+| `planner.package.not_found` | `package.not_found` | `4` |
+| `planner.dependency.missing`, `planner.dependency.subtree_failed`, `planner.dependency.duplicate_name`, `planner.dependency.reverse_missing` | `dependency.unresolved` | `4` |
+| `planner.dependency.ignored` | warning only (skip diagnostic; no failure) | `0` if otherwise successful |
+| `planner.policy.ignored_explicit` | `policy.refused` (explicit ignored target; no opt-in prompt) | `5` |
+| `planner.hold.target` | warning only (warning/flag) | `0` if otherwise successful |
+| `planner.hold.refused`, `policy.holdpkg` | `policy.holdpkg` (only planner/API-level noninteractive held-removal evaluation outside the CLI unattended gate; HoldPkg is removal-only; CLI noninteractive mutations return `policy.unattended_unsupported`, `5`) | `5` |
+| `planner.provider.ambiguous` | `choice.required` | `5` |
+| AUR multi-pkgbase ambiguity (ordered candidate error) | `choice.required` (details list ordered pkgbases; hint rerun `aur ... <exact-pkgbase>`) | `5` |
+| `planner.conflict.inner`, `planner.conflict.outer` | `policy.refused` | `5` |
+| `planner.replace.ignored`, `planner.replace.declined` | warning only (skip/declined diagnostic; no failure) | `0` if otherwise successful |
+| `planner.replace.blocked`, `planner.replace.ambiguous_source`, `planner.source.origin_change` | `policy.refused` | `5` |
+| `planner.replace.metadata_unavailable` | `policy.metadata_unavailable` | `5` |
+| `planner.source.usage_excluded`, `planner.version.downgrade_unsupported`, `planner.dependency.split_virtual_constraints` | warning only (no failure) | `0` if otherwise successful |
+| `planner.cycle.runtime` | warning only (no failure) under v1 `WARN_AND_ORDER`; diagnostics in `warnings`/plan details | `0` for otherwise successful plan (future explicit blocking policy is out of v1) |
+| `planner.cycle.build` | `policy.refused` | `5` |
+| `planner.plan.stale`, `planner.plan.digest_mismatch` | `plan.stale` | `5` |
+| `planner.review.required` | `review.required` (missing required approval) | `5` |
+| `planner.review.not_found` | `review.not_found` (explicitly referenced/queried missing approval record) | `4` |
+| `planner.review.invalid_approval` | `verification.failed` (existing mismatched/invalid approval record; never `review.required`) | `5` |
+| `planner.consent.required` | `consent.required` | `5` |
+| `planner.choice.required` | `choice.required` | `5` |
+| `planner.recovery.unresolved_operation` | `state.unresolved_operation` | `5` |
+| `planner.recovery.operation_not_found` | `state.operation_not_found` | `4` |
+| `planner.action.*` (internal planner action rejection) | `policy.refused` (diagnostic subject/details preserved) | `5` |
+| `planner.source.shadowing`, `planner.source.selector_override` | warning (no failure) | `0` if otherwise successful |
+| `fetch.network`, `fetch.size_exceeded` | `upstream.failed` | `1` |
+| `fetch.io` | `io.error` | `1` |
+| `fetch.offline` | `offline.refused` (mutation) / `offline.metadata_unavailable` (read-only/plan) | `3` |
+| `verify.digest_mismatch`, `verify.size_mismatch`, `verify.signature_invalid`, `verify.manifest_invalid`, `verify.revision_replay`, `verify.approval_mismatch` | `verification.failed` | `5` |
+| `planner.build.dependency_unmet`, `build.dependency_unmet`, `build.failed`, `build.timeout`, `build.output_invalid` | `build.failed` (with canonical `planner.build.dependency_unmet` diagnostic in `error.details.diagnostics` for dependency cases) | `1` |
+| `build.network_approval_required`, `planner.build.network_approval_required` | `consent.required` (with diagnostic; interactive TTY approval required) | `5` |
+| `build.sandbox_unavailable` | `sandbox.unavailable` (includes schema-valid `nspawn`/`podman` backend unsupported in v1; invalid enum/type/unknown config key is `config.enum`/`config.type`/`config.unknown_key`, `3`, before planner) | `3` |
+| `elevation.unavailable` | `elevation.unavailable` | `3` |
+| `elevation.denied` | `elevation.denied` (policy) | `5` |
+| `helper.rejected`, `helper.protocol_error` | `helper.rejected` | `5` |
+| `cancelled` / auth cancel | `cancelled` | `5` |
+| `install.lock_busy` | `environment.lock_busy` | `3` |
+| `install.prepare_failed`, `install.download_failed` | `transaction.failed` | `1` |
+| `install.signature_failed` | `verification.failed` | `5` |
+| `install.partial` | `transaction.partial` | `1` |
+| `install.commit_failed` | `transaction.failed` | `1` |
+| `transaction.interrupted` | `transaction.interrupted` | `1` |
+| `transaction.unknown` | `transaction.unknown` | `1` |
+| `transaction.unknown_needs_review` | `transaction.unknown`; new mutations then blocked by `state.unresolved_operation` (`5`) | `1` |
+| `journal.write_failed`, `cache.unwritable`, `record.bookkeeping_failed` | `io.error` | `1` |
+| `journal.corrupt`, `journal.event_gap`, `state.unsupported_fs`, `cache.corrupt`, `cache.quarantine` | `state.corrupt` (repair cache-maintenance failures use this mapping) | `1` |
+| `record.reconciliation_failed` | `runtime.error` | `1` |
+| `internal.invariant` | `runtime.error` | `1` |
+
+**Contextual diagnostics rule (skip vs block):** warnings/skips never become
+blocking failures and never change `ok`/exit status. `planner.dependency.ignored`,
+`planner.hold.target`, `planner.replace.ignored`/`planner.replace.declined`,
+`planner.metadata.unsupported_arch`/`planner.metadata.candidate_skipped`,
+`planner.source.usage_excluded`, `planner.version.downgrade_unsupported`,
+`planner.dependency.split_virtual_constraints`, `planner.cycle.runtime`, and
+shadowing/selector-override diagnostics are warning-only (`0` if otherwise
+successful). Their blocking counterparts are distinct codes:
+`planner.dependency.missing`/`dependency.unresolved` (`4`),
+`planner.policy.ignored_explicit` (`policy.refused`, `5`),
+`planner.hold.refused` (`policy.holdpkg`, `5`),
+`planner.replace.blocked`/`planner.replace.ambiguous_source`
+(`policy.refused`, `5`), and `planner.metadata.invalid`/`planner.arch.invalid`
+(`source.unavailable`, `3`). If planner adds aliases for these states, preserve
+this skip-vs-block distinction.
+
+**HoldPkg interaction and CLI precedence:** CLI unattended/non-TTY/`--no-input`
+package mutations fail deterministically with
+`policy.unattended_unsupported` (`5`) before config/planner resolution,
+including held removals. `policy.holdpkg`/`planner.hold.refused` (`5`) is only
+for planner/API-level noninteractive held-removal evaluation outside the CLI
+unattended gate. Interactive TTY held removals report the warning
+`planner.hold.target`/plan flag and proceed to pacman's preserved default-No
+`HoldPkg` prompt; `--yes` cannot pre-answer or bypass it, and HoldPkg applies to
+removal only.
+
+**Approval mapping (canonical):** missing required approval maps to
+`review.required` (`5`); an explicitly referenced/queried missing approval record
+maps to `review.not_found` (`4`); an existing mismatched/invalid approval record
+maps to `verification.failed` (`5`) with diagnostic
+`planner.review.invalid_approval`. Invalid/mismatched approval is never mapped to
+`review.required`.
+
+**Action mapping (canonical):** CLI action-flag arguments (`--recursive`,
+`--no-save`, raw action flags) never reach the planner and fail
+`usage.unknown_flag` (`2`); internal planner `planner.action.*` rejections map to
+`policy.refused` (`5`).
+
+This table is the exact shared canonical mapping mirrored by the planner,
+including the planner extension rows (`planner.external.metadata_unavailable`,
+`planner.policy.ignored_explicit`, `planner.review.not_found`,
+`planner.review.invalid_approval`, `planner.recovery.unresolved_operation`,
+`planner.recovery.operation_not_found`, `planner.hold.refused`,
+`planner.replace.metadata_unavailable`, `planner.action.*`,
+`planner.build.dependency_unmet`, `planner.build.network_approval_required`,
+and the warning-only skip rows above). Where a row distinguishes contexts, the
+choice is deterministic from the diagnostic subject/operation shown in
+parentheses. All diagnostics use the canonical `Diagnostic` shape of Section 7.3.
+CLI option-layer cases (`--recursive`, `--no-save`, group targets) are rejected
+before planner input construction. `repair --cache-maintenance` failures use the
+`cache.*`/`io.error` rows (`state.corrupt`/`io.error`/`runtime.error`, exit `1`).
+Raw child status and context stay in `error.details`.
+
+Human errors use a concise prefix, optional indented bounded child context, and a
+hint, for example:
+
+```text
+pscku: error: package 'nonexistent' was not found in the selected sources [package.not_found]
+hint: run 'pscku search nonexistent' or check 'pscku --dry-run install nonexistent'
+```
+
+No stack trace is printed by default. Internal failures may provide a bug-report
+hint; verbose detail stays on stderr and remains redacted.
+
+## 9. Interaction, consent, and elevation
+
+### 9.1 TTY, non-interactive, and consent rules
+
+- Check stdin, stdout, and stderr independently. Prompts are written to stderr
+  and read only when stdin is an interactive terminal and `--no-input` is absent.
+  Non-TTY input never waits, sleeps, or reads stdin to guess an answer.
+- **Real package mutations require an interactive TTY:** stdin and stderr must be
+  terminals, `--no-input` must be absent, and the command must not be detected as
+  unattended. If stdin is not a TTY, stderr is not a TTY, or `--no-input` is
+  present, real `install`/`remove`/`upgrade` fail closed before config/planner
+  resolution/network/elevation with `policy.unattended_unsupported` (`5`),
+  including held removals and before any provider/dependency/stale/`HoldPkg`
+  evaluation, even when `--yes` and/or `--plan-digest` are supplied. `--yes` does
+  not make a non-TTY or `--no-input` run interactive. `--dry-run` and read-only
+  commands remain available non-interactively.
+- An interactive mutation prints the resolved plan, then prompts on stderr with
+  default **no**. Empty input, EOF, unrecognized input, or `n` cancels with exit
+  `5` (`cancelled`) and no mutation/elevation. Only an explicit `y`/`yes` confirms
+  an ordinary plan confirmation and records a `CONFIRM_MUTATION` consent under
+  `$XDG_STATE_HOME/pscku/v1/consents/` (Section 10.1). AUR review additionally
+  requires the explicit typed `approve` action (Section 3.9).
+- **Provider choice only:** the sole interactive choice surface in v1 is
+  `PROVIDER` selection for an unresolved provider ambiguity. It presents numbered
+  candidates in deterministic order with source/version context and no default
+  answer. An invalid/EOF/blank answer cancels; it never auto-selects.
+  Noninteractive unresolved provider ambiguity fails `choice.required` (`5`).
+  There are no interactive group, conflict-removal, ignored-explicit,
+  origin-change, or AUR-pkgbase choices; those cases fail deterministically as
+  described in Sections 3.3, 3.4, and 3.9.
+- For read-only commands, non-TTY/`--no-input` simply runs without prompts.
+  `--json` does not imply `--no-input` or `--yes`; on a TTY, prompts remain on
+  stderr while stdout remains one JSON document. Automation should use `--json`
+  with read-only commands or previews; unattended real mutations are not supported
+  in v1.
+- `--yes` only suppresses pscku's own plan-confirmation prompt after any provider
+  choice, review, trust, digest revalidation, policy, and precondition checks
+  pass. It
+  never maps to `pacman --noconfirm`, never answers pacman's own prompts, and
+  never supplies credentials.
+- **Plan digest binding:** a dry-run returns `data.plan_digest`. A real
+  mutation may accept `--plan-digest <sha256>`; after resolution the CLI
+  revalidates snapshot/config/installed/root/policy context and compares the
+  current resolved plan digest. A mismatch or any drift fails `plan.stale` (`5`)
+  before elevation. `--yes` binds to this revalidated plan digest; a prior preview
+  can never be executed if its digest no longer matches. On `--dry-run`,
+  `--plan-digest` (if supplied) compares against the newly resolved dry-run plan
+  and fails `plan.stale` on mismatch.
+
+### 9.2 Fixed helper, elevation, and password boundaries
+
+- **Only privileged component:** the fixed root-owned, non-setuid helper at
+  `/usr/lib/pscku/pscku-helper` (mode `0755`). Administrator-configured
+  `sudo`/`doas`/`pkexec` policy may launch only that fixed helper path; there is
+  no user-configurable helper path, no direct `sudo pacman`, no root
+  orchestration, no fallback chain, and no policy auto-install.
+- **Closed helper request grammar (v1):** exactly these actions, with operands
+  validated independently by the helper:
+
+  | Helper action | Fixed pacman invocation |
+  | --- | --- |
+  | `install <targets...>` | `pacman -S --needed --color never -- <targets...>` |
+  | `remove <exact installed names...>` | `pacman -R --color never -- <names...>` |
+  | `full-upgrade` (no operands) | `pacman -Syu --color never` |
+
+  The helper rejects caller `--noconfirm`, raw flags, paths, URLs, `-U`, empty or
+  extra operands (including operands for `full-upgrade`), bare `-`, leading
+  `-`/`.`, control/whitespace/metacharacters outside grammar, unknown
+  actions/fields, and any root/config/dbpath/keyring/cache/log/hook override. It
+  executes from `/` with fixed minimal allowlisted environment and fixed absolute
+  pacman path, no shell, and `--` before operands as shown. It requires euid 0 and
+  never self-elevates or prompts for authentication/passwords itself.
+- **Prompt preservation:** interactive mutations preserve pacman's TTY streams
+  so pacman's own prompts (as they occur, including `HoldPkg`/confirmation) remain
+  intact; pscku does not add group/conflict choice surfaces. pscku never passes
+  `--noconfirm`; `--yes` only suppresses pscku's plan prompt and cannot suppress
+  or answer pacman prompts.
+- **Helper/child stdio mapping:** the helper runs with stdin inherited from pscku
+  stdin TTY and stderr inherited from pscku stderr TTY; pacman stdout is
+  redirected to pscku stderr, never pscku stdout. Unrelated file descriptors are
+  closed by the helper before spawning pacman; only pacman's required TTY streams
+  are inherited. pscku stdout remains reserved for requested human data or one
+  JSON envelope; with `--json` on a TTY only the final envelope is written to
+  stdout while pacman output/prompts are on stderr.
+- **Elevation timing:** elevation happens only after plan resolution, pscku
+  confirmation (or `--yes` on an interactive TTY), and immediate plan/context
+  digest revalidation, immediately before the privileged operation. Read-only
+  operations and dry-runs never elevate.
+- **Authentication boundary:** pscku v1 has no password/GUI/askpass/
+  `zenity`/`kdialog`/`sudo -S` support, no `PSCKU_ELEVATE` or
+  `PSCKU_DESKTOP_OVERRIDE`, no inherited `SUDO_ASKPASS`/`ASKPASS` acceptance, no
+  `PATH` helper selection, no arbitrary askpass configuration, and no elevation
+  or desktop helper config keys. Authentication is solely the
+  administrator-configured fixed system elevator launching the fixed helper. The
+  system elevator may use the controlling TTY to authenticate the user; pscku
+  never reads, stores, forwards, or logs credentials. A cancel/dismiss maps to
+  `cancelled` (`5`), policy denial to `elevation.denied` (`5`), and an
+  absent/unusable elevator or helper to `elevation.unavailable` (`3`) /
+  `helper.rejected` (`5`). There is no cross-backend fallback after cancel,
+  failure, denial, or timeout, and never a fallback to direct `pacman`, `su`, or a
+  shell.
+- **Desktop surface dormant:** v1 emits no desktop notifications and invokes no
+  desktop/notification/askpass helper (`notify-send`, `zenity`, `kdialog`, etc.).
+  Desktop integration is future/dormant and has no config keys or CLI surface in
+  v1.
+- **Root helper audit sink:** the helper writes bounded structured JSONL audit
+  records for accepted and denied requests to the fixed root-owned path
+  `/var/log/pscku/helper-audit.jsonl` (directory `/var/log/pscku` mode `0700`,
+  file mode `0600`, root-owned, no caller-selected path). Records include action,
+  validated targets, decision/denial reason, fixed argv/command digest,
+  exit/signal, and UTC timestamps, with sanitized/bounded fields and no secrets.
+  The mandatory audit write occurs before spawning pacman; if the sink is
+  missing/unwritable/unsafe or the pre-launch audit record cannot be durably
+  written, the helper fails closed without executing pacman. The user audit log
+  remains under `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`; the two sinks are
+  separate.
+- **No root orchestration:** mutating commands and AUR builds refuse `euid 0`
+  orchestration with `policy.root_execution_denied` (`5`) per Section 6.7.
+
+## 10. Paths, configuration, and environment
+
+### 10.1 File locations
+
+| Purpose | Path | Initial mode / rule |
+| --- | --- | --- |
+| System config | `/etc/pscku/config.json` | Fixed path; root-owned; missing is normal; not searched via `XDG_CONFIG_DIRS`. |
+| User config | `$XDG_CONFIG_HOME/pscku/config.json`, default `$HOME/.config/pscku/config.json` | Strict `pscku.config.v1`; absolute XDG value required; no CWD discovery. |
+| Explicit config | `--config PATH` or `PSCKU_CONFIG=PATH` | Replaces system/user config discovery; literal path; regular file; includes follow the config contract. |
+| Managed external registry | `$XDG_CONFIG_HOME/pscku/sources.json` | Strict `pscku.sources.v1` (Section 3.8), kind `"manifest"` only in v1; regular non-symlink file mode `0600` in `0700` directory; owner/mode checks; independent of `config.json`; loaded unless `--no-config`. |
+| Managed external keyring | `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` | Private per-source directory `0700`, files `0600`, no symlinks; explicit `--key-file` public-key import only; matching full fingerprints required. |
+| Durable state | `$XDG_STATE_HOME/pscku/`, default `$HOME/.local/state/pscku/` | User-owned `0700`; includes `v1/sources/<id>.json`, `v1/approvals/<approval-key>.json` (`pscku.aur.approval.v1`), `v1/consents/<consent-ref>.json`, `v1/ops/<operation-id>/...`, `v1/locks/...`; never cache-GC'd. |
+| Logs | `$XDG_STATE_HOME/pscku/logs/pscku.log` and `pscku-audit.log` | Directory `0700`, files `0600`; bounded JSONL per logging contract; no secrets; user-owned and not tamper-proof. |
+| Root helper audit sink | `/var/log/pscku/helper-audit.jsonl` | Fixed root-owned directory `0700`, file `0600`; written only by `/usr/lib/pscku/pscku-helper`; mandatory pre-spawn audit write fails closed; never caller-selected. |
+| Disposable cache | `$XDG_CACHE_HOME/pscku/v1/`, default `$HOME/.cache/pscku/v1/` | User-owned `0700`; blobs/entries/git/tmp/quarantine/locks; safe to delete, never authoritative for trust/approvals. |
+
+Additional rules:
+
+- `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` must be absolute.
+  Unset, empty, or relative values fall back to the defaults above per the XDG
+  specification. Literal values are not tilde/glob/URI-expanded.
+- If `$HOME` and a usable `XDG_CONFIG_HOME` are both unavailable, the user config
+  layer is skipped with a warning; system config/defaults still load. Commands
+  needing state/cache fail with `environment.state_unavailable` (`3`).
+- Source registry entries are ordered as stored and are appended by `source add`.
+  `--config` selects only the settings document; it does not replace or merge the
+  managed source registry. `--no-config` disables loading the registry for that
+  invocation. `source` subcommands operate on the registry directly and reject
+  config/profile flags.
+- Existing config/state/cache roots that are wrong-owner or group/world-writable
+  are refused with a config/environment error, not repaired in place. Files are
+  created with explicit restrictive modes, not inherited umask. Symlinks are not
+  followed inside cache/state trees; the source registry and managed keyring
+  require non-symlink regular files/directories. Config symlinks follow the config
+  contract's final-target rules.
+- The v1 config schema has no elevation, desktop/askpass, helper-path,
+  hook-policy, or stale-override keys; any such key is an unknown-key config
+  error. The registered `aur.build` keys are recognized closed-schema keys, not
+  unknown-key errors: `backend` is enum `bwrap|nspawn|podman` (default `bwrap`),
+  `network` is boolean (default `false`), and `install_after_build` is boolean
+  (default `false`). Invalid enum/type/unknown keys fail in the config error
+  family (`config.enum`/`config.type`/`config.unknown_key`, exit `3`). Schema-valid non-`bwrap`
+  values `nspawn`/`podman` are recognized but unsupported in v1 and fail
+  `sandbox.unavailable` (`3`) before build; effective `network = true` fails
+  `policy.refused` (`5`); effective `install_after_build = true` fails
+  `policy.install_after_build_unsupported` (`5`). `ui.color` and
+  `ui.verbosity` remain presentation settings only.
+- `--root` affects only the read-only alternate package root used by unprivileged
+  queries and previews. It never changes config/state/cache/source paths, is never
+  passed to a privileged helper, and contributes root/DB/cache/lock/hook identity
+  to plan context/digest (Section 6.8).
+- Root invocation never reads/writes user config/state/cache/logs except as
+  defined for root-owned paths in Section 6.7; the helper audit sink is the only
+  root-written pscku sink, written by the helper.
+- `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` is user state (not config) with
+  private `0700` dirs/`0600` files and no symlinks; only explicit `source add
+  --key-file` writes it, and `source remove` deletes it with the source's
+  rollback state.
+- Consent records live at
+  `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` (user-owned `0700`
+  directory, regular non-symlink `0600` file, safe opaque `<consent-ref>`).
+  Record kinds are `AUR_BUILD_NETWORK`, `CONFIRM_MUTATION`, and `SOURCE_REMOVE`
+  with bounded non-secret context/timestamps. Consent records are retained with
+  operation evidence, never removed by cache GC, and deleted only under explicit
+  state reset/repair rules; deletion never creates a package mutation.
+- Bulk cache maintenance is limited to `pscku repair --cache-maintenance`
+  (Section 3.10): it operates only on pscku-owned disposable cache temp/orphans/
+  usage/quarantine under the exclusive cache-maintenance lock and never touches
+  pacman cache/databases/locks/keyring or package files. Ordinary cache
+  read/verify may atomically quarantine only the specific corrupt blob/metadata
+  it just verified under short resource+state locks with a reason record (no
+  bulk cleanup, usage recomputation, or confirmation). The disposable cache
+  remains safe to delete and never authoritative for trust/approvals.
+
+### 10.2 Environment variables
+
+Only this allowlist is consulted; unknown `PSCKU_*` variables have no effect:
+
+| Variable | Effect / precedence |
+| --- | --- |
+| `XDG_CONFIG_HOME` | User config/source-registry base when absolute; CLI `--config`/`PSCKU_CONFIG` still select the settings file. Managed keyrings are under state, not config. |
+| `XDG_STATE_HOME` | Durable state/log/managed-keyring base when absolute. No pscku-specific state override exists in v1. |
+| `XDG_CACHE_HOME` | Disposable cache base when absolute. No pscku-specific cache override exists in v1. |
+| `HOME` | Fallback base for XDG defaults; never a state/config override when an XDG variable is usable. |
+| `PSCKU_CONFIG` | Explicit config path when non-empty; ignored when `--config` or `--no-config` is given. Empty means unset. |
+| `PSCKU_PROFILE` | Profile name when non-empty and no CLI `--profile`; empty means unset; ignored with `--no-config`. |
+| `PSCKU_OFFLINE` | Exactly `true`, `false`, `1`, or `0`; invalid value is `config.env_value` (`3`). Lower priority than explicit `--offline`. |
+| `NO_COLOR` | Non-empty disables automatic color only when effective `ui.color`/`--color` is `auto`; explicit config/profile `ui.color=always` or `--color=always` overrides it, and explicit CLI overrides all. |
+
+Explicitly **not** recognized in v1: `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`,
+inherited `SUDO_ASKPASS`/`ASKPASS`, `PATH`-based helper/elevation selection, and
+any elevation/desktop helper selector. Unknown `PSCKU_*` variables are ignored
+(except allowlisted ones above); they are never settings.
+
+Config/source value precedence is CLI flag > allowlisted environment > active
+profile > user config > system config > built-in default, as defined in the
+config contract; color follows the special precedence in Section 7.1. No
+credential/token/password environment variable is recognized. The administrator-
+configured elevation tool may read its own authentication environment, but pscku
+never logs, forwards, or stores it and never supplies askpass/elevation helper
+paths.
+
+## 11. Secret-handling and logging invariants
+
+- **No secrets in argv.** pscku accepts no password/token/credential option and
+  never places authentication material in any argv it constructs. Source URLs
+  containing userinfo, query strings, or fragments are rejected before use and
+  never echoed or logged (the example below is an illustrative rejected input,
+  not a real credential). Internal child argv contains only fixed option tokens
+  and validated package/source identifiers. `--key-file` imports public key
+  material only; private/secret key material is rejected.
+- **No secrets in output or errors.** JSON `error.details`, human diagnostics,
+  warnings, verbose output, and help never include passwords, askpass output,
+  tokens, URL userinfo/query values, raw environment, or raw config/child output.
+  Untrusted names are escaped/truncated; errors report stable codes and bounded
+  context. Config/source validation errors do not dump whole files or secret-like
+  values. pscku never captures GUI/askpass passwords in v1.
+- **No secrets in local records.** Config, source registry, managed keyring
+  (public keys only), durable state, cache, locks, journals, approvals,
+  diagnostics, and logs never store credentials. Logs are allowlisted structured
+  JSONL; raw argv/env/config/child output and search query text are not logged.
+  URLs are reduced to sanitized origins, paths are symbolically labeled/redacted,
+  and password/authorization values are always replaced with a fixed marker.
+- **No secret in environment/config.** Config schema has no credential fields;
+  unknown keys fail. Source records have no auth/token fields. Authentication
+  secrets remain inside the administrator-configured elevation tool/agent and
+  never enter pscku's process memory, argv, environment dumps, or files.
+- **No desktop notifications.** v1 invokes no notification/desktop helper and
+  therefore cannot leak package metadata through desktop notification bodies; the
+  desktop surface remains dormant/future.
+- **Local privacy and helper audit exception.** User state/cache/log files are
+  user-only (`0700`/`0600`), never placed in `/tmp` shared paths, `/var/log`, or
+  `/var/log/pacman.log`; there is no telemetry or automatic diagnostics upload in
+  v1. `--offline` makes no network attempts, including metadata/diagnostics. The
+  single root-owned audit sink is the fixed helper audit
+  `/var/log/pscku/helper-audit.jsonl` written only by the fixed helper, with
+  bounded sanitized records and fail-closed pre-spawn writes; user audit logging
+  remains under `$XDG_STATE_HOME/pscku/logs/`.
+
+## 12. Concrete examples
+
+The following are illustrative contract outputs (synthetic versions/data). In
+shell examples, `$?` is the exit status of the immediately preceding `pscku`.
+
+### 12.1 Search and info (JSON)
+
+```sh
+pscku --json search -- firefox
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "search",
+  "data": {
+    "items": [
+      {
+        "name": "firefox",
+        "version": "128.0-1",
+        "arch": "x86_64",
+        "description": "Fast, private web browser",
+        "source": {"kind": "official", "id": "extra"}
+      }
+    ],
+    "freshness": [
+      {
+        "source": {"kind": "official", "id": "extra"},
+        "offline": false,
+        "stale": false,
+        "fetched_at": "2026-12-20T10:00:00Z",
+        "revision": null,
+        "age_seconds": 120
+      }
+    ]
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+```sh
+pscku --json info firefox
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "info",
+  "data": {
+    "items": [
+      {
+        "name": "firefox",
+        "version": "128.0-1",
+        "arch": "x86_64",
+        "description": "Fast, private web browser",
+        "source": {"kind": "official", "id": "extra"},
+        "installed": false,
+        "installed_version": null
+      }
+    ],
+    "freshness": []
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+An empty search is successful:
+
+```sh
+pscku --json search -- no-such-package
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "search",
+  "data": {"items": [], "freshness": []},
+  "error": null,
+  "warnings": []
+}
+```
+
+### 12.2 Preview, digest-bound interactive install, and unattended refusal
+
+```sh
+pscku --json --dry-run install -- firefox > plan.json
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "install",
+  "data": {
+    "dry_run": true,
+    "operation": "install",
+    "plan_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "requires_confirmation": true,
+    "requires_review": false,
+    "changes": {
+      "install": [
+        {
+          "name": "firefox",
+          "version": "128.0-1",
+          "source": {"kind": "official", "id": "extra"},
+          "action": "install"
+        }
+      ],
+      "upgrade": [],
+      "remove": []
+    },
+    "manual_effect_flags": ["hooks", "scriptlets", ".pacnew", "reboot"],
+    "freshness": []
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+After reviewing `plan.json`, an interactive terminal binds consent to that digest;
+the application still requires a TTY and preserves pacman prompts:
+
+```sh
+pscku --yes --plan-digest sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --json install -- firefox > result.json
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "install",
+  "data": {
+    "dry_run": false,
+    "operation": "install",
+    "completed": true,
+    "changes": {
+      "installed": [
+        {
+          "name": "firefox",
+          "version": "128.0-1",
+          "source": {"kind": "official", "id": "extra"}
+        }
+      ],
+      "upgraded": [],
+      "removed": []
+    },
+    "manual_effect_flags": ["hooks", "scriptlets", ".pacnew", "reboot"]
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+Non-interactive or `--no-input` mutation is refused before elevation even with
+`--yes` (there is no successful unattended mutation example):
+
+```sh
+pscku --no-input --yes --json install -- firefox
+# exit status: 5
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "install",
+  "data": null,
+  "error": {
+    "code": "policy.unattended_unsupported",
+    "message": "non-interactive package mutations are not supported in v1",
+    "details": {
+      "operation": "install",
+      "reason": "real mutations require an interactive TTY and preserve pacman prompts"
+    }
+  },
+  "warnings": []
+}
+```
+
+If anything changed between preview and execution, digest mismatch/drift fails
+before elevation:
+
+```sh
+pscku --yes --plan-digest sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --json install -- firefox
+# exit status: 5; code plan.stale; no elevation
+```
+
+A blocked preview is a failure envelope (`ok: false`, `data: null`) with
+structured diagnostics in `error.details`:
+
+```sh
+pscku --json --dry-run install -- nonexistent
+# exit status: 4
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "install",
+  "data": null,
+  "error": {
+    "code": "package.not_found",
+    "message": "package 'nonexistent' was not found in the selected official repositories",
+    "details": {
+      "operation": "install",
+      "plan_status": "BLOCKED",
+      "diagnostics": [
+        {
+          "severity": "error",
+          "code": "planner.package.not_found",
+          "stage": "resolve",
+          "message": "no literal/provider candidate for nonexistent in official repositories",
+          "subject": "nonexistent",
+          "details": {"target": "nonexistent"},
+          "retryable": "after_replan"
+        }
+      ]
+    }
+  },
+  "warnings": []
+}
+```
+
+Interactive use prints the same plan, then writes a default-no confirmation
+prompt to stderr:
+
+```text
+pscku: Proceed with install? [y/N]
+```
+
+Empty input, EOF, or `n` exits `5` with no mutation. `--yes` in the same
+interactive TTY run skips only that pscku confirmation prompt; pacman's own
+prompts remain. During helper execution pacman stdout is sent to pscku stderr,
+so prompts and transaction output occupy stderr while pscku stdout receives only
+the requested data or final JSON envelope. AUR review additionally requires
+typing `approve` after showing the reviewed commit and file diff.
+
+### 12.3 Remove and upgrade dry-runs
+
+```sh
+pscku --json --dry-run remove -- firefox
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "remove",
+  "data": {
+    "dry_run": true,
+    "operation": "remove",
+    "plan_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requires_confirmation": true,
+    "requires_review": false,
+    "changes": {
+      "install": [],
+      "upgrade": [],
+      "remove": [
+        {
+          "name": "firefox",
+          "version": "128.0-1",
+          "source": null,
+          "action": "remove"
+        }
+      ]
+    },
+    "manual_effect_flags": ["hooks", "scriptlets", ".pacnew", "reboot"],
+    "freshness": []
+  },
+  "error": null,
+  "warnings": [
+    {
+      "code": "remove.backup_files",
+      "message": "modified backup files may be saved as .pacsave during removal"
+    }
+  ]
+}
+```
+
+`--recursive` and `--no-save` are not accepted in v1; removal uses `pacman -R`
+only and defers recursive removal/no-save until reviewed helper action variants
+and protected-root remove-orphans policy exist.
+
+```sh
+pscku --json --dry-run upgrade
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "upgrade",
+  "data": {
+    "dry_run": true,
+    "operation": "upgrade",
+    "plan_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "requires_confirmation": true,
+    "requires_review": false,
+    "changes": {
+      "install": [],
+      "upgrade": [
+        {
+          "name": "firefox",
+          "from_version": "127.0-1",
+          "to_version": "128.0-1",
+          "source": {"kind": "official", "id": "extra"}
+        }
+      ],
+      "remove": []
+    },
+    "manual_effect_flags": ["hooks", "scriptlets", ".pacnew", "reboot"],
+    "freshness": [
+      {
+        "source": {"kind": "official", "id": "extra"},
+        "offline": false,
+        "stale": true,
+        "fetched_at": "2026-12-18T09:00:00Z",
+        "revision": null,
+        "age_seconds": 180000
+      }
+    ]
+  },
+  "error": null,
+  "warnings": [
+    {
+      "code": "metadata.stale",
+      "message": "using existing sync databases; refresh with a full interactive upgrade"
+    }
+  ]
+}
+```
+
+### 12.4 AUR review and separate install
+
+AUR review requires an interactive TTY and typed `approve`; non-interactive runs
+cannot create approval and `--yes` is not an `aur` option:
+
+```sh
+pscku --no-input --json aur review example-aur
+# exit status: 5; code review.required
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "aur.review",
+  "data": null,
+  "error": {
+    "code": "review.required",
+    "message": "interactive review and typed approval of the AUR package are required",
+    "details": {
+      "pkgbase": "example-aur",
+      "hint": "run interactively and type 'approve' after reviewing the exact commit and file hashes"
+    }
+  },
+  "warnings": []
+}
+```
+
+A successful interactive review writes a durable record with schema
+`pscku.aur.approval.v1` under `$XDG_STATE_HOME/pscku/v1/approvals/` binding
+`pkgbase` + exact commit + each reviewed file's mode (`100644`/`100755`) and
+SHA-256 content hash. `aur build`
+requires that record and uses the fixed `bwrap` sandbox with network off by
+default. `aur install` is a separate explicit step and fails closed in v1:
+
+```sh
+pscku --json aur install example-aur
+# exit status: 5; code policy.verified_staging_unavailable
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "aur.install",
+  "data": null,
+  "error": {
+    "code": "policy.verified_staging_unavailable",
+    "message": "verified root-side staging for AUR/external artifacts is unavailable in v1",
+    "details": {
+      "pkgbase": "example-aur",
+      "hint": "build does not authorize installation; no local package path is passed to root"
+    }
+  },
+  "warnings": []
+}
+```
+
+### 12.5 Source management
+
+```sh
+pscku --json source add example https://example.invalid/manifest.json \
+  --kind manifest \
+  --fingerprint 0123456789ABCDEF0123456789ABCDEF01234567 \
+  --key-file /path/to/example-public-key.asc
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "source.add",
+  "data": {
+    "source": {
+      "id": "example",
+      "kind": "manifest",
+      "location": "https://example.invalid/manifest.json",
+      "fingerprints": ["0123456789ABCDEF0123456789ABCDEF01234567"],
+      "allowed_origins": [],
+      "enabled": true,
+      "limits": {
+        "manifest_bytes": 1048576,
+        "signature_bytes": 65536,
+        "max_packages": 4096,
+        "max_package_bytes": 2147483648,
+        "staleness_seconds": 86400
+      }
+    }
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+```sh
+pscku --json source list
+pscku --json source disable example
+pscku --json source enable example
+pscku source remove example
+```
+
+`source.list` returns `data.sources` in registry order; `source.enable`/`disable`
+return the updated `data.source`. `--key-file` imports public keys into
+`$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` only after fingerprint verification.
+`source.remove` requires interactive typed confirmation of the exact id before
+returning `data.removed.id` and deleting the registry entry, per-source rollback
+state, and managed keyring; noninteractive or declined removal deletes nothing. `source add` verifies every `--key-file`
+fingerprint matches configured fingerprints; unsigned/no-fingerprint and mismatched
+key material fail closed.
+
+Credentials in a source URL are rejected without echoing them:
+
+```sh
+pscku source add bad 'https://user:secret@example.invalid/manifest.json' \
+  --fingerprint 0123456789ABCDEF0123456789ABCDEF01234567
+# exit status: 2
+```
+
+```text
+pscku: error: source location must not contain credentials [usage.invalid_argument]
+hint: supply an https URL without userinfo, query, or fragment
+```
+
+### 12.6 Doctor, upgradeable, and version
+
+```sh
+pscku --json doctor
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "doctor",
+  "data": {
+    "healthy": true,
+    "checks": [
+      {"id": "config.load", "status": "ok", "message": "configuration is valid"},
+      {"id": "pacman.version", "status": "ok", "message": "pacman is available"},
+      {"id": "state.permissions", "status": "ok", "message": "state root is private"}
+    ]
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+`doctor` is always read-only and never repairs; `repair` is the separate explicit
+pscku-owned recovery command (confirmation required, never touches pacman
+DB/locks/package files). If any doctor check has `status: "error"`, the envelope
+is `ok: false` with `error.code: "doctor.findings"`, exit `1`, `data: null`, and
+the checks in `error.details.checks`.
+
+```sh
+pscku --json upgradeable
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "upgradeable",
+  "data": {
+    "items": [
+      {
+        "name": "firefox",
+        "current_version": "127.0-1",
+        "candidate_version": "128.0-1",
+        "source": {"kind": "official", "id": "extra"},
+        "ignored": false
+      }
+    ],
+    "freshness": [
+      {
+        "source": {"kind": "official", "id": "extra"},
+        "offline": false,
+        "stale": false,
+        "fetched_at": "2026-12-20T10:00:00Z",
+        "revision": null,
+        "age_seconds": 120
+      }
+    ]
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+```sh
+pscku --json version
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "version",
+  "data": {"name": "pscku", "version": "0.1.0"},
+  "error": null,
+  "warnings": []
+}
+```
+
+### 12.7 Validation, injection, and policy failures
+
+```sh
+pscku --json install -- '--overwrite=*'
+# exit status: 2
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "install",
+  "data": null,
+  "error": {
+    "code": "usage.invalid_target",
+    "message": "invalid package target",
+    "details": {
+      "argument_index": 1,
+      "reason": "targets must not begin with '-'"
+    }
+  },
+  "warnings": []
+}
+```
+
+The leading `--` ends option parsing, but does not bypass package-name validation;
+no option-looking string is forwarded to pacman.
+
+```sh
+pscku --source external install foo
+# exit status: 5; code policy.source_unsupported; no resolution/elevation
+pscku --config a.json --no-config list
+# exit status: 2; code usage.conflict
+pscku --color=always --no-color list
+# exit status: 2; code usage.conflict
+pscku --quiet --verbose list
+# exit status: 2; code usage.conflict
+pscku --json --dry-run remove --recursive -- firefox
+# exit status: 2; code usage.unknown_flag; recursive remove is not a v1 option
+pscku --json --dry-run remove --no-save -- firefox
+# exit status: 2; code usage.unknown_flag; no-save is not a v1 option
+pscku --json install -- base
+# exit status: 2; code usage.invalid_target; group targets are not expanded
+```
+
+```sh
+pscku --root /mnt/target --yes --json install -- firefox
+# exit status: 5; code policy.root_override_denied; no elevation or mutation
+```
+
+```sh
+pscku --offline --json --yes upgrade
+# exit status: 3; code offline.refused; no network, elevation, or mutation
+```
+
+```sh
+pscku --json --dry-run --plan-digest sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff \
+  install -- firefox
+# exit status: 5; code plan.stale; no elevation
+```
+
+An unresolved previous operation blocks new mutations until acknowledged with
+`pscku repair --acknowledge-operation ...`:
+
+```sh
+pscku --json install -- firefox
+# exit status: 5; code state.unresolved_operation; no elevation
+```
+
+```sh
+pscku --json repair --acknowledge-operation op-abc123 --resolution no-change-verified
+# exit status: 5; code consent.required (or cancelled) unless confirmed on a TTY
+```
+
+## 13. v1 boundaries and deferred items
+
+- No arbitrary `pacman`/`makepkg` flag pass-through, no aliases, no standalone
+  refresh command, no shell completion contract, and no generic cache/GC command
+  are part of this CLI v1. `doctor` is read-only; `repair` performs only
+  idempotent pscku-owned state recovery/acknowledgment and limited
+  `--cache-maintenance` (owned temp/orphans/usage/quarantine only), and never
+  package-system repair, rollback, or pacman lock/DB/cache/package-file changes.
+- `remove --recursive`, `remove --no-save`, and all `--include-foreign`/
+  `--include-optional` behavior are deferred until reviewed chroot/helper action
+  variants and the protected-root remove-orphans policy exist. v1 remove is
+  exact installed names via `pacman -R` only.
+- Real package mutations are interactive-only in v1; there is no unattended,
+  non-TTY, or `--no-input` mutation path (`policy.unattended_unsupported`, `5`).
+- External-source and AUR artifact installation remain gated on a separately
+  designed root-side verified staging capability and future root-owned hook-policy
+  enforcement. `aur install` always fails closed with
+  `policy.verified_staging_unavailable` (`5`) in v1; external manifests lack
+  dependency metadata and external package resolution requiring it fails closed
+  until a verified pacman-repo adapter contract/verified metadata exists;
+  the registry rejects `pacman-repo` kind in v1 (`policy.source_unsupported`,
+  `5`).
+- There is no GUI password/askpass/`zenity`/`kdialog`/`sudo -S` support and no
+  elevation/desktop configuration keys, environment selectors, or fallback chains;
+  authentication is only the administrator-configured fixed system elevator
+  launching `/usr/lib/pscku/pscku-helper`. v1 emits no desktop notifications and
+  invokes no desktop/notification helper; the desktop surface is dormant/future.
+- Provider (`PROVIDER`) selection is the only v1 interactive choice; groups,
+  conflicts/replacements, ignored explicit targets, origin changes, and AUR
+  multi-pkgbase ambiguity never get interactive choice prompts (Sections
+  3.3/3.4/3.9/9.1). Ignored dependency/provider candidates are warning-only skips
+  (`planner.dependency.ignored`), blocking only as `dependency.unresolved` (`4`)
+  if none remain.
+- There are no hook review commands/keys in v1; official installs preserve host
+  pacman hooks, local/AUR/external installs stay blocked pending root-owned hook
+  policy, and completed results honestly report `manual_effect_flags`. AUR build/
+  check dependencies must already be satisfied in the fixed admin-provisioned
+  `bwrap` rootfs; v1 never auto-installs them and reports unmet dependencies as
+  `build.failed` (`1`) with `planner.build.dependency_unmet` diagnostics.
+- `--root` is unprivileged read-only alternate-root inspection only; plans for a
+  non-host root never authorize mutation.
+- Exact human formatting, pager policy, localization, and optional future JSON
+  streaming/JSON Lines event output are not v1 compatibility promises. Scripts
+  must rely on the envelope, exit codes, and stable fields documented above.
+- No implementation or tests were run for this contract; the commands and paths
+  described here must be verified by implementation tests, including canary-secret
+  leakage tests for argv, stderr/stdout, JSON, logs, state, keyring, and cache,
+  plus helper/TTY/unattended/plan-digest/source-registry/offline fixtures.
+  Tests must cover helper/child stdio mapping (pacman stdout redirected to pscku
+  stderr, stdout reserved for data/envelope, unrelated fds closed), canonical
+  `Diagnostic` schema/lowercase stages, provider-only choices, AUR approval mode/
+  hash invalidation, build dependency failure details, operation-id validation,
+  noninteractive held-removal precedence (`policy.unattended_unsupported` before
+  planner/`policy.holdpkg`), and `repair --cache-maintenance` isolation from
+  pacman files.
+
+## 14. Supersedes and deviations from research
+
+Where earlier research and planner proposals/versions conflict with the
+normative v1 decisions above, this section records the stricter v1 contract.
+This follows `security-model.md`'s rule that where documents describe different
+evolution stages, the stricter boundary applies; references below name the
+historical research/planner versions being superseded, not current
+`cli-contract.md` behavior:
+
+1. **Fixed helper and no direct elevation of pacman (supersedes `pacman-backend.md`,
+   `privilege-boundary.md` examples, and `minimal-runtime.md`).** v1 has one fixed
+   root-owned non-setuid helper at `/usr/lib/pscku/pscku-helper`; administrator
+   `sudo`/`doas`/`pkexec` policy may launch only that helper. Direct
+   `sudo pacman`/`doas pacman`/`pkexec pacman`, root orchestration, user-configurable
+   helper paths, and fallback chains are forbidden. Helper actions are exactly
+   `install`, `remove` (`pacman -R` exact names only), and `full-upgrade`; caller
+   `--noconfirm` is rejected; interactive mutations require a TTY and preserve
+   pacman prompts; unattended/non-TTY/`--no-input` mutations fail
+   `policy.unattended_unsupported` (`5`). Earlier "run pscku as root or re-exec
+   pacman through sudo/doas/pkexec" proposals in `pacman-backend.md` and the
+   direct elevator-to-pacman topology in `minimal-runtime.md` are superseded.
+2. **Remove semantics narrowed (supersedes `cli-ux.md`, `pacman-backend.md`, and
+   planner `recursive_remove`/`no_save` request options for CLI v1).**
+   `--recursive`, `--no-save`, and `--include-foreign`/`--include-optional`
+   promises are removed/deferred until reviewed chroot/helper action variants and
+   the protected-root remove-orphans policy exist. v1 remove accepts exact
+   installed names and maps to `pacman -R --color never -- <names>`, preserving
+   `.pacsave`. CLI supply of `--recursive` or `--no-save` consistently fails
+   `usage.unknown_flag` (`2`) before planner input construction.
+3. **AUR is never part of `install` and has no automatic fallback (supersedes
+   historical `external-sources.md` AUR fallback precedence, historical
+   `transaction-planner.md` `AUR_FALLBACK`/AUR-selector-in-install behavior, and
+   historical `cli-ux.md` `--aur`/
+   `--no-aur`/source flags on install).** v1 exposes explicit
+   `pscku aur search|info|review|build|install`; `install` is official-repository
+   only and never auto-searches/selects/builds AUR or external sources.
+   `--aur`/`--no-aur` are removed; `--source auto|official|external|aur` remains
+   only for read-only `search`/`info`; `sources.order` remains a read-only
+   ordering permutation and never enables install fallback. Non-official selection
+   for mutations fails `policy.source_unsupported` (`5`). AUR approval is stored
+   as `pscku.aur.approval.v1` under `$XDG_STATE_HOME/pscku/v1/approvals/`; builds
+   require valid approval and fixed `bwrap`; network requires explicit
+   `--allow-network` TTY confirmation; `install_after_build=true` is rejected;
+   `aur install` fails closed with `policy.verified_staging_unavailable` (`5`);
+   `aur.build.backend` is closed enum `bwrap|nspawn|podman` (invalid
+   enum/type/unknown keys are config errors `config.enum`/`config.type`/`config.unknown_key`, `3`);
+   schema-valid non-`bwrap` values `nspawn`/`podman` are recognized but
+   unsupported in v1 and fail `sandbox.unavailable` (`3`). Approval file entries bind
+   `path`+`mode` (`100644`/`100755`)+SHA-256 hash; mode/content/rename/delete/
+   symlink/commit changes invalidate approval. Unmet `build_depends`/
+   `check_depends` in the fixed admin-provisioned rootfs fail `build.failed` (`1`)
+   with canonical `planner.build.dependency_unmet` diagnostic details; v1 never
+   auto-installs AUR build dependencies. AUR multi-pkgbase ambiguity is an ordered
+   `choice.required` error directing rerun with an exact pkgbase (no interactive
+   pkgbase selection).
+4. **No GUI password/askpass/desktop elevation support (supersedes
+   `x11-xfce.md` `zenity --password`/sudo askpass and direct `sudo`/`pkexec`
+   pacman proposals, `wayland.md` `sudo -S`/arbitrary askpass/fallback chains and
+   `PSCKU_DESKTOP_OVERRIDE`, `minimal-runtime.md` askpass helper, and
+   `privilege-boundary.md` optional askpass/GUI examples).** v1 adds no GUI
+   password, askpass, `zenity`/`kdialog`, or `sudo -S` support; no `PSCKU_ELEVATE`
+   or `PSCKU_DESKTOP_OVERRIDE`; no inherited `SUDO_ASKPASS`/`ASKPASS` or `PATH`
+   helper selection; no elevation/desktop config keys; no cross-backend fallback
+   after cancel/failure. Authentication is solely the administrator-configured
+   fixed system elevator launching the fixed helper. v1 emits no desktop
+   notifications and invokes no notification helper (desktop surface dormant/
+   future). Helper/child stdio mapping is fixed: stdin/stderr TTY inherited,
+   pacman stdout redirected to pscku stderr, stdout reserved for data/envelope,
+   unrelated fds closed.
+5. **Plan digest, preview, and canonical diagnostics (supersedes earlier
+   `transaction-planner.md` draft versions that deferred numeric assignment and
+   returned blocked `data.plan`).** v1 adds `--plan-digest <sha256>` to
+   `install`/`remove`/`upgrade`, includes `plan_digest` in dry-run JSON,
+   revalidates snapshot/config/installed/root/policy context immediately before
+   elevation, and fails drift/mismatch with `plan.stale` (`5`; mapping planner
+   `planner.plan.stale`/`planner.plan.digest_mismatch`). Blocked previews return
+   `ok: false`/`data: null` with canonical `Diagnostic` objects in
+   `error.details.diagnostics` rather than a successful blocked `data.plan`, and
+   dry-run data carries `plan_digest` + `changes` + optional plan details within
+   `pscku.output.v1`. The canonical `Diagnostic` shape is exactly the lowercase
+   stage/field object in Section 7.3 with no schema or uppercase stage fields.
+6. **Dry-run network boundary (supersedes earlier `transaction-planner.md`
+   draft dry-run "no network" wording for the CLI layer).** While planner
+   `resolve` remains pure, CLI dry-run in online mode may perform read-only network metadata
+   requests to build an in-memory snapshot; dry-run must not write cache, state,
+   journal, or approvals or mutate the package system.
+7. **External registry, keys, and GPG contract (narrows `external-sources.md`/
+   `signatures.md` for v1).** `pscku.sources.v1` is fixed at
+   `$XDG_CONFIG_HOME/pscku/sources.json` with strict owner/mode/no-symlink checks
+   and the required `id`/`kind`/`location`/`fingerprints`/`allowed_origins`/
+   `enabled`/`limits` schema; unsigned/no-fingerprint and local no-fingerprint
+   sources are rejected by this narrower v1 policy; `source enable|disable` is
+   added; `source remove` requires explicit destructive confirmation; `--key-file`
+   imports public keys into pscku's managed keyring at
+   `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` with fingerprint verification;
+   manifest verification uses fixed `/usr/bin/gpg` with sanitized environment,
+   private homedir, strict `--status-fd` parsing, and fail-closed expiry/revocation/
+   unknown-key handling (no user `gpg.conf`/agent environment). v1 accepts only
+   `kind: "manifest"`; `pacman-repo` sources fail `policy.source_unsupported`
+   (`5`) at add/load until a verified adapter contract exists. External manifest
+   v1 lacks dependency metadata; resolution requiring it fails closed
+   `policy.metadata_unavailable` (`5`) until verified metadata/adapter exists.
+8. **Offline/staleness and `--root` clarified (narrows `cache-offline.md`).**
+   Offline mutations fail `offline.refused` (`3`); cached metadata is labeled
+   offline/stale with `fetched_at`/`revision`/`age_seconds`; stale/missing
+   external/AUR metadata blocks new plans; v1 has no silent stale override/
+   `--allow-stale`; upgrade dry-run uses existing sync DBs with explicit stale
+   age warning (no implicit refresh); `--root` is an
+   unprivileged read-only alternate root with root/DB/cache/lock/hook identity in
+   plan context/digest, never forwarded to the helper, and non-host-root plans
+   cannot authorize mutation.
+9. **Hook policy narrowed (supersedes `hooks-policy.md` review modes/commands for
+   v1).** Official installs preserve host pacman hook config; there are no hook
+   review commands or keys in v1; AUR/external/local installs are blocked until
+   root-owned hook-policy enforcement exists; completed results include
+   `manual_effect_flags` and never infer hook success from exit `0`.
+10. **Root invocation restrictions (sharpens `privilege-boundary.md`/
+    `minimal-runtime.md`).** euid 0 refuses mutating/build commands and never
+    reads/writes user config/state/cache/logs; read-only root invocations are
+    allowed only with root-owned non-user-writable paths or refused with
+    `policy.root_execution_denied` (`5`).
+11. **Helper audit sink exception (narrows `logging-privacy.md`).** User logs stay
+    under `$XDG_STATE_HOME/pscku/logs/`; the fixed root-owned helper audit sink
+    `/var/log/pscku/helper-audit.jsonl` (dir `0700`/file `0600`, fail-closed
+    before spawn) is the only `/var/log` pscku record and is written only by the
+    helper.
+12. **Color precedence and quiet mapping (aligns with `config-format.md`;
+    supersedes historical research/cli-ux draft wording that treated `NO_COLOR`
+    as always overriding explicit config).** Explicit CLI color overrides
+    all; config/profile `ui.color=always/never` may override `NO_COLOR`; `auto`
+    honors non-empty `NO_COLOR`, `TERM=dumb`, and TTY; `--json` always uncolored.
+    `--quiet`/`--verbose` map to `ui.verbosity` overrides and never change JSON
+    schema or hide security warnings/mutation results.
+13. **Choice surface narrowed (supersedes earlier planner/provider-choice draft
+    extensions in historical planner versions).** The planner/CLI `Choice` types
+    are v1-narrowed to `PROVIDER` only. Group targets fail
+    `usage.invalid_target` (`2`); pre-known inner/outer/replacement conflicts,
+    ignored explicit targets, and origin changes fail `policy.refused` (`5`) with
+    no interactive override or consent. Ignored dependency/provider candidates
+    are warning-only skips (`planner.dependency.ignored`, exit `0` if otherwise
+    successful) and block only as `planner.dependency.missing`/
+    `dependency.unresolved` (`4`) if none remain. AUR multi-pkgbase ambiguity is
+    an ordered `choice.required` error. The mapping table in Section 8.3 is the
+    complete canonical mapping, including the planner extension rows enumerated
+    there.
+14. **Recovery/cache-maintenance API (supersedes earlier `recovery-model.md`/
+    planner/state draft versions that left cache maintenance outside the CLI).** `pscku repair` includes
+    `--cache-maintenance` (exclusive pscku cache-maintenance lock, owned
+    temp/orphans/usage/quarantine only), `--acknowledge-operation` with validated
+    operation-id grammar and `state.operation_not_found` (`4`), and
+    `state.unresolved_operation` (`5`). It never touches pacman DB/locks/cache/
+    package files, and `doctor` remains read-only. Earlier planner/security draft
+    versions are superseded to the extent they lack these CLI-visible contracts.
+15. **Supersession wording and `state` keyring location.** The managed keyring
+    path is `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (not historical
+    `$XDG_CONFIG_HOME` proposals). Historical research/planner versions that used
+    a different keyring root, allowed `pacman-repo` kind, or described interactive
+    group/conflict/AUR choices are superseded; this aligns with the stricter-boundary
+    rule in `security-model.md`.

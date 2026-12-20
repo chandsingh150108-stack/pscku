@@ -6,9 +6,10 @@ production Go packages, helper binary, or test suite; none of the tests describe
 below have been implemented or run. This is not a vulnerability assessment of
 existing code.
 
-**Scope:** End-to-end threat model and security requirements for pscku across
-official repositories, external signed sources, AUR, build workspaces, archives,
-desktop integration, state/config/logging, and the elevation boundary.
+**Scope:** End-to-end threat model and security requirements for pscku v1 across
+official repositories, external signed sources, AUR builds/review, archives,
+desktop integration, state/config/logging, and the elevation boundary. Local,
+AUR, and external package-file installation is deferred in v1.
 
 **Related documents:** This model synthesizes and sets requirements over the
 subsystem contracts in `docs/research/`. Detailed wire formats, schemas, command
@@ -40,19 +41,56 @@ mappings, and fixture layouts remain owned by those documents:
 Where documents describe different evolution stages, the stricter security
 boundary applies:
 
-1. The **fixed, validating, root-owned helper** in `privilege-boundary.md` is the
-   only privileged pscku component. Generic "re-exec pacman through sudo/doas"
-   seams in earlier backend/runtime notes do not authorize a direct `sudo pacman`
-   rule, and `pkexec`/`sudo` do not validate arguments.
-2. Official transaction verification, `SigLevel`, keyring, hook, and sandbox policy
-   are delegated to the host's `pacman` under administrator configuration.
-   pscku never weakens or replaces them.
-3. Local package-file installation (`pacman -U`, including AUR/external artifacts)
-   is **deferred** until a root-owned staging and root-side verification design
-   exists. No unprivileged path or cache file may be handed to root `pacman` in v1.
-4. The configuration schema in `config-format.md` is closed: security-relevant
-   command paths, signature bypasses, and helper paths are not user-configurable
-   fields.
+1. The **fixed, root-owned, non-setuid helper at
+   `/usr/lib/pscku/pscku-helper`** (mode `0755`) is the only privileged pscku
+   component. Administrator-configured `sudo`, `doas`, or `pkexec` policy may
+   launch only that helper; direct `sudo pacman`, root orchestration, fallback
+   chains, and user-configurable helper paths are not authorized. Generic
+   "re-exec pacman through sudo/doas" proposals in earlier backend/runtime notes
+   are superseded (see Section 11).
+2. **Closed v1 helper actions** are exactly:
+   - `install <targets...>` -> `pacman -S --needed --color never -- <targets>`
+   - `remove <exact installed names...>` -> `pacman -R --color never -- <names>`
+   - `full-upgrade` (no operands) -> `pacman -Syu --color never`
+   The helper validates operands independently and rejects caller
+   `--noconfirm`, raw flags, paths, URLs, `-U`, and root/config/dbpath/keyring/
+   hook overrides. Interactive mutations require a TTY and preserve pacman
+   prompts; `--yes` only skips pscku confirmation. Unattended/non-TTY mutations
+   fail closed with `policy.unattended_unsupported` (exit `5`).
+3. Official transaction signature, keyring, `SigLevel`, hook, and download
+   sandbox policy are delegated to the host's `pacman` under administrator
+   configuration. pscku never weakens or replaces them. Official package/keyring
+   verification remains delegated to pacman; external manifest verification uses
+   the stdlib-only/no-cgo fixed `/usr/bin/gpg` contract in Section 6.4.
+4. **Local/AUR/external package-file installation is deferred in v1.** The
+   helper rejects local paths, URLs, and `-U`. Any plan requiring local artifact
+   installation fails closed with `policy.verified_staging_unavailable` before
+   consent or elevation. Future root-side staging/verification, root-owned hook
+   policy enforcement, and a separate privilege review are prerequisites before
+   enabling it.
+5. pscku v1 performs **no GUI password/askpass/`zenity`/`kdialog`/`sudo -S`
+   handling**. There is no `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, inherited
+   `SUDO_ASKPASS`/`ASKPASS` acceptance, `PATH` helper selection, arbitrary
+   askpass configuration, or authentication fallback chain. Authentication is
+   solely the administrator-configured fixed system elevator launching the fixed
+   helper. There are no elevation or desktop helper config keys in v1.
+6. Configuration follows `config-format.md`: the system config is the base and
+   user/profile layers may override documented settings such as
+   `sources.order`, `network`, and `ui`. The security boundary is the
+   code-fixed helper path/grammar, closed action set, fixed sandbox, signature
+   rules, and non-configurable security controls; the root helper ignores all
+   user config, registry, state, and logs.
+7. The external-source registry is user-owned strict JSON
+   `pscku.sources.v1` at `$XDG_CONFIG_HOME/pscku/sources.json` (`0600` file in
+   `0700` dir, no symlink). v1 accepts signed manifest sources only; any
+   `pacman-repo` source is rejected fail-closed `policy.source_unsupported`
+   (exit `5`) at source add/load until a verified adapter contract exists.
+   Unsigned/no-fingerprint external sources are rejected in v1. `source remove`
+   requires explicit destructive confirmation warning that rollback/equivocation
+   memory is lost; never silently reset it. Public keys are imported explicitly
+   via `--key-file` into the pscku-managed per-source keyring at
+   `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (0700 directories, 0600 files, no
+   symlinks).
 
 The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative
 requirements for implementation and review.
@@ -62,21 +100,29 @@ requirements for implementation and review.
 ### Objectives
 
 - Keep all parsing, networking, AUR review, builds, cache/state handling, and
-  desktop helpers unprivileged. Elevate only a narrowly validated package
-  transaction.
+  any future explicitly enabled desktop helpers unprivileged. Elevate only the
+  fixed root-owned helper executing one closed official package transaction action.
+- Validate mutating/build/state-config-writing euid-0 preconditions first, before
+  reading/loading any user config, registry, state, logs, or network; this check
+  is side-effect-free. Root read-only operation is limited to root-owned paths or
+  refusal.
 - Treat every package name, URL, JSON document, `.SRCINFO`, `PKGBUILD`, archive,
-  database field, child-process output, path, and environment value as untrusted
-  input until validated at the boundary that consumes it.
+  database field, child-process output, path, source registry entry, and
+  environment value as untrusted input until validated at the boundary that
+  consumes it.
 - Preserve package origin, integrity, and signature policy from source retrieval
   through cache use and through root-side package enforcement.
 - Prevent filesystem escape, symlink/hardlink traversal, TOCTOU substitution,
   archive resource exhaustion, and unsafe file modes/xattrs during pscku-owned
   extraction, staging, and caching.
 - Protect passwords, credentials, private metadata, and user logs from appearing
-  in argv, environment, files, notifications, errors, diagnostics, or telemetry.
-- Make configuration, cache, state, approvals, and advisory locks fail closed under
-  corruption, races, crashes, and concurrent invocations without taking ownership
-  of pacman's database or lock.
+  in argv, environment, files, notifications, errors, diagnostics, or telemetry;
+  pscku never handles or captures elevation passwords itself.
+- Make configuration, cache, state, approvals, locks, and helper audit fail
+  closed under corruption, races, crashes, and concurrent invocations without
+  taking ownership of pacman's database or lock.
+- Block new mutations after any unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW`
+  operation until explicit recorded resolution or repair.
 - Produce deterministic, offline, non-root security tests with explicit assertions
   for every high-risk boundary.
 
@@ -105,6 +151,29 @@ requirements for implementation and review.
 - **Denial of service is reduced, not eliminated.** Resource limits bound pscku's
   own parsing/download/extraction and provide sandbox limits where the host
   supports them; a privileged local user or upstream outage can still deny service.
+- **No unattended package mutation in v1.** Interactive mutations require
+  stdin and stderr to be terminals and preserve pacman prompts;
+  unattended/non-TTY mutations fail closed. There is no passwordless pscku
+  elevation path or automated override records. Only interactive PROVIDER
+  selection is supported; explicit ignored targets fail `policy.refused` (no
+  opt-in override in v1), pre-known conflicts fail `policy.refused`, and origin
+  changes fail `policy.refused`. `HoldPkg` is removal-only and never participates
+  in install/upgrade/dependency resolution. Precedence is canonical: the CLI
+  unattended/non-TTY/`--no-input` mutation gate runs before config/planner
+  resolution and always returns `policy.unattended_unsupported` (exit 5),
+  including held removals; `policy.holdpkg`/`planner.hold.refused` applies only
+  to planner/API-level noninteractive held-removal evaluation outside that CLI
+  unattended gate. Interactive TTY removal of a held target emits warning
+  `planner.hold.target` and proceeds to the helper where pacman's preserved
+  `HoldPkg` prompt (default No) is final; `--yes` cannot pre-answer.
+  `IgnorePkg`/`IgnoreGroup` are separate filters.
+- **No desktop notification CLI surface in v1.** The desktop
+  notification/session contract is dormant/deferred/future unless explicitly
+  enabled later; v1 CLI emits no desktop notifications.
+- **No pscku-owned hook-policy security claim in v1.** pscku v1 installs only
+  official-repository packages and preserves host pacman hook configuration.
+  Advisory hook inspection is not a privilege boundary; future local/AUR/external
+  installation remains blocked until root-helper hook-policy enforcement exists.
 
 ## 2. Assets
 
@@ -114,10 +183,10 @@ requirements for implementation and review.
 | A2 | Pacman local database, sync databases, package cache, `db.lck`, log, and keyring (`/var/lib/pacman`, configured `CacheDir`, `/etc/pacman.d/gnupg`, `/etc/pacman.conf`) | These determine installed state, package authenticity policy, locks, and admin transaction history. pscku reads resolved values but must not corrupt or weaken them. |
 | A3 | Repository metadata, package archives, external manifests/signatures, and AUR repositories | Tampered metadata/artifacts or stale signed data can select or install attacker-controlled software. |
 | A4 | User files, shell/home configuration, SSH/GPG agents, keyrings, tokens, and desktop session | An unsandboxed build or hijacked helper can read, exfiltrate, or modify them. |
-| A5 | Authentication secrets: passwords, PAM/polkit credentials, askpass output, session/agent state | Disclosure permits unauthorized elevation or account compromise. |
-| A6 | pscku configuration, approvals/review records, accepted source revisions, pins, journals, locks, cache/quarantine | Tampering can bypass human review, roll back source freshness, poison future builds/installs, corrupt state, or evade locking. |
-| A7 | pscku workspaces, build logs, diagnostics, telemetry-off state, and crash artifacts | These may contain source code, package names, paths, usernames, credentials, or other private data. |
-| A8 | Privileged helper executable, askpass helper, and administrator elevation policy (sudoers/doas/polkit) | These files are the authority boundary; if writable or over-broad, least privilege is lost. |
+| A5 | Authentication secrets: passwords, PAM/polkit credentials, system-elevation agent/session state | Must remain entirely in the admin-configured system elevation stack; disclosure permits unauthorized elevation or account compromise. pscku v1 never captures, reads, or forwards them. |
+| A6 | pscku configuration, external registry `$XDG_CONFIG_HOME/pscku/sources.json`, managed external keyring `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, approvals/review/consent records (`$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json`), accepted source revisions, pins, journals, locks, cache/quarantine | Tampering can bypass human review, inject unsigned sources, roll back source freshness, poison future builds/installs, corrupt state, or evade locking. Root helper must never read user registry/keyring/state. |
+| A7 | pscku workspaces, build logs, diagnostics, user-local logs/audit (`$XDG_STATE_HOME/pscku/logs/`), telemetry-off state, and crash artifacts | These may contain source code, package names, paths, usernames, credentials, or other private data; user logs are not tamper-proof. |
+| A8 | Fixed helper `/usr/lib/pscku/pscku-helper` (root-owned `0755`, non-setuid), fixed helper audit sink `/var/log/pscku/helper-audit.jsonl` (root-owned dir `0700`, file `0600`), and administrator elevation policy (sudoers/doas/polkit) | These files are the authority boundary; if writable, misconfigured, or over-broad, least privilege and audit fail closed are lost. |
 | A9 | Availability: disk/inodes, memory/CPU/PIDs, terminal integrity, and network capacity | Archive bombs, log floods, fork bombs, lock holding, or blocking helpers can exhaust resources or corrupt interactive output. |
 
 ## 3. Actors and trust assumptions
@@ -129,11 +198,12 @@ requirements for implementation and review.
 | Remote mirrors, AUR, external sources, upstream servers | **Untrusted until authenticated under policy.** Control JSON, URLs, metadata fields, archives, Git files, and TLS endpoints; TLS and signatures/checksums are defense-in-depth layers, not blanket trust. |
 | AUR/external package maintainers and package contents | **Untrusted executable/install content.** `PKGBUILD`, patches, `.install`, hooks, units, and binaries may execute at build or root-install time. |
 | Local authenticated user | **Untrusted until validated.** Chooses reviewed packages and approves installation; their selections still pass through the fixed helper grammar and pacman policy. |
-| Local administrator | **Trusted to configure host policy**, including pacman, keyring, helper/askpass paths, sudo/doas/polkit, and sandbox templates. Misconfiguration (for example `NOPASSWD`, `TrustAll`, `env_keep`, `yes`, or broad sudoers wildcards) can collapse a boundary; pscku does not auto-repair it. |
-| Elevation/authentication stack (sudo, doas, pkexec, PAM, polkit, agents) | **Trusted only when configured correctly and invoked through fixed paths.** It authenticates the caller and launches the helper; it is not an argument validator. |
-| Fixed root-owned pscku helper | **Trusted minimal TCB.** Parses a closed request grammar, validates operands independently, writes fail-closed audit, and executes one fixed pacman command. It must not import network/AUR/build/GUI logic. |
-| `pacman` / libalpm and administrator-provided sandbox tools (`bwrap`, configured external builder) | **Trusted to enforce their own configured policy** (signatures, keyring, db lock, hooks, download sandbox; namespaces/seccomp/cgroups). Accepted packages/scripts remain root-equivalent or build-user-equivalent. |
-| Desktop helpers and session environment (`notify-send`, `zenity`, TTY, D-Bus/display variables) | **Environment hints are untrusted; executable paths must be compiled/fixed and trusted.** Helpers are short-lived and may fail silently for non-critical notifications. |
+| Local administrator | **Trusted to configure host policy**, including pacman, keyring, sandbox templates, sudo/doas/polkit policy that launches only the fixed helper, and root-owned helper paths. Misconfiguration (for example `NOPASSWD`, `TrustAll`, `env_keep`, `yes`, broad sudoers wildcards, or direct `pacman` rules) can collapse a boundary; pscku does not auto-repair it and has no user config key for helper/elevation/desktop paths. |
+| Elevation/authentication stack (admin-configured `sudo`, `doas`, `pkexec`, PAM, polkit) | **Trusted only when configured correctly and invoked with fixed paths.** It authenticates the caller and launches only `/usr/lib/pscku/pscku-helper`; it is not an argument validator. pscku performs no password prompt, askpass, `zenity`/`kdialog`, or `sudo -S` handling. |
+| Fixed root-owned pscku helper | **Trusted minimal TCB** at `/usr/lib/pscku/pscku-helper`. Parses a closed request grammar for exactly three actions, validates operands independently, writes fail-closed root-owned audit to `/var/log/pscku/helper-audit.jsonl`, and executes the fixed admin pacman path/argv. It never reads user config, external registry, state, cache, or logs and imports no network/AUR/build/GUI logic. |
+| `pacman` / libalpm and administrator-provisioned sandbox tools (`bwrap`, rootfs template) | **Trusted to enforce their own configured policy** (signatures, keyring, db lock, hooks, download sandbox; namespaces/seccomp/cgroups). v1 builds use fixed `bwrap`; accepted packages/scripts remain root-equivalent or build-user-equivalent. |
+| Desktop notification helpers and session environment (`notify-send`, TTY, D-Bus/display variables) | **Dormant/deferred/future only in v1.** v1 CLI emits no desktop notifications and does not invoke notification/askpass/`zenity`/`kdialog`/elevation helpers. If explicitly enabled later, environment hints remain untrusted and helper paths must be compiled/fixed; notifications are non-critical and may fail silently. |
+| User configuration, external registry, user keyring, state, and logs | **Untrusted input to unprivileged pscku only.** Strictly parsed/frozen/admitted by mode/owner/no-symlink; authoritative for user source policy but never read or adopted by the root helper. |
 | Linux kernel and local filesystem | **Trusted to enforce syscalls, ownership, fd resolution, mounts, and file modes** when available. pscku must fail closed if required containment/locking primitives are unavailable, not rely on optional sysctls. |
 
 ## 4. Trust boundaries and data flow
@@ -145,17 +215,21 @@ requirements for implementation and review.
  +--------------------------------------------------------------------------------+
  | Unprivileged pscku process (normal user UID)                                   |
  |  CLI/config -> validation -> resolution/planning -> AUR review/build           |
- |  archive/intake -> cache/state -> logs/desktop helpers -> elevation client     |
- |  No root, no setuid, no shell, no inherited secrets, no trusted user paths     |
- +------------------|---------------------------------|---------------------------+
-                    | closed validated request         | GUI/TTY prompt or pipe
-                    v                                 v
- [Admin-configured elevation: sudo/doas/pkexec]   [Fixed askpass/TTY/polkit UI]
-                    | launches only helper path        | secret stays in pipe/agent
-                    v                                 |
+ |  archive/intake -> cache/state -> fixed helper request                          |
+ |  No root, no setuid, no shell, no password/askpass handling, no trusted user    |
+ |  PATH/helper selection; reads user config/registry/keyring/state locally        |
+ |  v1 emits no desktop notifications (desktop contract dormant/future)            |
+ +------------------|-------------------------------------------------------------+
+                    | closed validated request
+                    v
+ [Admin-configured fixed elevator:
+  sudo/doas/pkexec launches ONLY helper]
+                    | launches fixed helper path
+                    v
  +--------------------------------------------------------------------------------+
- | Fixed root-owned, non-setuid helper (minimal TCB)                              |
- |  re-validate action/targets -> audit -> exec fixed /pacman path, argv, fixed env |
+ | Fixed root-owned non-setuid helper /usr/lib/pscku/pscku-helper (minimal TCB)   |
+ |  re-validate closed action/targets -> root-owned audit -> exec fixed pacman    |
+ |  ignores user config/registry/state/cache/logs; fixed argv/env/cwd/stdin/stderr|
  +------------------------------------------|-------------------------------------+
                                             v
  [Root pacman/libalpm: configured repos/keyring/SigLevel/DownloadUser/sandbox]
@@ -166,18 +240,26 @@ requirements for implementation and review.
  [System root filesystem, package DB, pacman log, package-provided root code]
 ```
 
+Helper audit writes go only to the fixed root-owned sink
+`/var/log/pscku/helper-audit.jsonl` (directory `0700`, file `0600`) and fail
+closed before pacman spawn. This is distinct from the unprivileged user-local
+audit log `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`. User-supplied
+external public keys live only at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`
+(`0700` directories, `0600` files, no symlinks; private GPG homedir under
+`$XDG_STATE_HOME/pscku/v1/`); the root helper never reads them.
+
 Additional boundaries:
 
 | Boundary | Crossing rule |
 | --- | --- |
 | B1 Network/AUR/external source -> pscku parsers | Bytes are untrusted until authenticated under the source's policy and validated with bounded parsers. Valid signature does not make malformed/oversized structures safe. |
-| B2 User input/env/config/cwd -> planning and children | Validate into typed values; never construct shell strings; freeze config once; pass only allowlisted environment and explicit argv. |
-| B3 Unprivileged orchestration -> elevation | Only the fixed helper may be launched. Pass action and validated targets, never raw pacman flags, file paths, URLs, config overrides, or caller environment. Authentication stays inside sudo/doas/polkit. |
-| B4 Helper -> root pacman -> root filesystem | Helper is already root, uses fixed absolute executable, fixed minimal env/cwd, `--` before operands, and leaves pacman policy/lock verification intact. Package installation remains root-equivalent for package contents. |
-| B5 AUR/source/archive -> build workspace/sandbox | Materialize reviewed snapshot into a fresh private directory; run untrusted build code only unprivileged in the sandbox; no host home/sockets/secrets; outputs are untrusted until validated. |
-| B6 Untrusted fields -> terminal/logs/diagnostics | Allowlist schema and fixed message templates; escape/strip controls and ANSI; redact secrets and private paths; never log raw argv/env/body/child streams by default. |
-| B7 User cache/state -> privileged consumer | Root must never trust a user-writable path or a prior unprivileged verification. In v1 the helper accepts no local package path; future local install must stage and re-verify bytes in root-owned storage. |
-| B8 Admin config/keyring/policy -> pscku | Read effective values (for example via `pacman-conf`, read-only) and never modify them. User config cannot override admin trust/policy or security-sensitive executable paths. |
+| B2 User input/env/config/registry/cwd -> planning and children | Validate into typed values; never construct shell strings; freeze config/registry once; pass only allowlisted environment (no `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`/inherited askpass) and explicit argv. |
+| B3 Unprivileged orchestration -> elevation | Only `/usr/lib/pscku/pscku-helper` may be launched, by the administrator-configured fixed system elevator. Pass only the closed action and validated targets; never raw pacman flags, `--noconfirm`, file paths, URLs, `-U`, config/root/dbpath/keyring/hook overrides, caller environment, or a user-selected helper/elevator path. Authentication stays inside the system elevator; pscku never handles askpass/passwords. |
+| B4 Helper -> root pacman -> root filesystem | Helper is already root at the fixed path, uses fixed absolute executable, fixed minimal env/cwd, explicit action argv with `--` before operands, writes mandatory audit first, and leaves pacman policy/lock verification intact. For interactive mutations stdin and stderr inherit the terminal, pacman stdout is redirected to pscku stderr (never stdout), unrelated caller fds are closed, and stdin+stderr must be TTYs; `--json` reserves stdout for one final envelope only. Package installation remains root-equivalent for package contents; v1 official-only does not make hooks safe. |
+| B5 AUR/source/archive -> build workspace/sandbox | Materialize reviewed snapshot into a fresh private directory; run untrusted build code only unprivileged in the fixed `bwrap` sandbox (network off by default) whose fixed admin-provisioned rootfs must already contain required build/check dependencies; no host home/sockets/secrets; outputs are untrusted until validated. Network-enabled builds require explicit per-invocation interactive TTY (stdin+stderr) approval and audit; v1 never auto-installs AUR build/check dependencies. |
+| B6 Untrusted fields -> terminal/logs/diagnostics | Allowlist schema and fixed message templates; escape/strip controls and ANSI; redact secrets and private paths; never log raw argv/env/body/child streams by default. User logs are local and not tamper-proof; helper audit uses the fixed root-owned sink. |
+| B7 User cache/state/registry/keyring -> privileged consumer | Root must never trust or read a user-writable path, user registry/keyring/state/config/log, or a prior unprivileged verification. In v1 the helper accepts no local package path; plans requiring local/AUR/external artifact installation fail closed `policy.verified_staging_unavailable` before consent/elevation. Future local install must stage/re-verify bytes and enforce root-owned hook policy in root-owned storage before `pacman -U`. |
+| B8 Admin/host policy and user config -> pscku | pscku reads effective pacman policy read-only (for example via `pacman-conf`) and never modifies it. Per `config-format.md`, system pscku config is the base and user/profile overrides may change documented settings (`sources.order`, `network`, `ui`); these are user policy, not security-boundary weakening. The code-fixed helper path/grammar, closed action set, fixed sandbox, signature rules, and non-configurable security controls cannot be overridden by config. The root helper reads no user config, registry, keyring, state, cache, or log. |
 
 ### Untrusted input summary
 
@@ -193,108 +275,206 @@ pscku MUST validate all of the following at the consuming boundary:
   directory entries under workspaces/cache/state/build inputs.
 - Environment variables, desktop/session variables, cwd, TTY input, helper output,
   child exit status, stdout/stderr, and log records read back from disk.
-- Config files, includes, profile selections, and allowlisted environment overrides.
+- Config files, includes, profiles, `$XDG_CONFIG_HOME/pscku/sources.json`
+  (`pscku.sources.v1`), managed keyring material at
+  `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, environment overrides, allowlisted
+  environment variables, and `--root`/DBPath/CacheDir/lock identity inputs.
 
 ## 5. Prohibited practices
 
 These are explicit MUST NOT requirements. Any implementation or test fixture that
 does one of these is a security defect, not a compatibility trade-off.
 
-1. **MUST NOT** run `makepkg`, arbitrary `PKGBUILD` code, AUR review/parsing, or
-   pscku orchestration as root/euid 0. Builds are for a normal unprivileged user in
-   a sandbox; installation is a separate, explicitly approved transaction.
-2. **MUST NOT** elevate `makepkg`, `git`, a package build, a shell, or the whole
-   pscku process. The fixed helper is the only privileged pscku component and has
-   no build or local-package-path action.
+1. **MUST NOT** run `makepkg`, arbitrary `PKGBUILD` code, AUR review/parsing,
+   or pscku orchestration as root/euid 0. The mutating/build/state-config-writing
+   euid-0 check MUST occur before reading/loading any user config, registry,
+   state, logs, or network and MUST be side-effect-free; it covers `repair` and
+   `source add/remove/enable/disable` (config/state writes) as well as package
+   mutations/builds. Builds are for a normal unprivileged user in the fixed
+   `bwrap` sandbox; installation is a separate, explicitly approved transaction.
+   Mutating/build/state-config-writing commands invoked as euid 0 MUST fail
+   closed; root read-only use is limited to root-owned paths or refusal and never
+   reads/writes user config/registry/state/cache/logs.
+2. **MUST NOT** elevate `makepkg`, `git`, a package build, a shell, the whole
+   pscku process, or any local-package install path. The only privileged pscku
+   component is `/usr/lib/pscku/pscku-helper` with the closed actions in Section
+   6.1/PRIV-03; direct `sudo pacman`, root orchestration, fallback chains, and
+   user-configurable helper paths are prohibited.
 3. **MUST NOT** invoke a shell (`sh -c`, `bash -c`, `eval`, command concatenation,
    globbing) for orchestration, helper construction, build commands, Git, pacman,
-   or desktop helpers. Use explicit argv arrays and `--` before pacman operands.
-4. **MUST NOT** pass a password, token, key, askpass value, or proxy credential in
-   argv, environment variables (including child environments), files, logs,
-   notifications, diagnostics, or telemetry. Do not use `sudo -S`. Passwords stay
-   in the administrator-configured elevation tool/agent/fixed askpass pipe.
+   or future/dormant desktop helpers. Use explicit argv arrays, closed helper
+   actions, and `--` before pacman operands.
+4. **MUST NOT** pass or handle passwords, tokens, keys, askpass values, or proxy
+   credentials in pscku argv, environment variables, files, logs, notifications,
+   diagnostics, state, or telemetry. v1 has no pscku GUI password/askpass/
+   `zenity`/`kdialog`/`sudo -S`/`sudo -A` handling, no `PSCKU_ELEVATE`, no
+   `PSCKU_DESKTOP_OVERRIDE`, no inherited `SUDO_ASKPASS`/`ASKPASS` acceptance, no
+   arbitrary askpass config, and no authentication fallback chain. Authentication
+   belongs solely to the administrator-configured fixed system elevator launching
+   the fixed helper.
 5. **MUST NOT** run a build or elevated command with inherited unsafe environment
    variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `GCONV_PATH`, `BASH_ENV`,
    `ENV`, `PYTHON*`, `PERL*`, `MAKEPKG_CONF`, `PACMAN_AUTH`, caller `HOME`/`TMPDIR`,
-   `SUDO_*`, inherited `SUDO_ASKPASS`, `SSH_AUTH_SOCK`, tokens, or unvalidated
-   proxy settings). Construct child environments from an allowlist.
-6. **MUST NOT** locate a privileged executable through caller `PATH`, cwd, or a
-   user-writable directory. Use fixed root-owned absolute paths; do not pass
-   `--keep-cwd`, `-E`, `keepenv`, `SETENV`, `env_keep`, or arbitrary `--config`,
-   `--root`, `--dbpath`, `--hookdir`, `--gpgdir`, `--cachedir`, `--logfile`, or
-   local package paths to the helper.
+   `SUDO_*`, inherited `SUDO_ASKPASS`/`ASKPASS`, `SSH_AUTH_SOCK`, tokens,
+   `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, or unvalidated proxy settings).
+   Construct child environments from an allowlist.
+6. **MUST NOT** locate the helper, pacman, elevation tool, askpass helper, or
+   desktop helper through caller `PATH`, cwd, environment overrides, or a
+   user-writable directory. Use fixed root-owned absolute paths. Do not pass
+   `--keep-cwd`, `-E`, `keepenv`, `SETENV`, `env_keep`, arbitrary `--config`,
+   `--root`, `--dbpath`, `--cachedir`, `--hookdir`, `--gpgdir`, `--logfile`,
+   caller `--noconfirm`, raw pacman flags, paths, URLs, or `-U` to the helper.
 7. **MUST NOT** weaken or bypass package verification: no automatic `SigLevel`,
    `LocalFileSigLevel`, keyring, download-sandbox, dependency (`--nodeps`),
    `--overwrite`, `--dbonly`, `--noscriptlet`, `--noconfirm` pass-through, or
-   makepkg integrity bypass (`--skipinteg`, `--skipchecksums`, `--skippgpcheck`).
-8. **MUST NOT** delete, replace, or take over `/var/lib/pacman/db.lck`; never retry
-   an uncertain package transaction, kill an active root pacman transaction, or
-   fall back to a broader elevator/authentication method after denial/cancel.
+   `makepkg` integrity bypass (`--skipinteg`, `--skipchecksums`, `--skippgpcheck`).
+8. **MUST NOT** delete, replace, flock, probe as authority, or take over
+   `/var/lib/pacman/db.lck` or any `<DBPath>/db.lck`; never retry an uncertain
+   package transaction, kill an active root pacman/hook transaction, or fall back
+   to a broader elevator/authentication method after denial/cancel. Unattended or
+   non-TTY mutations MUST fail closed `policy.unattended_unsupported` (exit 5);
+   `--yes` only skips pscku's own confirmation on an interactive TTY and never
+   bypasses pacman prompts, review, locks, or authentication. HoldPkg is
+   removal-only and never participates in install/upgrade/dependency resolution.
+   The CLI unattended/non-TTY/`--no-input` mutation gate runs before
+   config/planner resolution and always returns `policy.unattended_unsupported`
+   (exit 5), including held removals; `policy.holdpkg`/`planner.hold.refused`
+   applies only to planner/API-level noninteractive held-removal evaluation
+   outside that gate. Interactive TTY removal of a held target emits warning
+   `planner.hold.target` and proceeds to the helper where pacman's preserved
+   HoldPkg prompt (default No) is final; `--yes` cannot pre-answer. IgnorePkg/
+   IgnoreGroup are separate filters; explicit ignored targets fail
+   `policy.refused` with no opt-in override, pre-known conflicts fail
+   `policy.refused`, origin changes fail `policy.refused`, and only interactive
+   PROVIDER selection is supported.
 9. **MUST NOT** extract untrusted archives into an existing shared directory,
    cache/state root, build root, or system root, follow symlinks while extracting,
    or apply archive-provided UID/GID/modes/setuid/capabilities/xattrs/ACLs.
 10. **MUST NOT** derive filesystem paths directly from untrusted package names,
     filenames, URLs, source IDs, or metadata; use fixed layouts or validated keys.
-11. **MUST NOT** treat user cache/state/config as root-trusted, adopt a user path
-    in root, or log raw secrets/credentials/source contents/environment dumps.
-12. **MUST NOT** auto-upload telemetry/diagnostics, enable telemetry by default, or
-    make network access in explicit offline mode.
+11. **MUST NOT** treat user cache/state/config/registry/keyring/logs as
+    root-trusted, adopt a user path or user registry/keyring in root, supply user
+    config/registry/state/logs to the helper, or log raw secrets/credentials/
+    source contents/environment dumps. External keys live only under
+    `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` with `0700`/`0600`/no-symlink.
+12. **MUST NOT** auto-upload telemetry/diagnostics, enable telemetry by default,
+    make network access in explicit offline mode, or run/install unsandboxed
+    `makepkg`, `makepkg --install`/`--syncdeps`, or execute an
+    `install_after_build` action. Recognized `aur.build.backend`,
+    `aur.build.network`, and `aur.build.install_after_build` keys default safely
+    and their non-default effective values fail closed before build; configuration
+    cannot silently enable unsandboxed/network/automatic installation.
 
 ## 6. Security requirements
 
 ### 6.1 Privilege separation and elevation
 
-- **PRIV-01 — Unprivileged default.** Read-only queries, previews, AUR metadata
-  review, source fetching, builds, cache maintenance, and logging run under the
-  invoking user. Read-only paths never invoke elevation. Mutating/build modes
-  invoked with euid 0 MUST fail closed with guidance to run unprivileged; root
-  orchestration must not read/adopt user config, cache, state, or logs.
-- **PRIV-02 — Single minimal privileged component.** A separate root-owned,
-  non-setuid/setgid helper is the only privileged pscku executable. It contains
-  only request parsing, independent validation, audit, and execution of one fixed
-  pacman command. It MUST NOT import or embed AUR/network/archive/build/GUI code or
-  trust a caller-side parser verdict. Admin policy targets only this helper.
-- **PRIV-03 — Closed request grammar.** The helper accepts a versioned, closed
-  action set only: install targets, remove targets, and full upgrade (no operands)
-  in v1. Package-name/repository/constraint tokens follow the documented grammar.
-  It rejects raw options, extra operands, paths, URLs, local `-U`, bare `-`,
-  leading `-`/`.`, control characters, whitespace outside grammar, shell
-  metacharacters, empty/oversized inputs, non-root invocation, and unknown fields.
-  Caller-supplied `--noconfirm` is not accepted in v1.
-- **PRIV-04 — Fixed execution policy.** The helper constructs argv from constants
-  and validated operands, inserts `--` before operands, invokes a fixed root-owned
-  pacman path, sets cwd `/`, closes unnecessary descriptors, and builds a minimal
-  allowlisted child environment from administrator policy. No shell, no user
-  `PATH`, no caller `TMPDIR`/`HOME`, no caller proxy credentials, no caller-open
-  file descriptors beyond pacman's required TTY streams.
-- **PRIV-05 — Authentication stays external.** Sudo/doas/pkexec and PAM/polkit
-  authenticate the caller before the helper runs. The helper never prompts for,
-  reads, stores, or retries passwords and refuses to run unless euid 0. No pscku
-  or helper setuid bits, `NOPASSWD`/polkit `yes` defaults, generic `ALL` rules, or
-  direct `pacman` sudo rules are part of the design.
-- **PRIV-06 — Fail closed, no fallback.** Missing/untrusted helper or policy,
-  denied/invalid request, canceled/timed-out authentication, unavailable polkit
-  agent, or missing pacman MUST return a distinct typed error and execute nothing.
-  Never fall back to `sudo pacman`, `su`, a shell, another elevation backend after
-  a prompt, weaker flags, lock deletion, or config/signature changes.
-- **PRIV-07 — Local package installation deferred.** v1 helper rejects local
-  paths, URLs, and package-file installation. A future local/AUR/external install
-  action MUST accept bytes only into root-owned staging and verify them in the
-  root process under administrator signature policy before `pacman -U -- <staged>`.
-  An unprivileged hash or manifest check is not authorization for root.
+- **PRIV-01 — Unprivileged default and root rules.** Read-only queries, previews,
+  AUR metadata review, source fetching, builds, cache maintenance, and logging run
+  under the invoking user. Read-only paths never invoke elevation. The euid-0
+  precondition check for mutating/build/state-config-writing commands (including
+  `repair` and `source add/remove/enable/disable`) MUST run before reading/
+  loading any user config, source registry, state, logs, or performing network,
+  and MUST be side-effect-free. Those commands invoked with euid 0 MUST fail
+  closed (`policy.root_execution_denied`) with guidance to run unprivileged, and
+  root MUST NOT read or write user config, external registry, keyring, state,
+  cache, or logs. Root read-only operation is allowed only against root-owned
+  paths or refuses; no root orchestration/adoption of user state is permitted.
+- **PRIV-02 — Single fixed minimal privileged component.** The only privileged
+  pscku executable is `/usr/lib/pscku/pscku-helper`, packaged root-owned mode
+  `0755`, non-setuid/non-setgid, and not writable by non-root. It contains only
+  closed request parsing, independent validation, mandatory audit, and execution
+  of one fixed pacman action. It MUST NOT import or embed AUR/network/archive/
+  build/GUI/config/registry code, trust a caller-side parser verdict, or read user
+  config/registry/keyring/state/cache/logs. Administrator sudo/doas/polkit policy
+  targets only this helper path; pscku never chooses or configures another helper
+  path, and direct `sudo pacman`/root orchestration is not used.
+- **PRIV-03 — Closed request grammar and action mapping.** The helper accepts a
+  versioned, closed action set only, mapped from constants and validated operands:
+  - `install <targets...>` -> `pacman -S --needed --color never -- <targets>`
+  - `remove <exact installed names...>` -> `pacman -R --color never -- <names>`
+  - `full-upgrade` (no operands) -> `pacman -Syu --color never`
+  Package-name/repository/constraint tokens for install and exact installed names
+  for remove follow the documented grammar. Reject raw options, caller
+  `--noconfirm`, extra operands (including any `full-upgrade` operand), paths,
+  URLs, local `-U`, bare `-`, leading `-`/`.`, control characters, whitespace
+  outside grammar, shell metacharacters, empty/oversized inputs, non-root
+  invocation, root/config/dbpath/keyring/hook overrides, and unknown fields.
+  Interactive mutations require stdin and stderr to be TTYs; `--yes` only skips
+  pscku's own confirmation. Unattended/non-TTY mutations fail closed
+  `policy.unattended_unsupported` (exit 5). Only PROVIDER ambiguity has an
+  interactive selection in v1. IgnorePkg/IgnoreGroup are separate filters:
+  explicit ignored targets fail `policy.refused` with no opt-in override,
+  pre-known conflicts fail `policy.refused`, and origin changes fail
+  `policy.refused`. HoldPkg is removal-only and never participates in
+  install/upgrade/dependency resolution. The CLI unattended/non-TTY/`--no-input`
+  mutation gate runs before config/planner resolution and always returns
+  `policy.unattended_unsupported` (exit 5), including held removals;
+  `policy.holdpkg`/`planner.hold.refused` applies only to planner/API-level
+  noninteractive held-removal evaluation outside that gate. Interactive TTY
+  removal of a held target emits warning `planner.hold.target` and proceeds to
+  pacman's preserved HoldPkg prompt (default No, final; `--yes` cannot
+  pre-answer).
+- **PRIV-04 — Fixed execution policy and stdio mapping.** The helper constructs
+  argv from constants and validated operands, inserts `--` before operands,
+  invokes a fixed root-owned pacman path, sets cwd `/`, closes unnecessary
+  descriptors, and builds a minimal allowlisted child environment from
+  administrator policy. No shell, no user `PATH`, no caller `TMPDIR`/`HOME`, no
+  caller proxy credentials, no `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`, no
+  caller-open file descriptors beyond the required TTY streams. For interactive
+  mutations, pscku stdin inherits the terminal, stderr inherits the terminal, and
+  pacman stdout is redirected to pscku stderr (never stdout); unrelated caller fds
+  are closed; stdin and stderr must be TTYs. `--json` still uses stdout only for
+  one final envelope; prompts and pacman output go to stderr.
+- **PRIV-05 — Authentication stays external and fixed.** Authentication belongs
+  solely to the administrator-configured fixed system elevator (`sudo`, `doas`, or
+  `pkexec` policy as configured on the host) launching only
+  `/usr/lib/pscku/pscku-helper`. pscku v1 has no GUI password, askpass,
+  `zenity`/`kdialog`, `sudo -S`/`sudo -A`, `PSCKU_ELEVATE`, inherited
+  `SUDO_ASKPASS`/`ASKPASS`, `PATH` helper selection, arbitrary askpass config, or
+  auth fallback chain. The helper never prompts for, reads, stores, or retries
+  passwords and refuses to run unless euid 0. No pscku or helper setuid bits,
+  `NOPASSWD`/polkit `yes` defaults, generic `ALL` rules, or direct `pacman` sudo
+  rules are part of the design.
+- **PRIV-06 — Fail closed, no fallback, no unattended mutation.** Missing/untrusted
+  helper or policy, invalid/denied request, canceled/timed-out authentication,
+  unavailable elevator/agent, non-TTY/unattended mutation, or missing pacman MUST
+  return a distinct typed error and execute nothing. Never fall back to
+  `sudo pacman`, `su`, shell, a second askpass/GUI/TTY/elevator after prompt or
+  failure, weaker flags, lock deletion, or config/signature changes. `--yes` does
+  not make a non-TTY mutation legal.
+- **PRIV-07 — Local/AUR/external package installation deferred.** v1 helper rejects
+  local paths, URLs, `-U`, and package-file installation. Any plan requiring
+  installation of a local, AUR-built, or external artifact MUST fail closed with
+  `policy.verified_staging_unavailable` before consent or elevation. A future
+  local/AUR/external install action MUST accept bytes only into root-owned staging,
+  verify them in the root process under administrator signature policy and
+  root-owned hook policy, and enforce root-side hook policy before any
+  `pacman -U -- <staged>`. An unprivileged hash/manifest check or advisory hook
+  scanner is never authorization for root; enabling this path requires a separate
+  privilege review.
 - **PRIV-08 — Auditable privilege use.** The helper emits bounded structured audit
   records for accepted and denied invocations (action, validated targets, decision,
-  argv digest/fixed command, exit/signal, timestamps). Audit sink paths are fixed
-  root-owned paths, not caller-selected. If the mandatory audit write fails before
-  launch, the helper fails closed without executing pacman.
+  argv digest/fixed command, exit/signal, timestamps) to the fixed root-owned sink
+  `/var/log/pscku/helper-audit.jsonl` (directory `0700`, file `0600`, root-owned).
+  The path is not caller-selected or configurable. If mandatory audit setup/write
+  fails before launch, the helper fails closed without executing pacman. This root
+  audit sink is distinct from the unprivileged user-local
+  `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`.
 
 ### 6.2 AUR review and build isolation
 
 - **BUILD-01 — Review gate before execution.** Never source, `eval`, or execute a
   `PKGBUILD` or repository script to obtain metadata. Review displays every
-  repository file and the full diff; approval binds `pkgbase`, exact commit SHA,
-  and reviewed file hashes. Any commit/file/rename/delete/link change or missing
-  commit invalidates approval and requires re-review.
+  repository file and the full diff; approval schema `pscku.aur.approval.v1`
+  binds `pkgbase`, exact full commit SHA, and ordered
+  `files[{path,mode,sha256}]` with mode `100644|100755` (plus `created_at`). Any
+  commit/file/rename/deletion/link/mode/content change or missing commit
+  invalidates approval and requires re-review. Error mapping is canonical: a
+  missing required approval fails `review.required` (exit 5); an explicitly
+  referenced/queried missing record fails `review.not_found` (exit 4); an
+  existing mismatched/invalid approval record fails `verification.failed` (exit
+  5) with diagnostic `planner.review.invalid_approval`.
 - **BUILD-02 — Pure metadata parsing.** AUR RPC JSON is bounded and type-checked
   for envelope/version/type and used only for discovery/display. `.SRCINFO` is
   parsed by a dedicated bounded pure parser (no shell expansion/execution),
@@ -307,79 +487,137 @@ does one of these is a security defect, not a compatibility trade-off.
   (no user hooks/config/credential helpers), no submodules, and checkout of an
   explicit commit. Reject workspace-escaping paths/symlinks when materializing
   files; record the resolved file list.
-- **BUILD-04 — Unprivileged isolated build.** `makepkg` runs as the invoking user
-  only. Default untrusted builds use the selected sandbox backend (default
-  `bwrap`) with a read-only/immutable prepared rootfs, fresh writable overlay or
-  copy, private `/proc`/`/dev`/`/tmp`/workdir, new PID/IPC/network/UTS/user
+- **BUILD-04 — Unprivileged fixed sandbox build.** `makepkg` runs as the invoking
+  user only, in v1's fixed unprivileged `bwrap` sandbox: read-only/immutable
+  administrator-provisioned rootfs template, fresh writable overlay or copy,
+  private `/proc`/`/dev`/`/tmp`/workdir, new explicit PID/IPC/network/UTS/user
   namespaces, dropped capabilities, no-new-privileges, seccomp, new session,
-  parent-death cleanup, and resource/time limits. Host home, `/root`, `/run`,
-  host temp, D-Bus, display, SSH/GPG agents, keyrings, sockets, and package
-  manager authority are not exposed.
+  parent-death cleanup, and resource/time limits. The fixed admin-provisioned
+  rootfs MUST contain the required build/check dependencies for the approved
+  build unit; v1 never auto-installs AUR build dependencies. Host home, `/root`,
+  `/run`, host temp, D-Bus, display, SSH/GPG agents, keyrings, sockets, and
+  package manager authority are not exposed. Recognized schema key
+  `aur.build.backend` has schema-valid closed values `bwrap|nspawn|podman` and
+  defaults to `bwrap`; schema-valid non-`bwrap` values `nspawn`/`podman` are
+  recognized but unsupported in v1 and fail `sandbox.unavailable` (exit 3) before
+  build. Invalid enum/type or unknown keys are config errors
+  (`config.enum`/`config.type`/`unknown_key`, exit 3). No arbitrary executable
+  path or unsandboxed host mode is authorized.
 - **BUILD-05 — No build network or secrets by default.** Network is disconnected
-  in the sandbox by default; network-requiring builds need explicit reduced-
-  isolation approval and still receive no secrets. Build environment is built from
-  an allowlist with private `HOME`/`TMPDIR`, fixed `PATH`/locale, controlled
-  `makepkg.conf`, and no inherited shell/loader/compiler/credential variables.
-- **BUILD-06 — Fail closed capability preflight.** Check backend availability,
+  in the sandbox by default. Recognized schema key `aur.build.network` defaults
+  `false`; effective `true` is rejected `policy.refused` (exit 5) before build.
+  A network-requiring build is possible only per invocation via `--allow-network`
+  with explicit interactive TTY (stdin+stderr) confirmation (default no) and
+  audit, recorded as an `AUR_BUILD_NETWORK` consent at
+  `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json`; configuration cannot
+  silently enable network, and the build still receives no secrets. Build
+  environment is built from an allowlist with private
+  `HOME`/`TMPDIR`, fixed `PATH`/locale, controlled `makepkg.conf`, and no
+  inherited shell/loader/compiler/credential variables.
+- **BUILD-06 — Fail closed capability preflight.** Check `bwrap` availability,
   required namespaces, seccomp loading, rootfs template identity, cgroup limits,
   and overlay/copy availability before build. Do not use `--unshare-*-try` for a
-  required boundary. If the required isolation is unavailable, fail with
-  remediation instead of silently falling back to host `makepkg`, plain `chroot`,
-  `fakeroot`, or an unbounded sandbox. `aur.build.backend` remains an enum; no
-  arbitrary executable paths.
-- **BUILD-07 — Build/install separation.** Never add `--install`/`--syncdeps` by
-  default, never pass `PACMAN_AUTH` or host sudo capability into the sandbox, and
-  never install automatically after build. Outputs are untrusted files validated
-  as regular expected artifacts (count/names/type/digest) before any future use;
-  build success never authorizes installation.
+  required boundary. If the required fixed `bwrap` isolation is unavailable, fail
+  with remediation instead of silently falling back to host `makepkg`, plain
+  `chroot`, `fakeroot`, an external backend, or an unbounded sandbox. No
+  arbitrary executable paths are configurable.
+- **BUILD-07 — Build/install separation and no auto-install.** Never add
+  `makepkg --install`/`--syncdeps`, never pass `PACMAN_AUTH` or host sudo
+  capability into the sandbox, and never install automatically after build.
+  Recognized schema key `aur.build.install_after_build` defaults `false`;
+  effective `true` is rejected `policy.install_after_build_unsupported` (exit 5)
+  before build (not an unknown-key/config error). Outputs are untrusted files
+  validated as regular expected artifacts (count/names/type/digest) before any
+  future use; build success never authorizes installation. Because v1 has no
+  root-side verified staging or root-owned hook-policy enforcement, AUR/local/
+  external artifact installation fails closed `policy.verified_staging_unavailable`.
 - **BUILD-08 — Workspace lifecycle.** Each build gets a fresh unique private
   workspace (`0700` directories) under a private parent, with controlled outputs
   and logs. Do not reuse an existing build directory or user compiler cache by
   default. On success/failure/timeout, terminate the process tree and clean up
   with fd-relative no-follow operations; retained logs are private and bounded.
+- **BUILD-09 — Fixed rootfs build/check dependency provisioning.** The fixed
+  administrator-provisioned `bwrap` rootfs must already contain all required
+  build/check dependencies for the approved build unit. Unmet build/check
+  dependencies fail closed as planner `planner.build.dependency_unmet` mapped to
+  CLI `build.failed` (exit `1`, details include `planner.build.dependency_unmet`);
+  v1 never auto-installs AUR build dependencies or uses `makepkg --syncdeps`/host
+  package installation to satisfy them.
 
 ### 6.3 Authentication, password handling, and desktop helpers
 
-- **AUTH-01 — Password confinement.** Passwords/passphrases exist only in the
-  administrator-configured elevation mechanism, agent, or fixed askpass helper
-  process/pipe. They MUST NOT appear in pscku/helper argv, environment, files,
-  logs, notifications, diagnostics, errors, cache/state, shell history, or
-  telemetry. No `sudo -S` password pipe from pscku.
-- **AUTH-02 — Trusted fixed helper paths.** Execute desktop/askpass/elevation
-  helpers only from compiled/packaged fixed absolute root-owned paths (for example
-  proposed `/usr/lib/pscku/pscku-askpass`, `/usr/bin/zenity`, `/usr/bin/pkexec`);
-  never inherit untrusted `SUDO_ASKPASS`/`ASKPASS`, resolve helpers through user
-  `PATH`, or execute from user-writable locations. Askpass helper is not setuid.
-- **AUTH-03 — Bounded secret capture.** If a fixed askpass helper captures a
-  password (for example via fixed-argument `zenity --password`), it reads a
-  bounded single newline-terminated line through a private pipe, rejects
-  empty/embedded newline/NUL/control/oversized output, writes only the one-line
-  secret to sudo's askpass pipe, zeroes mutable buffers best-effort, and exits
-  without logging. pscku never receives that output.
-- **AUTH-04 — TTY fallback boundary.** Terminal prompting, where supported, uses
-  the controlling `/dev/tty` (never redirected stdin), disables echo, restores
-  termios on all exits/signals, accepts one bounded line, emits no secret, and
-  fails cleanly with no controlling TTY. Non-interactive contexts do not hang or
-  read stdin. TTY is elevation/tool-owned where the system elevator provides it.
+- **AUTH-01 — Passwords confined to the system elevator; no pscku handling.**
+  Passwords/passphrases exist only in the administrator-configured system
+  authentication stack and never enter pscku. v1 has no pscku GUI password,
+  askpass helper, `zenity`/`kdialog` prompt, `sudo -S`/`sudo -A`, or password
+  pipe. Passwords MUST NOT appear in pscku/helper argv, environment, files, logs,
+  notifications, diagnostics, errors, cache/state, shell history, or telemetry.
+- **AUTH-02 — Fixed helper and elevator paths only.** The only privileged
+  executable launched through elevation is `/usr/lib/pscku/pscku-helper`, invoked
+  by the administrator-configured fixed system elevator (`sudo`, `doas`, or
+  `pkexec` per host policy). There is no pscku `PSCKU_ELEVATE`,
+  `PSCKU_DESKTOP_OVERRIDE`, inherited `SUDO_ASKPASS`/`ASKPASS` acceptance,
+  `PATH` helper selection, arbitrary askpass configuration, user-configurable
+  helper/elevator path, or auth fallback chain. v1 CLI emits no desktop
+  notifications; desktop notification/session helpers are dormant/deferred/future
+  unless explicitly enabled later, and v1 never invokes askpass or GUI password
+  helpers.
+- **AUTH-03 — No secret capture in pscku.** pscku does not capture, read, buffer,
+  transform, zero, or forward authentication secrets. Any interactive prompt is
+  owned by the system elevator or pacman; pscku observes only typed success/
+  failure/cancel outcomes and never receives helper stdout as a password.
+- **AUTH-04 — Interactive TTY boundary and v1 choice surface.** Mutating package
+  operations require stdin and stderr to be interactive terminals and preserve
+  pacman's prompts; unattended or non-TTY mutations fail closed
+  `policy.unattended_unsupported` (exit 5) before storage/network side effects,
+  elevation, or mutation. For mutations, pacman stdout goes to pscku stderr
+  (never pscku stdout); `--json` reserves stdout for the final envelope only.
+  `--yes` only skips pscku's own confirmation on an interactive TTY and never
+  bypasses pacman prompts, review, locks, or authentication. Only PROVIDER
+  ambiguity supports interactive selection (unresolved noninteractive provider
+  ambiguity fails `choice.required`, exit 5); explicit ignored targets fail
+  `policy.refused` with no opt-in override, pre-known conflicts fail
+  `policy.refused`, and origin changes fail `policy.refused` (IgnorePkg/
+  IgnoreGroup are separate filters). HoldPkg is removal-only and never
+  participates in install/upgrade/dependency resolution. The CLI unattended/
+  non-TTY/`--no-input` mutation gate runs before config/planner resolution and
+  always returns `policy.unattended_unsupported` (exit 5), including held
+  removals; `policy.holdpkg`/`planner.hold.refused` applies only to planner/
+  API-level noninteractive held-removal evaluation outside that gate.
+  Interactive TTY removal of a held target emits warning `planner.hold.target`
+  and proceeds to the helper where pacman's preserved HoldPkg prompt (default No)
+  is final (`--yes` cannot pre-answer). Non-mutating/read-only operations do not
+  prompt. pscku never reads redirected stdin as a password/confirmation source.
 - **AUTH-05 — No automatic auth/backend fallback.** A canceled, failed, timed-out,
-  or malformed prompt returns a typed failure and is not retried with another
-  password/backend. `pkexec` exit 126 (cancel/dismiss) and 127
-  (denied/unavailable) stay distinct from pacman's status. Do not chain askpass,
-  TTY, pkexec, sudo, or clipboard methods after a prompt or failure.
-- **AUTH-06 — Desktop environment sanitization.** Session detection reads
-  environment hints only and spawns nothing. GUI helper environments are built
-  from an allowlist (`DISPLAY`, `XAUTHORITY`, `WAYLAND_DISPLAY`, session bus,
-  `XDG_RUNTIME_DIR`, desktop/session/locale identifiers as needed); credential,
-  loader, shell, test-hook, and unrelated environment variables are excluded.
-  Values are untrusted hints; never use them in shell/argv templates.
-- **AUTH-07 — Safe notifications and terminal output.** Notifications use fixed
-  argv, fixed/localized strings, bounded length, no untrusted command text, no
-  secrets, and non-fatal failure/timeout behavior. Strip/escape ANSI/control
-  characters before rendering any external text to a terminal or notification.
-- **AUTH-08 — No policy installation.** pscku never edits sudoers, doas.conf,
-  polkit policy/rules, PAM, or system helper directories, and never grants group
-  membership or installs helpers automatically. Policy examples remain
-  administrator-installed and verified with the host tools.
+  or malformed authentication returns a typed failure and is not retried with
+  another password/askpass/GUI/TTY/elevator backend. If an admin-chosen `pkexec`
+  is used, exit 126 (cancel/dismiss) and 127 (denied/unavailable) stay distinct
+  from pacman's status. Do not chain `sudo -S`, askpass, zenity, kdialog, TTY,
+  pkexec, sudo, doas, or clipboard methods after a prompt or failure.
+- **AUTH-06 — Dormant desktop environment sanitization.** v1 CLI emits no desktop
+  notifications and performs no notification helper/session spawning. The desktop
+  notification/session contract is dormant/deferred/future unless explicitly
+  enabled later; if enabled, session detection reads environment hints only and
+  spawns nothing, and helper environments are built from an allowlist
+  (`DISPLAY`, `XAUTHORITY`, `WAYLAND_DISPLAY`, session bus, `XDG_RUNTIME_DIR`,
+  desktop/session/locale identifiers as needed); credential, loader, shell,
+  sudo/elevation (`PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, `SUDO_ASKPASS`,
+  `ASKPASS`, `SUDO_*`), test-hook, and unrelated environment variables are
+  excluded. Values are untrusted hints; never use them in shell/argv templates.
+- **AUTH-07 — Dormant notifications and terminal output safety.** v1 has no
+  desktop notification CLI surface. If explicitly enabled later, notifications
+  use fixed argv, fixed/localized strings, bounded length, no untrusted command
+  text, no secrets, and non-fatal failure/timeout behavior. For v1 terminal
+  output, strip/escape ANSI/control characters before rendering any external text
+  to stderr or (if later enabled) a notification.
+- **AUTH-08 — No policy installation or elevation/desktop config keys.** pscku
+  never edits sudoers, doas.conf, polkit policy/rules, PAM, or system helper
+  directories, and never grants group membership or installs helpers/policy
+  automatically. v1 has no elevation/desktop config keys or desktop
+  helper/notification surface and no `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`
+  overrides; unknown keys/variables are rejected or ignored per the config
+  contract. Policy examples remain administrator-installed and verified with
+  host tools.
 
 ### 6.4 Integrity, checksums, and signatures
 
@@ -387,51 +625,115 @@ does one of these is a security defect, not a compatibility trade-off.
   `pacman`/`pacman-conf` semantics for repositories, order, `Usage`, `Architecture`,
   `SigLevel`, `GPGDir`, `DBPath`, `CacheDir`, keyring, hooks, and download sandbox.
   Never hardcode Arch defaults or call pacman with overrides for these paths or
-  policy.
+  policy. The root helper reads only host/admin pacman configuration and fixed
+  root-owned paths, never user config, external registry, user keyring, state,
+  cache, or logs.
 - **INT-02 — Verify before trust.** Metadata signatures, if required or present
   under policy, are checked over exact raw bytes before metadata is labeled
   authenticated. Artifact signatures and checksums are bound to the actual package
   bytes and authenticated metadata. A database signature does not authenticate a
   package by itself; neither does a filename, mtime, URL origin, or prior cache
-  status.
+  status. External manifest verification is performed by fixed `/usr/bin/gpg`
+  over exact raw bytes against pscku's explicit user keyring/fingerprint.
 - **INT-03 — Fail closed on verification outcomes.** Missing required signature,
   invalid/corrupt/truncated signature, unknown/untrusted key, expired/revoked/
   disabled key or signature, invalid/unsupported algorithm, unreadable keyring,
-  clock-skew failure, or metadata/artifact mismatch rejects the item. Optional
-  unsigned policy is recorded as unsigned/optional, never as signature-verified.
-  Never auto-fetch/import/sign/refresh keys or change time/SigLevel to pass.
+  clock-skew failure, or metadata/artifact mismatch rejects the item. Official
+  optional-unsigned policy is recorded as unsigned/optional, never as
+  signature-verified; v1 external sources are stricter and reject unsigned or
+  no-fingerprint sources entirely. Never auto-fetch/import/sign/refresh keys or
+  change time/SigLevel to pass.
 - **INT-04 — Keyring/config provenance.** Store verification verdicts with
   artifact digest, signer full fingerprint/UID when known, signature source,
-  effective policy, config fingerprint, and keyring identity/version. Any change
-  to bytes, policy, keyring, config, or verifier version invalidates the verdict
-  and requires re-verification or re-planning.
-- **INT-05 — External signed manifest v1.** Require detached OpenPGP signature over
-  exact raw `manifest.json` bytes using configured full fingerprints before JSON
-  parsing. Use strict schema: reject duplicate keys, unknown fields, invalid
-  UTF-8/BOM, wrong types, non-integer integers, missing fields, unsafe filenames,
-  duplicate `(name, arch)`/filename, and excessive sizes/counts all-or-nothing.
-  Require exact SHA-256 and exact byte length for every artifact.
-- **INT-06 — External rollback and source isolation.** Persist last accepted
-  revision and raw manifest digest per source ID; reject lower revisions and
-  same-revision/different-bytes equivocation, while allowing identical idempotent
-  bytes. Namespace cache/state/trust by source ID; never let one source's keys or
-  origin authorize another source. Preserve last good snapshot only as stale/
-  unverified for read-only display after a failed refresh.
-- **INT-07 — AUR/source checksum transparency.** Surface `.SRCINFO` checksum
-  algorithms/values, `SKIP`, weak hashes, mutable VCS refs/branches, local paths,
-  and PGP key expectations in review. Prefer pinned commits and strong checksums;
-  never pass makepkg integrity-bypass flags by default or as config settings.
-  Approval is not a cryptographic signature; it binds reviewed bytes to a build.
-- **INT-08 — Cache is untrusted.** Recompute declared SHA-256 and exact size while
+  effective policy, config fingerprint, and keyring identity/version. The
+  pacman/admin keyring (`GPGDir`) is authoritative only for official pacman
+  transactions; external manifests use the separate user-owned pscku-managed
+  per-source keyring at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700`
+  directories, `0600` files, no symlinks), never writable/readable by the root
+  helper. Any change to bytes, policy, keyring, config, or verifier version
+  invalidates the verdict and requires re-verification or re-planning.
+- **INT-05 — External signed manifest v1 and registry.** v1 supports signed
+  manifest sources only; any `pacman-repo` source is rejected fail-closed
+  `policy.source_unsupported` (exit `5`) at `source add`/load until a verified
+  adapter contract exists. Require detached OpenPGP signature over exact raw
+  `manifest.json` bytes using configured full fingerprints before JSON parsing.
+  Use strict schema: reject duplicate keys, unknown fields, invalid UTF-8/BOM,
+  wrong types, non-integer integers, missing fields, unsafe filenames, duplicate
+  `(name, arch)`/filename, and excessive sizes/counts all-or-nothing. Require
+  exact SHA-256 and exact byte length for every artifact. Source definitions
+  live only in strict user-owned `pscku.sources.v1` at
+  `$XDG_CONFIG_HOME/pscku/sources.json` (`0600` in `0700` dir, verified owner/mode,
+  no symlink) with fields `id`, `kind`, `location`, `fingerprints`,
+  `allowed_origins`, `enabled`, and documented `limits` including staleness.
+  Unsigned or no-fingerprint external sources are rejected in v1. The root
+  helper never reads this registry.
+- **INT-06 — External rollback, source isolation, and key import.** Persist last
+  accepted revision and raw manifest digest per source ID; reject lower revisions
+  and same-revision/different-bytes equivocation, while allowing identical
+  idempotent bytes. Namespace cache/state/trust by source ID; never let one
+  source's keys or origin authorize another source. Preserve last good snapshot
+  only as stale/unverified for read-only display after a failed refresh.
+  `source remove` requires explicit destructive confirmation and warns that
+  per-source rollback/equivocation memory is lost; never silently reset state.
+  Public keys enter the pscku-managed per-source keyring at
+  `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` only through explicit `--key-file`
+  import of bounded public key material (no network/key fetch) and are verified
+  by full fingerprint; the CLI writer must use this same path.
+- **INT-07 — External verifier architecture (stdlib-only/no-cgo).** External
+  manifest verification MUST fit the Go stdlib-only/no-cgo baseline by invoking
+  fixed absolute `/usr/bin/gpg` with a sanitized child environment, a private
+  user-owned GPG homedir under `$XDG_STATE_HOME/pscku/v1/` (for the source keyring
+  at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, `0700` dirs/`0600` files, no
+  symlinks), and strict `--status-fd` parsing (including all returned signature
+  statuses and explicit expected fingerprint/keyring). Fail closed on
+  expired/revoked/unknown/disabled keys, bad status, spawn/timeout/parse errors,
+  ambiguous results, or unexpected output. Never read user `gpg.conf`,
+  trustdb/agent sockets, or inherited `GNUPGHOME`, agent, `PATH`, proxy, or
+  credential environment. Official package/keyring verification remains
+  delegated to pacman, not this verifier.
+- **INT-08 — AUR/source checksum transparency and approval binding.** Surface
+  `.SRCINFO` checksum algorithms/values, `SKIP`, weak hashes, mutable VCS
+  refs/branches, local paths, and PGP key expectations in review. Prefer pinned
+  commits and strong checksums; never pass makepkg integrity-bypass flags by
+  default or as config settings. Approval (`pscku.aur.approval.v1`) is not a
+  cryptographic signature; it binds `pkgbase`, exact commit SHA, and ordered
+  `files[{path,mode,sha256}]` with mode `100644|100755`; any commit, file, mode
+  (`100644|100755`), content, rename, delete, or link change invalidates it.
+  Error mapping: missing required approval -> `review.required` (exit 5);
+  explicitly referenced/queried missing record -> `review.not_found` (exit 4);
+  existing mismatched/invalid record -> `verification.failed` (exit 5) with
+  diagnostic `planner.review.invalid_approval`.
+- **INT-09 — Cache is untrusted.** Recompute declared SHA-256 and exact size while
   streaming downloads; reject short/overlong/mismatched/truncated bodies before
   publishing. Store immutable blobs by verified digest and metadata separately.
-  Re-verify cached artifacts before use; quarantine/remove corrupted entries and
-  never pass them to pacman, the builder, or a future installer.
-- **INT-09 — No trust transfer across privilege boundary.** Unprivileged
-  verification may inform planning only. pacman re-verifies under its live
-  admin policy at transaction time. Local/AUR/external artifacts cannot be
-  installed from a user cache path in v1; future installation requires root-side
-  verification on root-opened/staged bytes.
+  Re-verify cached artifacts before use. Ordinary read/verify may atomically
+  quarantine only the specific corrupt blob/metadata it just verified under short
+  resource+state locks with a reason record (narrow allowed exception; no bulk
+  cleanup, no usage rewrite, no confirmation). Bulk maintenance is only `pscku
+  repair --cache-maintenance` under the exclusive cache maintenance lock + TTY
+  confirmation (owned temp/orphan cleanup, usage recompute, corrupt pscku cache
+  quarantine). Neither path touches pacman cache/DB/locks/package files; corrupt
+  bytes are never passed to pacman, the builder, or a future installer.
+- **INT-10 — No trust transfer across privilege boundary.** Unprivileged
+  verification may inform planning only. pacman re-verifies under its live admin
+  policy at transaction time. Local/AUR/external artifacts cannot be installed
+  from a user cache path in v1; any future installation requires root-side
+  verification on root-opened/staged bytes plus root-owned hook-policy
+  enforcement and separate privilege review.
+- **INT-11 — External manifest dependency metadata gap.** Manifest v1 carries
+  identity/artifact verification fields only and no dependency, `provides`,
+  `conflicts`, or `replaces` metadata. Do not infer dependency metadata from
+  unverified artifact bytes or live mirrors. Resolution/installs requiring
+  dependency metadata for an external manifest fail closed (planner
+  `planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`,
+  exit `5`); v1 has no `pacman-repo` adapter, and a future metadata-bearing
+  adapter or new validated schema requires separate design and tests.
+- **INT-12 — External source kind restriction in v1.** Only `kind=manifest`
+  signed sources are loadable in v1. Any `pacman-repo` registry/source-add entry
+  is rejected fail-closed with `policy.source_unsupported` (exit `5`) at
+  `source add` or registry load before resolution, network access, or elevation.
+  A future `pacman-repo` adapter requires a verified parser/policy contract and
+  separate tests before this restriction can be relaxed.
 
 ### 6.5 Archives, filesystem, path, symlink, and TOCTOU safety
 
@@ -469,18 +771,28 @@ does one of these is a security defect, not a compatibility trade-off.
   bytes, depth, and wall time. Count bytes from the actual decoded stream, not tar/
   zip headers or `Content-Length`; abort on overrun, `ENOSPC`, `EDQUOT`, `EIO`, or
   short reads. A failed extraction publishes nothing.
-- **FS-07 — Mount/root containment.** Verify root/staging device and mount
-  identity; reject bind mounts, mount crossings, `/proc` magic links, and roots not
-  owned by the expected UID/mode. A root prefix used by a future privileged design
-  comes only from root-owned config and is opened/validated by root; unprivileged
-  callers never select a root.
+- **FS-07 — Mount/root containment and alternate-root previews.** Verify
+  root/staging device and mount identity; reject bind mounts, mount crossings,
+  `/proc` magic links, and roots not owned by the expected UID/mode. A root
+  prefix/operand used by a privileged operation comes only from root-owned config
+  and is opened/validated by root; unprivileged callers never select a root.
+  `--root` alternate-root previews stay unprivileged, are never forwarded to the
+  helper, and cannot authorize host mutation. Plan/context MUST include the full
+  `RootIdentity`: `kind` (`HOST|ALTERNATE_ROOT`), `root_path`,
+  `db_path_canonical`, `cache_dir_canonical`, `db_lock_path_canonical` (resolved
+  `db.lck` path), effective `hook_dirs`, `allows_host_mutation`, and combined
+  `root_fingerprint`, with `root_fingerprint` and all identity fields covered by
+  `context_digest`. Any root/cache/DB/lock/hook drift after planning invalidates
+  the plan (`planner.plan.stale`) and requires re-resolution. The helper rejects
+  caller root/dbpath/cache overrides.
 - **FS-08 — Race-safe writes and cleanup.** Create temp files with
   `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC` mode `0600` in a private same-filesystem
   directory; write-all, fsync, and rename atomically without overwriting
   unexpectedly. Use fd-relative `fchmod`/`unlinkat`/`renameat2(RENAME_NOREPLACE)`
   where appropriate; never `chmod`/`chown`/`RemoveAll` an untrusted pathname.
   Cleanup validates its own directory identity and quarantines rather than
-  recursively deleting an unexpected tree.
+  recursively deleting an unexpected tree. Never unlink an active pscku lock or
+  touch pacman's `db.lck`.
 - **FS-09 — No path derivation from metadata.** Cache/state paths use only fixed
   labels or validated IDs/digests; metadata filenames may be stored as bounded
   data but are not joined into paths until validated as safe basenames and opened
@@ -499,63 +811,150 @@ does one of these is a security defect, not a compatibility trade-off.
   are `0600` unless an immutable blob is explicitly `0400`. Create/open with
   explicit modes, not umask. Verify owner, type, and absence of group/world write;
   refuse symlinked or unsafe private roots rather than repairing paths owned by
-  others. Configuration files follow STATE-02 (non-group/world-writable, but need
-  not be unreadable).
-- **STATE-02 — Strict, frozen configuration.** Load only `/etc/pscku/config.json`,
-  `$XDG_CONFIG_HOME/pscku/config.json`, or an explicitly selected file, never cwd/
-  repository config. Open once, permitting a symlink only to the final target,
-  and require the opened regular-file descriptor to have an allowed owner (root
-  for system; invoking UID or root for user/explicit) and a non-group/world-
-  writable mode. Use a strict decoder: UTF-8 without BOM, no duplicate keys, no
-  unknown keys, no `null`, no trailing data, exact schema/type/enum, bounded
-  sizes/depth/includes, cycle detection, no remote/glob/tilde expansion. Any error
-  rejects the whole config before side effects. Freeze the effective config for
-  the invocation.
-- **STATE-03 — No security weakening through config.** Config has no secret fields,
-  no arbitrary executable/helper paths, no pacman signature/sandbox/dependency/
-  confirmation bypass switches, no makepkg integrity bypasses, and no raw pacman
-  arguments. Defaults are official-first source order, `bwrap` build backend,
-  disconnected build network, no automatic install after build, and online mode
-  unless configured. Admin policy is not overridden by user config.
+  others. The external registry directory is `0700` and file `0600`, owner-only,
+  with no symlink. Configuration files follow STATE-02 (non-group/world-writable,
+  but need not be unreadable). Public keys for external verification live only
+  under `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` directories, `0600`
+  files, no symlinks; private GPG homedir under state/v1); root never reads/adopts
+  them.
+- **STATE-02 — Strict, frozen configuration and external registry.** Load only
+  `/etc/pscku/config.json`, `$XDG_CONFIG_HOME/pscku/config.json`, or an explicitly
+  selected file, never cwd/repository config. Open once, permitting a symlink only
+  to the final target, and require the opened regular-file descriptor to have an
+  allowed owner (root for system; invoking UID or root for user/explicit) and a
+  non-group/world-writable mode. Use a strict decoder: UTF-8 without BOM, no
+  duplicate keys, no unknown keys, no `null`, no trailing data, exact
+  schema/type/enum, bounded sizes/depth/includes, cycle detection, no remote/glob/
+  tilde expansion. Any error rejects the whole config before side effects. Freeze
+  the effective config for the invocation. The external source registry is a
+  separate strict JSON document `pscku.sources.v1` at
+  `$XDG_CONFIG_HOME/pscku/sources.json` (`0600` in `0700` dir, verified owner/mode,
+  no symlink, bounded strict decoder) with fields `id`, `kind`, `location`,
+  `fingerprints`, `allowed_origins`, `enabled`, and `limits` including staleness.
+  v1 accepts `kind=manifest` only; any `pacman-repo` entry is rejected fail-closed
+  `policy.source_unsupported` (exit `5`) at add/load before resolution/network.
+  Unsigned/no-fingerprint sources are rejected. The root helper never reads it.
+- **STATE-03 — Security boundary is code-fixed, not config-dependent.** Config
+  has no secret fields, no arbitrary executable/helper/elevation/desktop paths, no
+  `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE` keys, no pacman signature/sandbox/
+  dependency/confirmation bypass switches, no makepkg integrity bypasses, and no
+  raw pacman arguments. Recognized closed-schema AUR build keys are
+  `aur.build.backend` (schema-valid closed enum `bwrap|nspawn|podman`, default
+  `bwrap`; recognized `nspawn`/`podman` are unsupported in v1 and fail
+  `sandbox.unavailable`, exit 3 before build; invalid enum/type/unknown key are
+  config errors `config.enum`/`config.type`/`unknown_key`, exit 3),
+  `aur.build.network` (default `false`; effective `true` fails `policy.refused`,
+  exit 5 before build; per-build network only via `--allow-network` + interactive
+  TTY confirmation), and `aur.build.install_after_build` (default `false`;
+  effective `true` fails `policy.install_after_build_unsupported`, exit 5 before
+  build). These are recognized keys with safe defaults and fail-closed semantic
+  rejections; only invalid enum/type/unknown keys are config errors. Per
+  `config-format.md`, system config is the base
+  and user/profile overrides may change documented user-policy settings
+  (`sources.order`, `network`, `ui`); the security boundary is the code-fixed
+  helper path/closed grammar/action set, fixed `bwrap` sandbox, signature rules,
+  no-local-install rule, and non-configurable security controls. Defaults are
+  official-first source order, `bwrap` backend, disconnected build network, no
+  automatic install after build, and online mode unless configured. Root helper
+  ignores all user config, registry, keyring, state, cache, and logs; host
+  pacman/admin policy remains authoritative.
 - **STATE-04 — Atomic durable writes.** Persist state/cache metadata/approvals/
   revisions through same-directory temp file, complete write, `fsync`, atomic
   rename, and directory `fsync`; use `RENAME_NOREPLACE` where overwrite is
   forbidden. Commit referenced immutable blobs/directories first, then publish
   metadata, then update durable state last. Treat `fsync`/rename errors as
   failures; do not truncate or overwrite existing good blobs/state.
-- **STATE-05 — Crash recovery and corruption.** On open/recovery under the
-  exclusive maintenance lock, remove only known owned temp/orphans, recompute
-  usage from real files, quarantine corrupt cache entries, and preserve existing
-  valid state. Corrupt durable state (approvals, revisions, pins, journal) fails
-  closed; never silently reset approval/revision state. Deleting state requires
-  an explicit destructive reset that warns rollback/replay protection is lost.
+- **STATE-05 — Crash recovery, unresolved-operation block, and corruption.**
+  Corrupt durable state (approvals, revisions, pins, journal) fails closed; never
+  silently reset approval/revision state. Deleting state/source memory requires
+  an explicit destructive confirmation that warns rollback/replay/equivocation
+  memory is lost; `source remove` requires explicit destructive confirmation and
+  never silently resets. Any unresolved `PARTIAL` or `UNKNOWN_NEEDS_REVIEW`
+  operation continues to block new mutations until explicit recorded
+  resolution/repair. Ordinary read/verify may atomically quarantine only the
+  specific corrupt blob/metadata it just verified under short resource+state
+  locks with a reason record (narrow allowed exception; no bulk cleanup, no
+  usage rewrite, no confirmation). `pscku repair --cache-maintenance` under the
+  exclusive cache maintenance lock + TTY confirmation is the only bulk
+  maintenance action (known owned temp/orphan cleanup, usage recompute, corrupt
+  pscku cache quarantine). v1 `pscku repair` state/journal actions are idempotent
+  pscku-owned state only (checkpoint rebuild, corrupt state preservation/
+  quarantine, recorded resolution); neither repair form ever modifies pacman
+  cache/DB/lock/package/root files, and the root helper never deletes pacman
+  `db.lck`.
 - **STATE-06 — Locking hierarchy and scope.** Use OS `flock` locks on private
-  local files for pscku-owned coordination, with fixed ordering and short
-  critical sections. Never hold cache/state/global/transaction locks across
-  interactive prompts, network waits, long builds, or an entire pacman child.
-  Use bounded waits/backoff and typed `busy`/lock-unavailable errors; do not
-  delete persistent lock files or auto-break stale locks. Writable locked roots on
-  NFS/SMB or filesystems lacking required semantics are unsupported and must fail.
-- **STATE-07 — Pacman authority.** Never create, modify, release, or delete
-  pacman's `db.lck`, sync/local databases, keyring, or cache files outside
-  pacman's protocol. pscku locks are per-user advisory gates only; root uses its
-  own root-owned state/cache or explicit admin path, never a user's. Direct
-  pacman and pscku-lock absence mean pacman's own lock/policy remains final.
-- **STATE-08 — Snapshot/revalidation.** Pin source/repository/config/keyring/
-  installed-state fingerprints with plans. Before executing a mutation, compare
-  the pinned snapshot with current state; if changed, invalidate and re-resolve/
-  require re-planning. Cache generations are immutable; publication uses a single
-  atomic generation pointer. A stale snapshot is read-only and never authorizes a
-  new install/upgrade/build.
+  local files for pscku-owned coordination. Global maintenance, state,
+  cache-resource/blob/budget locks are short and MUST NOT be held across
+  interactive prompts, network waits, builds, or an elevated pacman child.
+  Documented narrow exception: the per-source refresh lock
+  `locks/source-<id>.lock` may be held across a single source refresh's
+  fetch/verify/commit, but never across prompts, builds, pacman child, or
+  transaction/build gates. The per-canonical-`DBPath` pscku transaction gate is
+  the outer mutation gate held from the pre-launch pin/intent section through
+  pacman child exit and the short post-run reconciliation section; the build gate
+  is held across a build; cache/state locks may nest only in those short boundary
+  sections. Fixed acyclic order: transaction gate -> cache shared -> one inner
+  state/resource lock; never acquire transaction/build gates while holding
+  cache/state/source-refresh locks, never hold transaction and build gates
+  together, and never nest long operations beyond the documented source-refresh
+  exception. Durable pin/lease records protect referenced artifacts across child
+  lifetime and GC observes them; do not rely on inherited fds. Never unlink an
+  active lock, auto-break stale locks, or touch pacman `db.lck`. Use
+  bounded/fail-fast waits and typed `busy`/lock-unavailable errors; writable locks
+  on NFS/SMB or filesystems lacking required semantics are unsupported and fail
+  closed.
+- **STATE-07 — Pacman authority.** Never create, modify, `flock` as authority on,
+  release, or delete pacman's `<DBPath>/db.lck`, sync/local databases, keyring, or
+  cache files outside pacman's protocol. pscku's per-`DBPath` transaction gate is
+  an auxiliary per-user advisory gate only; it does not replace pacman's sentinel
+  lock and does not exclude other frontends. Root uses its own root-owned
+  state/cache or explicit admin path, never a user's; direct pacman and pscku-lock
+  absence mean pacman's own lock/policy remains final.
+- **STATE-08 — Snapshot/revalidation and plan identity.** Pin source/repository/
+  config/keyring/installed-state fingerprints with plans. Plan/context MUST
+  include the full `RootIdentity` (`kind`, `root_path`, `db_path_canonical`,
+  `cache_dir_canonical`, `db_lock_path_canonical`, effective `hook_dirs`,
+  `allows_host_mutation`, and combined `root_fingerprint`) in `context_digest`,
+  along with catalog/source revision. `--root` alternate-root previews remain
+  unprivileged (`allows_host_mutation=false`), are never forwarded to the helper,
+  and cannot authorize host mutation. Before executing a mutation, compare the
+  pinned snapshot/context with current state; any root/cache/DB/lock/hook drift
+  or other identity change invalidates the plan (`planner.plan.stale`), requires
+  re-resolution/re-planning, and forbids elevation. Cache generations are
+  immutable; publication uses a single atomic generation pointer. A stale/
+  missing snapshot is read-only and blocks new plans; cached metadata/artifacts
+  in offline mode are labeled offline/stale with age and revision, and no silent
+  override authorizes a new install/upgrade/build.
 - **STATE-09 — Source revision memory.** Persist accepted external-manifest
-  revision/hash, keyring/policy provenance, AUR approvals (commit + file hashes),
-  and pins so rollback, equivocation, and approval invalidation can be enforced.
-  Do not treat cache metadata, Git refs, or filenames as durable trust state.
+  revision/hash, source registry/keyring/policy provenance, AUR approvals
+  (`pkgbase`, exact commit, ordered `files[{path,mode,sha256}]` with mode
+  `100644|100755`), and pins so rollback, equivocation, and approval invalidation
+  can be enforced (missing required approval `review.required` exit 5; queried
+  missing record `review.not_found` exit 4; existing mismatched/invalid record
+  `verification.failed` exit 5 with `planner.review.invalid_approval`). Do not
+  treat cache metadata, Git refs, or filenames as durable trust state. `source remove` destroys associated state only after explicit
+  destructive confirmation warning that rollback/equivocation protection is lost;
+  never reset silently. Root helper never reads this user state.
 - **STATE-10 — Transaction/recovery honesty.** Record pre-operation intent and
   outcome in durable state without claiming atomic rollback of pacman. Never
   automatically retry or resume an interrupted/uncertain privileged transaction;
-  reconcile using read-only evidence and explicit user/admin recovery. Package
-  post-hooks are not guaranteed to have completed even when pacman exits success.
+  reconcile using read-only evidence and explicit user/admin recovery. Any
+  unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` blocks new mutations until explicit
+  recorded resolution or idempotent pscku-owned `pscku repair` (or
+  `pscku repair --cache-maintenance` for cache maintenance only). Completed
+  operations MUST include `manual_effect_flags` for
+  hooks/scriptlets/`.pacnew`/reboot/etc. that reconciliation cannot prove; only
+  claim verified success after read-only reconciliation of observed
+  postconditions, never from exit status alone.
+- **STATE-11 — Durable consent records.** Store `pscku.consent.v1` records at
+  `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` (`0700` directories,
+  `0600` files, no symlinks, atomic durable writes). Consent kinds are exactly
+  `AUR_BUILD_NETWORK|CONFIRM_MUTATION|SOURCE_REMOVE`; records are retained with
+  operation evidence, never cache-GC'd, and removed only by explicit documented
+  deletion/reset rules that acknowledge evidence loss (never cache purge/GC or
+  silent repair). `source remove` requires a `SOURCE_REMOVE` consent record after
+  explicit destructive confirmation; the root helper never reads consent
+  records.
 
 ### 6.7 Secrets, logging, privacy, and output integrity
 
@@ -577,35 +976,57 @@ does one of these is a security defect, not a compatibility trade-off.
   escapes, cap length, and JSON-encode. Fixed templates are used for messages.
   Logs loaded from disk are schema-validated and escaped before terminal display;
   never evaluate/source log or metadata content.
-- **LOG-04 — Private sinks and rotation.** Logs/audit/diagnostics are private
-  user-owned `0600` files under `0700` dirs (or root-owned helper audit sink),
-  opened/created without following links (`O_NOFOLLOW`, `O_EXCL` on create),
-  checked for regular type/owner/nlink/mode. Rotation is bounded by size/age/count
-  and serialized to avoid torn writes. Logging failures do not leak values or
-  abort normal non-privileged operations; secret-handling/helper audit failures
-  fail closed where required.
+- **LOG-04 — Private sinks, fixed helper audit, and rotation.** User logs/audit/
+  diagnostics are private user-owned `0600` files under `0700` dirs including
+  `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`, opened/created without following
+  links (`O_NOFOLLOW`, `O_EXCL` on create), checked for regular type/owner/nlink/
+  mode. Root helper audit is written only to the fixed root-owned sink
+  `/var/log/pscku/helper-audit.jsonl` (directory `0700`, file `0600`, root-owned),
+  never a caller/config path, and setup/write failure before spawn fails closed.
+  Rotation is bounded by size/age/count and serialized to avoid torn writes.
+  Logging failures do not leak values or abort normal non-privileged operations;
+  mandatory helper audit failures fail closed before pacman spawn.
 - **LOG-05 — No raw system log adoption.** Unprivileged core pscku must not write
   private data into `/var/log/pacman.log`, syslog, or the system journal; treat
-  pacman logs as administrator-owned and possibly world-readable. Any future
-  administrator-configured logging service requires separate review. Do not claim
-  local logs are tamper-proof; same-user attackers can alter user-owned logs.
-  Stronger integrity requires external/admin-controlled audit forwarding, not a
-  local promise.
+  pacman logs as administrator-owned and possibly world-readable. The root helper
+  audit sink is separate from both pacman logs and user logs; the helper never
+  reads user logs. Any future administrator-configured logging service requires
+  separate review. Do not claim local logs are tamper-proof; same-user attackers
+  can alter user-owned logs. Stronger integrity requires external/admin-controlled
+  audit forwarding, not a local promise.
 - **LOG-06 — Local-only privacy defaults.** Diagnostic bundles are generated only
   on request, masked by default, previewed before sharing, and never uploaded
   automatically. Telemetry is off in v1 and absent in offline/CI/non-interactive
   mode; any future telemetry requires explicit granular opt-in, exact payload
   preview, revocation, data minimization, short retention, and a new security/
   privacy review.
-- **LOG-07 — Desktop and cache privacy.** Notifications contain no secrets or raw
-  command output and are treated as public to the session. Cache/state/logs may
-  reveal installed software, queries, and build activity; keep them local, private
-  from other local users, and support purge/clear actions that include rotations
-  and pending diagnostics without deleting separate approval/rollback state.
-- **LOG-08 — Bounded error/diagnostic output.** Error messages contain stable
-  codes plus sanitized bounded detail; never `err.Error()` raw if it may include
-  paths/URLs/headers/secrets, and never dump environment/config to troubleshoot.
-  Diagnostics use read-only probes and user-selected explicit output paths.
+- **LOG-07 — Desktop and cache privacy.** v1 CLI emits no desktop notifications;
+  the desktop notification contract is dormant/deferred/future. If later
+  explicitly enabled, notifications must contain no secrets or raw command output
+  and are treated as public to the session. Cache/state/logs may reveal installed
+  software, queries, and build activity; keep them local, private from other
+  local users, and support purge/clear actions that include rotations and pending
+  diagnostics without deleting separate approval/rollback state.
+- **LOG-08 — Bounded error/diagnostic output and canonical diagnostic shape.**
+  Error messages contain stable codes plus sanitized bounded detail; never
+  `err.Error()` raw if it may include paths/URLs/headers/secrets, and never dump
+  environment/config to troubleshoot. Diagnostics use read-only probes and
+  user-selected explicit output paths. Where diagnostics are represented as JSON,
+  they use the shared canonical shape: lowercase fields `severity`
+  (`warning|error`), `code`, `stage`
+  (`resolve|fetch|verify|build|elevate_install|record_state|all`), `message`,
+  optional `subject`, `details` object, optional `hint`, and optional `retryable`
+  (`none|bounded_idempotent|after_replan`); no `schema` field and no uppercase
+  field names/values. Skip/warning-only diagnostics (`planner.dependency.ignored`,
+  `planner.hold.target`, `planner.replace.ignored`/`planner.replace.declined`,
+  `planner.cycle.runtime`, `planner.source.shadowing`,
+  `planner.source.selector_override`, provider-scan unsupported-arch/
+  candidate-skipped diagnostics, `planner.source.usage_excluded`,
+  `planner.version.downgrade_unsupported`, and
+  `planner.dependency.split_virtual_constraints`) are warning/non-failing unless
+  a separate blocking diagnostic exists; only blocking instances map to
+  policy/exit errors, and the canonical lowercase Diagnostic shape remains
+  mandatory.
 
 ### 6.8 Network, external sources, and offline operation
 
@@ -613,10 +1034,13 @@ does one of these is a security defect, not a compatibility trade-off.
   certificate and hostname verification; never disable verification or inherit
   insecure TLS settings. Missing CA trust fails closed. Credential-bearing URLs
   (userinfo, auth query values) are rejected.
-- **NET-02 — External URL/origin rules.** Source and manifest URLs are HTTPS only,
-  no query/fragment/userinfo/backslash/control characters. Package URLs resolve
-  only under the manifest directory or configured exact HTTPS origins; percent-
-  encoded separators/dot segments are rejected before decoding. No redirects in v1.
+- **NET-02 — External URL/origin/rules and source kinds.** Source and manifest
+  URLs are HTTPS only, no query/fragment/userinfo/backslash/control characters.
+  Package URLs resolve only under the manifest directory or configured exact HTTPS
+  origins; percent-encoded separators/dot segments are rejected before decoding.
+  No redirects in v1. v1 supports signed manifest sources only; `pacman-repo`
+  sources are rejected `policy.source_unsupported` (exit `5`) at add/load before
+  any network request.
 - **NET-03 — SSRF controls.** Resolve host once, inspect every IPv4/IPv6 answer
   after IPv4-mapped/NAT64 normalization, reject loopback/private/link-local/
   multicast/unspecified/special-purpose ranges, and connect to the validated IP
@@ -627,12 +1051,15 @@ does one of these is a security defect, not a compatibility trade-off.
   and streaming hashing. Do not trust `Content-Type`, `Content-Length`, ETag, or
   server-supplied filename for identity/integrity; verify signed metadata and
   digest/size.
-- **NET-05 — Offline by construction.** Explicit offline mode disables network by
-  configuration before DNS/socket activity, including telemetry/updates. Offline
-  results come only from fully verified cached inputs, with age/staleness labels;
-  missing artifacts fail explicitly. Mutation/install remains refused offline for
-  official pacman operations unless a separately proven network-isolated/local
-  backend exists.
+- **NET-05 — Offline by construction; mutations refused.** Explicit offline mode
+  disables network by configuration before DNS/socket activity, including
+  telemetry/updates. Offline mode is read-only for mutations: real
+  install/remove/upgrade mutations fail closed with `offline.refused` (exit 3),
+  with no silent override. Cached metadata/artifacts remain usable only for
+  read-only views and are labeled offline/stale with age and revision/source
+  identity when integrity/source state still verify; stale or missing data blocks
+  new plans and fails explicitly. No partial resolution or mutation is allowed
+  offline.
 - **NET-06 — AUR politeness and scope.** Send explicit user agent, use documented
   RPC/Git endpoints with encoded path/query parameters, enforce response/count
   limits and backoff, and never cache application errors as successful empty
@@ -640,31 +1067,64 @@ does one of these is a security defect, not a compatibility trade-off.
 
 ### 6.9 Package installation, hooks, and build/install artifacts
 
-- **PKG-01 — Installation is explicit and separate.** A successful build/review
-  never authorizes install. Installing requires explicit user action and the
-  fixed helper transaction; installation cannot be enabled by config default
-  (`install_after_build` is false).
-- **PKG-02 — Inspect root-installed payload risks.** During review, inspect package
-  files/scripts/hooks including `.install`, systemd units/service files, package
-  executable permissions, and `.hook` payloads under hook directories. AUR/
-  external/unknown packages with hooks/install scripts default to review/deny
-  policy; official packages follow admin policy. Static inspection does not make
-  package code safe.
-- **PKG-03 — Preserve host hook/scriptlet policy.** Let pacman execute the
-  administrator-configured hooks/scriptlets and signature/sandbox policy. Do not
-  expose `--dbonly`/`--noscriptlet` as hook bypasses; do not claim hooks are
-  skipped using `--dbonly`; prevent package payload from silently overriding
-  admin hook directories where policy can detect it.
+- **PKG-01 — Official-only explicit installation.** v1 installs only
+  official-repository packages through the fixed helper action; a successful
+  build/review never authorizes install. Installing requires explicit interactive
+  user action with stdin+stderr TTYs (unattended/non-TTY fails
+  `policy.unattended_unsupported`) and the fixed helper transaction; the
+  recognized `aur.build.install_after_build` key defaults false and effective
+  true is rejected `policy.install_after_build_unsupported` (exit 5) before build
+  (see BUILD-07), so configuration cannot enable automatic installation. Only
+  PROVIDER ambiguity has a v1 interactive selection; explicit ignored targets
+  fail `policy.refused` with no opt-in override, pre-known conflicts fail
+  `policy.refused`, and origin changes fail `policy.refused`. HoldPkg is
+  removal-only and never participates in install/upgrade/dependency resolution.
+  The CLI unattended/non-TTY/`--no-input` mutation gate runs before config/
+  planner resolution and always returns `policy.unattended_unsupported` (exit 5),
+  including held removals; `policy.holdpkg`/`planner.hold.refused` applies only
+  to planner/API-level noninteractive held-removal evaluation outside that gate.
+  Interactive TTY removal of a held target emits warning `planner.hold.target`
+  and proceeds to pacman's preserved HoldPkg prompt (default No, final; `--yes`
+  cannot pre-answer). Local/AUR/external artifact installation fails closed
+  `policy.verified_staging_unavailable` before consent/elevation.
+- **PKG-02 — Hook/scriptlet risk and v1 scope.** Installing any package can run
+  root-equivalent hooks/scriptlets including `.install`, systemd units, and
+  `.hook` payloads. v1 covers only official-repository installs and preserves the
+  host's pacman/admin hook configuration and policy; pscku makes no advisory
+  hook-security claim for future AUR/external/local installs. Any static or
+  advisory hook inventory in review is diagnostic only and never a security
+  boundary or installation authorization.
+- **PKG-03 — Preserve host hook/scriptlet policy; future hook controls only as
+  enablement prerequisite.** v1 official-only installs preserve host
+  pacman/admin hook configuration and let pacman execute configured
+  hooks/scriptlets and signature/sandbox policy. Do not expose
+  `--dbonly`/`--noscriptlet` as hook bypasses, and do not claim hooks are skipped
+  using `--dbonly`. Preventing package payloads from silently overriding admin
+  hook directories is a future/enablement prerequisite only, not a v1 claim or
+  advisory security control. Any future local/AUR/external installation remains
+  blocked until the root helper loads a root-owned hook-policy snapshot and
+  independently enforces guarded/strict allow/deny/mask/validation rules,
+  payload/admin-hook override protections, and PostTransaction same-transaction
+  hooks before spawning pacman.
 - **PKG-04 — Honest hook/post-transaction state.** A privileged transaction that
   exits 0 does not prove post-hooks completed or system state converged (post-
-  hooks may fail/be skipped after commit; no rollback). Record and display
-  advisory hook inventory and surface failures/unknown state; do not auto-kill an
-  active pacman hook/transaction or delete its lock.
+  hooks may fail/be skipped after commit; no rollback). Completed operations MUST
+  include `manual_effect_flags` for hooks/scriptlets/`.pacnew`/reboot/etc. and only
+  claim verified success after read-only reconciliation; surface failures/unknown
+  state and do not auto-kill an active pacman hook/transaction or delete its lock.
+  Advisory hook inventory is not proof of execution or security.
 - **PKG-05 — Validate artifacts before future use.** Build/cache outputs must be
   regular files matching expected names/types/sizes/digests and are still
   untrusted package data. They enter publishable cache/approval only after
   validation; none grants installation rights, signature trust, or authority to
   expose on a root-visible path.
+- **PKG-06 — Future untrusted-install prerequisites.** Before enabling local/AUR/
+  external artifact installation, require all of: (a) root-owned staging and
+  root-side byte/signature verification; (b) root-helper-enforced root-owned hook
+  policy snapshot with guarded/strict allow/deny/mask/validation, payload/
+  admin-hook override protections, and PostTransaction same-transaction hook
+  enforcement; (c) separate privilege review and tests. Until then such installs
+  fail closed `policy.verified_staging_unavailable`.
 
 ## 7. Module responsibility mapping
 
@@ -674,56 +1134,60 @@ for any module yet.
 
 | Module | Security responsibilities | Must not own / assume |
 | --- | --- | --- |
-| `backend` | Official-repository adapter (`pacman`/`pacman-conf` argv runners), plan/snapshot revalidation, elevation client request construction, the isolated fixed helper (closed grammar, authoritative revalidation, fixed argv/env/cwd, fail-closed audit), pacman policy/signature enforcement delegation, transaction outcome recording. | AUR/network/Git parsers, GUI/password prompts, archive extraction, user-config trust, arbitrary pacman flags, setuid, direct fallback to sudo pacman. |
-| `aurbuild` | AUR RPC/Git clients, bounded `.SRCINFO` pure parser, review/diff/approval state transitions, safe tree materialization, build workspace lifecycle, sandbox backend policy/preflight, sanitized `makepkg` environment/argv, artifact validation. | Root operations or installation, sourcing `PKGBUILD` for metadata, host fallback when sandbox unavailable, trusting AUR metadata/cache as approval, storing build secrets. |
-| `archive` | Bounded archive/package/database parsing and unprivileged safe extraction; fd-relative no-follow containment; link/type/mode/xattr rejection; URL/origin/SSRF checks for artifact intake; checksum/digest/size and detached-manifest signature verification primitives; quarantine of corrupt intake. | Executing extracted code or package hooks/scriptlets, privileged extraction, trusting metadata after signature alone, using pathname checks as containment, weakening pacman verification. |
-| `desktop` | Session detection from untrusted hints, fixed-path notification/askpass/terminal helpers, allowlisted GUI child environments, bounded secret-pipe capture for askpass, fixed-argument `zenity`/TTY behavior, terminal/notification output escaping and non-fatal notification handling. | Authorization or security-policy decisions, reading/writing secrets/logs, choosing elevation binary from env/PATH, automatic backend fallback after cancel/failure, browser/network logic. |
-| `state` | Strict config load/freeze and admission checks, private cache/state/workspace root ownership/modes, atomic durable writes, generation/source revision/approval storage, lock hierarchy and recovery, structured allowlisted logging/redaction/diagnostics/telemetry-off, config/cache/state path safety. | Storing secrets, editing pacman databases/locks/config/keyring, escalating privileges, trusting user state from root, weakening security settings through config, treating cache as trust. |
+| `backend` | Official-repository adapter (`pacman`/`pacman-conf` argv runners), plan/snapshot revalidation (including root/DB/cache/lock identity), elevation client request construction, the fixed root-owned non-setuid helper at `/usr/lib/pscku/pscku-helper` (closed grammar/action set, authoritative revalidation, fixed argv/env/cwd/stdio mapping, fail-closed audit at `/var/log/pscku/helper-audit.jsonl`), pacman policy/signature enforcement delegation, transaction outcome/manual-effect recording, per-DBPath transaction gate. | AUR/network/Git parsers, GUI/password/askpass/`zenity`/`kdialog`/`sudo -S` handling, archive extraction, user-config/registry trust, root orchestration, reading user config/state/logs as root, arbitrary pacman flags/`--noconfirm`, paths/URLs/`-U`, setuid, direct fallback to sudo pacman, local package install v1, missing helper stdio redirection. |
+| `aurbuild` | AUR RPC/Git clients, bounded `.SRCINFO` pure parser, review/diff/approval state transitions (`pscku.aur.approval.v1` with `files[{path,mode,sha256}]` and mode `100644|100755`), safe tree materialization, build workspace lifecycle, fixed `bwrap` sandbox policy/preflight, recognized `aur.build.backend` (`bwrap|nspawn|podman` schema enum; default `bwrap`; recognized non-bwrap `nspawn`/`podman` unsupported in v1 -> `sandbox.unavailable` exit 3; invalid enum/type/unknown key -> config errors exit 3), `aur.build.network` (default false; effective true `policy.refused` exit 5), and `aur.build.install_after_build` (default false; effective true `policy.install_after_build_unsupported` exit 5), fixed admin-provisioned rootfs containing required build/check deps, unmet deps fail `build.failed`/details `planner.build.dependency_unmet` exit `1`, sanitized `makepkg` environment/argv, per-build `--allow-network` explicit interactive TTY approval/audit, artifact validation; future-install stays blocked `policy.verified_staging_unavailable`. | Root operations or installation, sourcing `PKGBUILD` for metadata, host `makepkg`/plain chroot/fakeroot/unsandboxed or backend-fallback, `makepkg --install`/`--syncdeps`/`install_after_build` execution, auto-installing AUR build deps, trusting AUR metadata/cache as approval, storing build secrets, claiming advisory hook scanning is a security control. |
+| `archive` | Bounded archive/package/database parsing and unprivileged safe extraction; fd-relative no-follow containment; link/type/mode/xattr rejection; URL/origin/SSRF checks for artifact intake; checksum/digest/size and detached-manifest signature verification via fixed `/usr/bin/gpg` with private homedir/sanitized env/strict `--status-fd`; explicit `--key-file` public-key import into `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`; registry schema validation accepting only `kind=manifest` and rejecting `pacman-repo` `policy.source_unsupported`; quarantine of corrupt intake; fail closed when manifest lacks required dependency metadata. | Executing extracted code or package hooks/scriptlets, privileged extraction, trusting metadata after signature alone, using pathname checks as containment, weakening pacman verification, GPGME/cgo dependency, reading user gpg config/agent, inferring external dependencies from unverified bytes, hook-security claims, accepting `pacman-repo` in v1. |
+| `desktop` | Dormant/deferred/future only: no v1 CLI notification surface; future explicitly enabled sanitized session detection/allowlisted helper environments excluding elevation/askpass/credential vars and safe output escaping. | Any v1 CLI notification/hook surface, password/askpass/`zenity`/`kdialog`/`sudo -S`/elevation helpers, `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`, authorization or security-policy decisions, reading/writing secrets/logs, choosing helper/elevation binary from env/PATH, automatic backend fallback, browser/network logic. |
+| `state` | Strict config load/freeze and admission checks (system base + documented user/profile overrides), strict `$XDG_CONFIG_HOME/pscku/sources.json` registry (manifest-only, `pacman-repo` rejected) and keyring handling at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, private cache/state/workspace root ownership/modes, atomic durable writes, generation/source revision/approval/pin/consent storage (`$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` retained with operation evidence, no cache GC), lock hierarchy (short cache/state/resource locks with per-source refresh lock exception, per-DBPath transaction gate, build gate, pins/leases), unresolved-operation block and idempotent pscku-state repair plus explicit `pscku repair --cache-maintenance` under exclusive cache lock/TTY confirmation, structured allowlisted user logging/redaction/diagnostics/telemetry-off, config/cache/state path safety. | Storing secrets, editing pacman databases/locks/config/keyring, escalating privileges, trusting or reading user state/config/registry/logs from root/helper, weakening code-fixed security settings through config, treating cache as trust, touching `db.lck`, automatic cache cleanup outside `pscku repair --cache-maintenance`, cache-GC'ing consent records. |
 
 ### Requirements-to-module matrix
 
 | Requirements | Primary module | Supporting modules | Notes |
 | --- | --- | --- | --- |
-| PRIV-01..08 | `backend` | `desktop`, `state` | Helper and request grammar in `backend`; authentication UI in `desktop`; frozen config/audit storage in `state`. |
-| BUILD-01..08 | `aurbuild` | `archive`, `state` | Review/Git/build/sandbox in `aurbuild`; archive/input validation and workspace privacy shared with `archive`/`state`. |
-| AUTH-01..08 | `desktop` | `backend`, `state` | Fixed helpers and pipes in `desktop`; helper boundary in `backend`; no-secret logging in `state`. |
-| INT-01..09 | `archive` | `backend`, `aurbuild`, `state` | Manifest/artifact verification in `archive`; official pacman enforcement in `backend`; approval/source metadata in `aurbuild`/`state`. |
+| PRIV-01..08 | `backend` | `state` | Helper/closed grammar/elevation boundary/stdio mapping/audit in `backend`; root precheck and frozen config/registry/lock storage in `state`. |
+| BUILD-01..09 | `aurbuild` | `archive`, `state` | Review/Git/approval mode binding/fixed bwrap build/rootfs-dep fail-closed/network approval in `aurbuild`; archive/input validation and workspace privacy shared with `archive`/`state`. |
+| AUTH-01..08 | `backend` | `desktop`, `state` | Fixed helper/elevation/TTY/stdio/choice boundary in `backend`; no-secret logging/registry in `state`; desktop notification contract dormant/future (no v1 CLI surface). |
+| INT-01..12 | `archive` | `backend`, `aurbuild`, `state` | Manifest/artifact verification and manifest-only registry schema in `archive`; official pacman enforcement in `backend`; approval/source metadata/keyring state in `aurbuild`/`state`. |
 | FS-01..10 | `archive` | `aurbuild`, `state` | Safe extraction/containment primitives in `archive`; workspace use in `aurbuild`; cache/state path discipline in `state`. |
-| STATE-01..10 | `state` | `backend`, `aurbuild` | Persistence/locking/config/logging in `state`; execution revalidation in `backend`; approval/build state transitions in `aurbuild`. |
-| LOG-01..08 | `state` | `desktop`, `archive`, `backend` | Structured logging/redaction in `state`; display helpers in `desktop`; untrusted field handling in `archive`/`backend`. |
-| NET-01..06 | `archive` | `aurbuild`, `state` | External artifact/network safety in `archive`; AUR client policy in `aurbuild`; offline config/cache labeling in `state`. |
-| PKG-01..05 | `backend` | `archive`, `aurbuild` | Installation boundary in `backend`; payload/archive inspection in `archive`; AUR review/build outputs in `aurbuild`. |
+| STATE-01..11 | `state` | `backend`, `aurbuild` | Persistence/locking/config/registry/cache-maintenance/consent/logging in `state`; execution revalidation/transaction gate in `backend`; approval/build state transitions in `aurbuild`. |
+| LOG-01..08 | `state` | `archive`, `backend` | User structured logging/redaction/diagnostic shape in `state`; fixed root helper audit in `backend`; dormant/future desktop handling only; untrusted field handling in `archive`. |
+| NET-01..06 | `archive` | `aurbuild`, `state` | External artifact/network safety and source-kind rejection in `archive`; AUR client policy in `aurbuild`; offline/stale config/cache labeling in `state`. |
+| PKG-01..06 | `backend` | `archive`, `aurbuild` | Official installation boundary/choice surface in `backend`; payload/archive inspection in `archive`; AUR review/build outputs and future-install/hook enablement block in `aurbuild`. |
 
 ## 8. Threat-to-mitigation table
 
 | ID | Threat / abuse case | Required mitigations | Modules | Required tests |
 | --- | --- | --- | --- | --- |
-| T-01 | **Command / option / argument injection** through package names, constraints, search terms, config values, repo names, or helper operands. | Closed grammar and independent helper validation (PRIV-03/04); explicit argv/no shell; `--` before pacman targets; reject leading `-`/`.`/bare `-`, paths/URLs/control/metachars; fixed executable paths; no raw pacman/config options (BUILD-03, AUTH-02, INT-01, STATE-03). | `backend`, `aurbuild`, `state` | ST-01, ST-02, ST-17 |
-| T-02 | **Environment/PATH/loader hijack** via `LD_PRELOAD`, `BASH_ENV`, `PATH`, `MAKEPKG_CONF`, `PACMAN_AUTH`, `SUDO_*`, `HOME`/`TMPDIR`, or untrusted desktop variables in builds, helper, or GUI children. | Allowlisted env for every child; fixed absolute executables; no inherited secrets/tokens/agents; helper fixed cwd `/` and env; sandbox sanitized env (PRIV-04, BUILD-05, AUTH-02/06, STATE-03). | `backend`, `aurbuild`, `desktop`, `state` | ST-02, ST-05, ST-09 |
-| T-03 | **Password capture, exposure, or malicious askpass/fallback**, including passwords in argv/env/logs, `sudo -S`, hijacked `SUDO_ASKPASS`, retry prompting, TTY echo leakage. | External auth only; fixed trusted askpass/TTY; private bounded pipe; no `sudo -S`; no secrets in logs/errors/notifications; no automatic fallback/retry; distinct cancel/deny/errors (AUTH-01..08, LOG-02, PRIV-05/06). | `desktop`, `backend`, `state` | ST-08, ST-09, ST-21 |
-| T-04 | **Over-broad policy or whole-program root**: setuid helper, `NOPASSWD`/polkit `yes`, generic sudoers/pkexec rules, pscku run as root. | Only fixed non-setuid root-owned helper; admin-authenticated policy by default; refuse root orchestration/builds; no policy auto-edit; fail-closed helper checks (PRIV-01..06, AUTH-08). | `backend`, `desktop`, `state` | ST-03, ST-26 |
-| T-05 | **Local package path/signature bypass/TOCTOU** (`pacman -U` of user-cache file, config/keyring override, mutable cache path). | Helper rejects paths/URLs/`-U`; no local install v1; root-side verification/staging required later; preserve `SigLevel`/`GPGDir`; root never trusts user path or prior unprivileged verdict (PRIV-03/07, INT-01/09, FS-10). | `backend`, `archive`, `state` | ST-02, ST-10, ST-12, ST-15 |
-| T-06 | **Forged, unsigned, tampered, or downgraded metadata/artifact** from mirror/proxy/external source; signature-labeling confusion. | Verify exact bytes under effective policy/keyring; fail closed on missing/invalid/unknown/expired/revoked; optional unsigned labeled unverified; distinguish DB vs artifact signatures; no auto key fetch or policy weakening (INT-01..05). | `archive`, `backend`, `state` | ST-10, ST-11 |
-| T-07 | **Rollback, replay, equivocation, or cross-source mix-and-match** of validly signed external metadata. | Persist source-scoped revision/raw digest; reject lower revision/different bytes at same revision; strict schema/origin isolation; stale labels; invalidate on source/config/keyring change (INT-05..06, STATE-08/09, NET-02). | `archive`, `state` | ST-11, ST-20, ST-22 |
-| T-08 | **Checksum/size mismatch or poisoned cached artifact** accepted due to filename, Content-Length, mtime, or stale "verified" flag. | Stream exact SHA-256+size; early abort; immutable content-addressed cache; re-verify at use/quarantine; verdict bound to digest/policy/keyring/config; no trust from cache path (INT-02/04/08, STATE-04/08). | `archive`, `state`, `backend` | ST-11, ST-12, ST-18 |
+| T-01 | **Command / option / argument injection** through package names, constraints, search terms, config values, repo names, source registry, or helper operands. | Closed grammar and independent fixed-helper validation with exact action mappings (PRIV-03/04); explicit argv/no shell; `--` before pacman targets; reject caller `--noconfirm`, raw flags, extra operands, leading `-`/`.`/bare `-`, paths/URLs/`-U`/control/metachars; fixed executable paths; no raw pacman/config/root/dbpath/keyring/hook overrides (BUILD-03, AUTH-02, INT-01, STATE-02/03). | `backend`, `aurbuild`, `state` | ST-01, ST-02, ST-17 |
+| T-02 | **Environment/PATH/loader hijack** via `LD_PRELOAD`, `BASH_ENV`, `PATH`, `MAKEPKG_CONF`, `PACMAN_AUTH`, `SUDO_*`, `SUDO_ASKPASS`/`ASKPASS`, `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, `HOME`/`TMPDIR`, or untrusted session variables in builds/helper. | Allowlisted env for every child; fixed absolute executable paths; no inherited secrets/tokens/agents/askpass/elevation vars; helper fixed cwd `/` and env; fixed bwrap sandbox sanitized env; no PATH helper selection; v1 has no desktop notification child (dormant/future) (PRIV-04, BUILD-05, AUTH-02/06, STATE-03). | `backend`, `aurbuild`, `state` | ST-02, ST-05, ST-09 |
+| T-03 | **Password capture, exposure, malicious askpass/GUI prompt, `sudo -S` pipe, or auth fallback.** | v1 has no pscku GUI password/askpass/`zenity`/`kdialog`/`sudo -S`/`sudo -A` handling; no inherited `SUDO_ASKPASS`/`ASKPASS`, arbitrary askpass config, `PATH` helper selection, or auth fallback. Authentication is only admin-configured fixed system elevator launching `/usr/lib/pscku/pscku-helper`; pscku handles no secrets; no secrets in logs/errors/notifications (AUTH-01..08, LOG-02, PRIV-05/06). | `backend`, `state` | ST-08, ST-09, ST-21 |
+| T-04 | **Over-broad policy / whole-program root / root reading user state**: setuid helper, `NOPASSWD`/polkit `yes`, generic sudoers/pkexec rules, direct `sudo pacman`, pscku run as root, root reading user config/registry/state/cache/logs. | Only fixed root-owned non-setuid `/usr/lib/pscku/pscku-helper` mode `0755`; admin-authenticated policy targets only helper; euid-0 precheck for mutating/build/state-config-writing commands (including `repair` and `source add/remove/enable/disable`) occurs before any user config/registry/state/logs/network and is side-effect-free; reject non-TTY mutations `policy.unattended_unsupported`; root read-only limited to root-owned paths or refusal; never read/write user paths as root; no policy auto-edit; fail-closed helper checks (PRIV-01..06, AUTH-08). | `backend`, `state` | ST-03, ST-26, ST-27 |
+| T-05 | **Local package path/signature bypass/TOCTOU** (`pacman -U` of user-cache/AUR/external file, config/keyring/root override, mutable cache path). | Helper rejects paths/URLs/`-U` and overrides; v1 has no local/AUR/external artifact install; any such plan fails closed `policy.verified_staging_unavailable` before consent/elevation; future requires root-owned staging + root-side signature verification + root-owned hook-policy enforcement + separate privilege review; preserve `SigLevel`/`GPGDir`; root never trusts user path or prior unprivileged verdict (PRIV-03/07, INT-01/10/11, FS-10, PKG-06). | `backend`, `archive`, `state` | ST-02, ST-03, ST-10, ST-12, ST-15 |
+| T-06 | **Forged, unsigned, tampered, or downgraded metadata/artifact** from mirror/proxy/external source; signature-labeling confusion; unsigned/no-fingerprint source. | Verify exact bytes under effective policy/keyring; official delegate to pacman; external v1 manifest-only rejects unsigned/no-fingerprint and uses fixed `/usr/bin/gpg` with sanitized env/private homedir under state/v1/strict `--status-fd`/explicit fingerprint keyring at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`; fail closed on missing/invalid/unknown/expired/revoked/disabled; official optional unsigned labeled unverified; no auto key fetch or policy weakening (INT-01..08). | `archive`, `backend`, `state` | ST-10, ST-11 |
+| T-07 | **Rollback, replay, equivocation, or cross-source mix-and-match** of validly signed external metadata; silent reset of memory. | Persist source-scoped revision/raw digest; reject lower revision/different bytes at same revision; strict `pscku.sources.v1` registry owner/mode/no-symlink manifest-only; snapshot source ordering/item fields; stale labels; invalidate on source/config/keyring change; `source remove` requires explicit destructive confirmation warning rollback/equivocation memory is lost, never silent reset (INT-05/06/12, STATE-02/08/09, NET-02). | `archive`, `state` | ST-11, ST-17, ST-20, ST-22 |
+| T-08 | **Checksum/size mismatch or poisoned cached artifact** accepted due to filename, Content-Length, mtime, or stale "verified" flag. | Stream exact SHA-256+size; early abort; immutable content-addressed cache; re-verify at use/quarantine; verdict bound to digest/policy/keyring/config; no trust from cache path (INT-02/04/09, STATE-04/08). | `archive`, `state`, `backend` | ST-11, ST-12, ST-18 |
 | T-09 | **Archive path traversal / absolute path / encoded separator / duplicate normalized entry** writing outside staging. | Raw-byte validation; reject absolute/`.`/`..`/NUL/control/ambiguous encodings; fd-relative containment; all-or-nothing reject; no silent sanitization (FS-01..03/09). | `archive`, `aurbuild` | ST-13 |
 | T-10 | **Symlink, hardlink, magic-link, bind-mount escape; setuid/xattr/ACL/owner restoration.** | Reject links by default; controlled reviewed-source link policy; openat2/no-follow/no-magic/no-xdev; metadata stripped; verify mount/device/nlink/type post-extract (FS-03..07). | `archive`, `aurbuild` | ST-13, ST-14, ST-15 |
 | T-11 | **TOCTOU/symlink swap/temp squatting** between validation and use in workspace, cache/state, or future privileged handoff. | `O_EXCL` and `O_NOFOLLOW` temps, private roots, fd-based opens/hashes/fstats, no path chmod/chown/RemoveAll, root-side copy/verify for future install (FS-03/08/10, STATE-01/04). | `archive`, `state`, `backend` | ST-15, ST-16, ST-22 |
 | T-12 | **Archive decompression/entry/path bombs, special files, disk/inode/CPU/terminal exhaustion.** | Hard byte/entry/depth/link/time/metadata budgets; count actual decoded bytes; reject special files; finite process/cleanup behavior; bounded log/output fields (FS-02/05/06, LOG-01/04/08). | `archive`, `aurbuild`, `state` | ST-13, ST-14, ST-21 |
-| T-13 | **Malicious/stale AUR update, `PKGBUILD`, install script, hook, or split-package confusion** bypassing review. | Pure `.SRCINFO` parsing; full file/diff review; approval binds pkgbase+commit+hashes; any change invalidates; hook payload inspection; pinned commit; no metadata-only execution (BUILD-01..03, INT-07, PKG-02). | `aurbuild`, `archive`, `backend` | ST-07, ST-23 |
-| T-14 | **Build-time host file/secret/network access or sandbox escape fallback.** | Non-root isolated default `bwrap` profile; fresh private root/workspace; no host home/sockets/devices; network off; sanitized env; capability drop/no-new-privs/seccomp/cgroup/timeouts; fail closed if isolation unavailable (BUILD-04..08). | `aurbuild`, `archive` | ST-05, ST-06 |
-| T-15 | **Parser ambiguity/resource attack** in `.SRCINFO`, AUR JSON, config, manifests, `.db`/`.files`, or malformed/duplicate/unknown fields. | Schema/version/type/enum checks; bounded input/count/depth/line limits; duplicate/unknown rules per producer; pure parsers, no shell/eval; stream DB parsing; structured typed errors (BUILD-02, INT-05, STATE-02, FS-06, NET-04). | `aurbuild`, `archive`, `state` | ST-07, ST-11, ST-17 |
-| T-16 | **SSRF, DNS rebinding, redirect/TLS downgrade, credential URL, or hostile external package URL.** | HTTPS only; exact origin/path rules; reject redirects/userinfo/query; validate all resolved IPs and pin connection; block special ranges; no ambient proxy bypass; reject local escape (NET-01..04, INT-05/06). | `archive`, `aurbuild` | ST-11, ST-24 |
-| T-17 | **Desktop/session/notification/terminal injection**, untrusted helper paths, Pango/option injection, or spoofed UI messages. | Env hints only; fixed absolute helper paths/argv; no untrusted text in args/notifications; allowlisted GUI env; escape controls/ANSI; notification non-fatal; no automatic auth fallback (AUTH-02/06/07, LOG-03). | `desktop`, `state` | ST-08, ST-09, ST-21 |
-| T-18 | **Secret leakage, log injection/forging, or private metadata exposure** through logs, errors, diagnostics, telemetry, notifications, or cache. | Typed allowlisted logs; never log raw argv/env/body/child output/secrets; redaction/URL stripping; control-char escaping; `0600` sinks/rotation; diagnostics preview/masking; telemetry off (LOG-01..08). | `state`, `desktop`, `archive`, `backend` | ST-08, ST-21 |
-| T-19 | **Config tampering/cwd auto-load/permission weakness/security-disabling setting** (source order, backend helper, bypass flags). | Strict closed schema/decoder; fixed system/user/explicit paths only; ownership/mode checks; bounded includes/no expansion/cycles; frozen snapshot; no security-weakening keys; fail entire config before side effects (STATE-02/03, NET-05). | `state`, `backend`, `aurbuild` | ST-17 |
-| T-20 | **State/cache corruption, torn writes, lost approval/revision/pin, or silent recovery** after crash/disk errors. | Temp+fsync+rename+dir fsync; blobs then metadata then state; fail on `EIO`/`ENOSPC`; corrupt cache quarantined, corrupt durable state fail closed; no silent reset; explicit destructive reset warning (STATE-04/05/09). | `state`, `archive`, `backend` | ST-18, ST-19 |
-| T-21 | **Concurrent pscku/pacman races, lock bypass/self-deadlock, or deleting `db.lck`.** | OS flock hierarchy with short critical sections; never hold locks over prompt/network/build/pacman; typed timeout/busy; no lock deletion; pacman lock/authority final; root never adopts user locks (STATE-06/07, PRIV-08). | `state`, `backend` | ST-19, ST-26 |
-| T-22 | **Preview-to-execution drift** in repository order, Usage/Architecture, catalog generation, keyring, config, installed set, or helper request. | Pin fingerprints/generation/source/verification policy; revalidate before mutation; invalidate/re-resolve on change; helper resolves root-side against live config; no cached verdict authorization (STATE-08/09, INT-04/09, PRIV-06). | `backend`, `state`, `aurbuild` | ST-10, ST-20 |
-| T-23 | **Package scriptlet/hook root effects, hidden PostTransaction hook, failed post-hook, or false rollback assumption.** | Review all files including hooks/scripts; read-only hook payload inspection; preserve pacman hook policy; no `--dbonly` bypass; honest post-hook/transaction outcome; no automatic retry/rollback or killing active pacman (PKG-02..04, STATE-10). | `backend`, `archive`, `aurbuild` | ST-23, ST-19 |
-| T-24 | **Accidental network access in offline mode or unapproved build/telemetry exfiltration.** | Offline disables DNS/socket by construction; default build network disconnected; telemetry off/no auto upload; fail with missing verified cache info; network-required build explicit reduced-isolation policy (NET-04/05, BUILD-05, LOG-06). | `archive`, `aurbuild`, `state` | ST-06, ST-24 |
-| T-25 | **Other local users read/tamper private files** (cache, state, logs, temp, workspace) via loose mode/umask/symlink/hardlink/shared dir. | Private `0700` roots/`0600` files created explicitly; owner/mode/type checks; O_NOFOLLOW/O_EXCL; private staging; no shared writable caches/temps; bounded cleanup (STATE-01, FS-01/08, LOG-04). | `state`, `archive`, `desktop` | ST-16, ST-19, ST-21 |
-| T-26 | **Helper audit evasion/tampering/log injection** when a denied or accepted request cannot be recorded or includes hostile text. | Fixed root-owned audit sink; bounded structured encoding; reject control chars; log accepted/denied with safe fields; fail closed pre-launch if mandatory audit write fails; no secrets/raw env; rate/size bounds (PRIV-08, LOG-01..04). | `backend`, `state` | ST-03, ST-04, ST-21 |
+| T-13 | **Malicious/stale AUR update, `PKGBUILD`, install script, hook, or split-package confusion** bypassing review or future installation. | Pure `.SRCINFO` parsing; full file/diff review; approval `pscku.aur.approval.v1` binds pkgbase+commit+ordered `files[{path,mode,sha256}]` (mode `100644|100755`); any commit/file/mode/content/rename/delete/link change invalidates (missing required approval -> `review.required` exit 5; explicitly queried missing record -> `review.not_found` exit 4; existing mismatched/invalid record -> `verification.failed` exit 5 with `planner.review.invalid_approval`); pinned commit; no metadata-only execution; fixed bwrap unprivileged build; no `makepkg --install`/`--syncdeps`/`install_after_build` execution; future local/AUR/external install stays blocked `policy.verified_staging_unavailable` until root-owned staging/verification/hook-policy enforcement (BUILD-01..07, INT-08, PKG-02/06). | `aurbuild`, `archive`, `backend` | ST-07, ST-23, ST-28 |
+| T-14 | **Build-time host file/secret/network access or sandbox escape fallback.** | Non-root fixed `bwrap` sandbox with admin-provisioned rootfs containing build/check deps; fresh private root/workspace; no host home/sockets/devices; network off by default with `aur.build.network=true` rejected `policy.refused` (exit 5); network only via `--allow-network` + explicit per-invocation interactive TTY (stdin+stderr) confirmation/audit; schema-valid non-bwrap `aur.build.backend` values `nspawn`/`podman` recognized but rejected `sandbox.unavailable` (exit 3); effective `aur.build.install_after_build=true` rejected `policy.install_after_build_unsupported` (exit 5); invalid backend enum/type or unknown config key remains config error exit 3; sanitized env; capability drop/no-new-privs/seccomp/cgroup/timeouts; fail closed if fixed isolation unavailable; no unsandboxed/host makepkg/chroot/fakeroot/backend fallback (BUILD-04..09). | `aurbuild`, `archive` | ST-05, ST-06, ST-30 |
+| T-15 | **Parser ambiguity/resource attack** in `.SRCINFO`, AUR JSON, config, `pscku.sources.v1` registry, manifests, `.db`/`.files`, or malformed/duplicate/unknown fields. | Schema/version/type/enum checks; bounded input/count/depth/line limits; duplicate/unknown rules per producer; pure parsers, no shell/eval; stream DB parsing; registry owner/mode/no-symlink/frozen admission; structured typed errors using canonical lowercase Diagnostic shape (BUILD-02, INT-05, STATE-02, FS-06, NET-04, LOG-08); skip/warning diagnostics remain non-failing unless a separate blocking diagnostic exists. | `aurbuild`, `archive`, `state` | ST-07, ST-11, ST-17 |
+| T-16 | **SSRF, DNS rebinding, redirect/TLS downgrade, credential URL, or hostile external package URL.** | HTTPS only; exact origin/path rules; reject redirects/userinfo/query; validate all resolved IPs and pin connection; block special ranges; no ambient proxy bypass; reject local escape; no credential-bearing URLs in registry/logs; unsupported pacman-repo rejected before network (NET-01..04, INT-05/06/12). | `archive`, `aurbuild` | ST-11, ST-24, ST-29 |
+| T-17 | **Desktop/session/notification/terminal injection**, untrusted helper paths, option injection, or spoofed UI messages; unauthorized GUI password/askpass helper. | v1 CLI emits no desktop notifications and spawns no notification/session/elevation helper; dormant/future desktop contract (if explicitly enabled later) requires fixed absolute path/argv, allowlisted env excluding credential/sudo/elevation vars, sanitized output, non-fatal failure. No `zenity`/`kdialog`/askpass/`PSCKU_DESKTOP_OVERRIDE`/`PSCKU_ELEVATE`/PATH helper selection; no auth fallback; terminal output escaping on stderr (AUTH-02/06/07, LOG-03). | `desktop`, `state` | ST-08, ST-09, ST-21 |
+| T-18 | **Secret leakage, log injection/forging, or private metadata exposure** through logs, errors, diagnostics, telemetry, notifications, or cache; confusion between helper audit and user logs. | Typed allowlisted logs; never log raw argv/env/body/child output/secrets; redaction/URL stripping; control-char escaping; canonical lowercase diagnostic shape; user `0600` sinks under `0700`; helper audit only at fixed root-owned `/var/log/pscku/helper-audit.jsonl` (`0700`/`0600`) fail-closed; diagnostics preview/masking; telemetry off (LOG-01..08, PRIV-08). | `state`, `archive`, `backend` | ST-04, ST-08, ST-21 |
+| T-19 | **Config tampering/cwd auto-load/permission weakness/security-disabling setting** (helper/elevation/desktop config keys, source registry tampering, bypass flags). | Strict closed schema/decoder; fixed system/user/explicit paths; system base + documented user/profile overrides; registry strict `pscku.sources.v1` `0600`/`0700` no-symlink manifest-only; ownership/mode checks; bounded includes/no expansion/cycles; frozen snapshot; recognized `aur.build.*` keys validate schema enum/type and enforce defaults/fail-closed semantic rejections before build (invalid enum/type/unknown key are config errors); no code-fixed security weakening/elevation/desktop/unsandboxed fields; root helper ignores user config/registry (STATE-02/03, NET-05). | `state`, `backend`, `aurbuild` | ST-17 |
+| T-20 | **State/cache corruption, torn writes, lost approval/revision/pin, silent reset, or unsafe repair** after crash/disk errors; unresolved operation ignored. | Temp+fsync+rename+dir fsync; blobs then metadata then state; fail on `EIO`/`ENOSPC`; corrupt cache quarantined, corrupt durable state fail closed; no silent reset; `source remove`/destructive reset explicit confirmation warning lost memory; unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` blocks new mutations until explicit recorded resolution; consent records retained under `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` with operation evidence, no cache GC; ordinary read/verify may atomically quarantine only the specific corrupt blob/metadata it just verified under short resource+state locks with reason record (no bulk cleanup/usage rewrite/confirmation); `pscku repair --cache-maintenance` under exclusive cache maintenance lock+TTY confirmation is the only bulk maintenance action (known owned temp/orphan cleanup, usage recompute, corrupt pscku cache quarantine); `pscku repair` state/journal is idempotent pscku-owned state only; neither touches pacman cache/DB/lock/package files; root helper never deletes `db.lck` (STATE-04/05/09/10/11, INT-09). | `state`, `archive`, `backend` | ST-18 |
+| T-21 | **Concurrent pscku/pacman races, lock bypass/self-deadlock, over-long lock hold, pin/GC race, or deleting `db.lck`.** | OS flock hierarchy: global/state/cache-resource/blob/budget locks short and never across prompt/network/build/pacman child; documented narrow exception per-source refresh lock `locks/source-<id>.lock` may be held across a single source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); per-canonical-`DBPath` transaction gate outer held from prelaunch pin/intent through pacman child exit and post-run reconciliation; build gate held across build; cache/state nest only in short boundary sections; durable pins/leases observed by GC; fail-fast busy; never unlink active locks; never touch `db.lck`; pacman lock/authority final; root never adopts user locks (STATE-06/07, PRIV-08). | `state`, `backend` | ST-19, ST-26 |
+| T-22 | **Preview-to-execution drift** in root/DB/cache/lock/hook identity, repository order, Usage/Architecture, catalog generation, keyring, config, installed set, or helper request; `--root` misuse. | Pin fingerprints/generation/source/verification policy plus full `RootIdentity` (`kind`, `root_path`, `db_path_canonical`, `cache_dir_canonical`, `db_lock_path_canonical`, effective `hook_dirs`, `allows_host_mutation`, and combined `root_fingerprint`) in `context_digest`; revalidate before mutation; any root/cache/DB/db.lck/hook drift or identity change invalidates plan (`planner.plan.stale`) and requires re-resolution; helper resolves root-side against live admin config; `--root` alternate-root preview `allows_host_mutation=false`, unprivileged, never forwarded, never authorizes host mutation; offline stale/missing blocks new plan; no cached verdict authorization (STATE-08/09, INT-04/10, PRIV-06, FS-07). | `backend`, `state`, `aurbuild` | ST-10, ST-20, ST-26 |
+| T-23 | **Package scriptlet/hook root effects, hidden PostTransaction hook, failed post-hook, false hook-security claim, or false success/rollback assumption.** | v1 official-repo installs only; preserve host pacman/admin hook configuration/policy; no `--dbonly`/`--noscriptlet` bypass; no advisory hook-scanner security claim; future local/AUR/external install blocked until root helper loads root-owned hook policy snapshot and independently enforces guarded/strict allow/deny/mask/validation, payload/admin-hook override protections (future only), and PostTransaction same-transaction hooks; completed ops carry `manual_effect_flags` for hooks/scriptlets/`.pacnew`/reboot; verified success only after read-only reconciliation; no automatic retry/rollback or killing active pacman (PKG-02..06, STATE-10). | `backend`, `archive`, `aurbuild` | ST-23, ST-18 |
+| T-24 | **Accidental network access in offline mode, silent stale authorization, or unapproved build/telemetry network.** | Offline disables DNS/socket by construction and is read-only for mutations (`offline.refused`); cached results labeled offline/stale with age/revision; stale/missing blocks new plan; no silent override; build network disconnected by default with effective `aur.build.network=true` rejected `policy.refused` exit 5 before build; network only via `--allow-network` + explicit interactive TTY (stdin+stderr) confirmation/audit; telemetry off/no auto upload (NET-04/05, BUILD-05, LOG-06). | `archive`, `aurbuild`, `state` | ST-06, ST-24 |
+| T-25 | **Other local users read/tamper private files** (config, registry, keyring, cache, state, logs, temp, workspace) via loose mode/umask/symlink/hardlink/shared dir; root audit exposure. | Private `0700` roots/`0600` files created explicitly; owner/mode/type/no-symlink checks; O_NOFOLLOW/O_EXCL; private keyring/staging; no shared writable caches/temps; bounded cleanup; helper audit root-owned `0700`/`0600`; user logs not privileged (STATE-01/02, FS-01/08, LOG-04). | `state`, `archive`, `desktop` | ST-16, ST-19, ST-21 |
+| T-26 | **Helper audit evasion/tampering/log injection** or accept/deny request without fixed audit, or reading user audit/log/config in root. | Fixed root-owned audit sink `/var/log/pscku/helper-audit.jsonl` (dir `0700`/file `0600`), bounded structured encoding, reject control chars, accepted/denied logged with safe fields, fail closed pre-launch if mandatory audit setup/write fails; no secrets/raw env; rate/size bounds; distinguish user `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`; root helper never reads user config/registry/state/logs (PRIV-08, LOG-01..05). | `backend`, `state` | ST-03, ST-04, ST-21 |
+| T-27 | **Unattended/non-TTY mutation, stdio/stdout contamination, `--yes` misuse, unsupported choice overrides, or HoldPkg misuse.** | Mutation requires stdin and stderr TTYs and preserves pacman prompts; the CLI unattended/non-TTY/`--no-input` mutation gate runs before config/planner resolution and always fails `policy.unattended_unsupported` (exit 5) before storage/network/elevation, including held removals; pacman stdout redirected to pscku stderr (never stdout); unrelated fds closed; `--json` stdout carries one final envelope only; `--yes` only skips pscku confirmation on interactive TTY and never pre-answers pacman HoldPkg prompts. Only PROVIDER interactive selection exists; explicit ignored targets, pre-known conflicts, and origin changes fail `policy.refused` with no opt-in/override records. HoldPkg is removal-only and never participates in install/upgrade/dependency resolution; interactive TTY held removal emits warning `planner.hold.target` and proceeds to pacman's preserved HoldPkg prompt (default No) as final; planner/API-level noninteractive held-removal evaluation outside the CLI unattended gate fails closed `policy.holdpkg`/`planner.hold.refused` (exit 5). euid-0 precheck for mutating/build/state-config-writing commands occurs before user config/registry/state/logs/network (PRIV-01/03/04/06, AUTH-04). | `backend`, `state` | ST-03, ST-08, ST-26, ST-27 |
+| T-28 | **External manifest v1 lacking dependency/provides/conflict metadata causes guessed resolution or unverified artifact inference.** | Manifest v1 is identity/artifact-verification only; do not infer dependencies from unverified bytes or mirrors; any resolution/install requiring dependency metadata fails closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); external artifact install remains unavailable `policy.verified_staging_unavailable`; v1 has no metadata-bearing pacman-repo adapter (INT-05/11, PRIV-07). | `archive`, `aurbuild`, `backend` | ST-11, ST-28 |
+| T-29 | **Unsupported `pacman-repo` source accepted, loaded, or fetched in v1.** | v1 source kinds are signed manifest only; any `pacman-repo` source at `source add` or registry load fails closed `policy.source_unsupported` (exit 5) before resolution/network/elevation; future verified adapter requires separate design/tests (INT-05/12, STATE-02, NET-02). | `archive`, `state`, `backend` | ST-11, ST-17, ST-29 |
+| T-30 | **Missing AUR build/check dependency or unauthorized auto-install during build.** | Fixed administrator-provisioned bwrap rootfs must contain build/check deps; unmet deps fail closed planner `planner.build.dependency_unmet` -> CLI `build.failed` (exit 1) with details; v1 never auto-installs AUR build deps or uses `makepkg --syncdeps`/host install; no unsandboxed fallback (BUILD-04/06/07/09). | `aurbuild`, `state` | ST-05, ST-06, ST-30 |
 
 ## 9. Required security tests
 
@@ -739,64 +1203,187 @@ silently) when the required job expects them.
 
 | ID | Requirements / threats | Fixture and method | Required assertion |
 | --- | --- | --- | --- |
-| ST-01 | PRIV-03, T-01 | Table-driven and fuzz tests for the closed helper grammar and all package/target parsers. Include valid names/repo qualifiers/constraints; leading `-`/`.`; bare `-`; paths/URLs; NUL/CR/LF/whitespace/control/Unicode/shell metacharacters; unknown fields/actions/version; empty/oversize tokens; duplicate operands; extra operands for `full-upgrade`. | Valid grammar accepted; every invalid case rejected before spawn with bounded typed error and no truncation acceptance; no panic/unbounded allocation; helper validation rejects even if an unprivileged validator is bypassed. |
-| ST-02 | PRIV-03/04, T-01/02/05 | Fake absolute pacman executable and fake helper environment; capture argv, env, cwd, stdio, inherited FDs for install/remove/full-upgrade. Seed hostile `LD_PRELOAD`, `PATH`, `TMPDIR`, `HOME`, `BASH_ENV`, `SUDO_*`, `PKEXEC_UID`, `SUDO_ASKPASS`, proxy/token variables. | No shell invocation; exact fixed flags/absolute path; `--` before operands; no forbidden flags/paths/config overrides; cwd `/`; minimal allowlisted env; no hostile variables, credentials, or unexpected FDs; missing spawn/pacman fails cleanly. |
-| ST-03 | PRIV-05/06, T-04/26 | Fakebin sudo/doas/pkexec with scripted exit codes (including 126/127/cancel/timeout/missing policy/helper-not-root); run read-only query/preview and mutation requests; check fallback attempts. | Read-only operations make zero elevation calls; canceled/denied/missing helper/auth returns distinct error; no second prompt, no sudo pacman/su/shell fallback, no lock deletion/config change; no success when pacman did not exit 0. |
-| ST-04 | PRIV-08, T-26 | Helper audit sink fixture with failure injection (`EACCES`, `ENOSPC`, unwritable path), hostile target/pacman error text with CR/LF/ANSI, and oversized output; fake pacman success/denial. | Accepted/denied requests logged as bounded structured records; controls escaped; no secrets/raw env; audit write failure before launch prevents pacman spawn; no caller-selected log path accepted. |
-| ST-05 | BUILD-05, T-02/14 | Fake sandbox/builder captures child argv/env; inject `LD_*`, `BASH_ENV`, `MAKEPKG_CONF`, `PACMAN_AUTH`, `SSH_AUTH_SOCK`, `GNUPGHOME`, tokens, proxy variables, caller `HOME`/`TMPDIR`; include canary secrets. | Build env contains only allowlist/fixed private paths; no canary/env/agent/token inherited; no `--syncdeps`/`--install`/bypass flags; separate output/log paths; fake helper sees no secrets in argv/env/files. |
-| ST-06 | BUILD-04/06, T-14/24 | Capability injection tests disabling each required sandbox feature (bwrap missing, userns disabled, seccomp load fail, required namespace option unsupported, rootfs missing/changed, cgroup limits unavailable); inspect default network flag. | Missing required isolation fails closed with actionable typed error; no silent host makepkg/plain chroot/fakeroot fallback; network disconnected by default; backend enum rejects arbitrary executable paths. |
-| ST-07 | BUILD-01/02/03, T-13/15 | Synthetic AUR fixtures: `.SRCINFO` malformed/duplicate/split/arch-suffixed/`SKIP`/weak/local/VCS; fuzz parser. Git tree with symlink/traversal/hooks/submodule; approval changed by one file/commit/delete/rename/symlink edit. | Parser never shells/sources/evaluates; risky metadata surfaced; malformed rejected; Git argv safe and config/hooks isolated; materialization escapes rejected; any approved tree change invalidates approval and blocks build. |
-| ST-08 | AUTH-01..05, T-03/18 | Fakebin `zenity`/`sudo -A`/`pkexec`/TTY using canary password bytes; emit valid single-line, empty, multiline, NUL/control, oversized, cancel/timeout codes; fake helper logs argv/env/files/errors/notifications. | Canary appears only in the test's password pipe/sink, never argv/env/files/logs/notifications/errors; malformed/empty/oversized fails closed; cancel/deny distinct; no fallback/retry; no `sudo -S`; zeroing invoked best-effort where practical. |
-| ST-09 | AUTH-02/06/07, T-02/17 | Fakebin-only desktop matrix with minimal env; PATH contains only test dir; missing/non-executable helpers; X11/Wayland hints conflicting; notification text contains CR/LF/ANSI/markup/oversize; injected incompatible askpass paths. | Only fixed trusted fake paths invoked; session detection spawns nothing; GUI env allowlist excludes loader/credential/sudo variables; untrusted text sanitized; notification failure/timeout non-fatal; no PATH/SUDO_ASKPASS hijack. |
-| ST-10 | INT-01/03, T-05/06/22 | Fake pacman/runner and fake verifier fixtures for required/optional/unsigned/invalid/unknown/expired/revoked/disabled keys and policy lookup errors; mutate config/keyring between preview and execute. | No `SigLevel`/keyring/config/path override passed; signature failure surfaces original error and stops; unsigned optional never labeled verified; no auto key fetch/trust; stale verdict invalidated and plan requires revalidation. |
-| ST-11 | INT-05/06, NET-01..04, T-06/07/08/15/16 | Checked-in tiny test keys/manifests/artifacts; invalid signatures/bytes; duplicate keys/BOM/unknown fields/trailing data; traversal filenames/URLs/encoded separators; rollback/equivocation; SSRF IP/DNS-rebinding/redirect/TLS failure fixtures; exactly sized/corrupt/overlong bodies. | Only exact signed raw bytes accepted; schema all-or-nothing; revision downgrade/equivocation reject; exact SHA-256+size required; invalid URLs/origins/SSRF/redirects/TLS fail before commit; failed downloads leave no cache/state entry. |
-| ST-12 | INT-08/09, T-05/08 | Pre-seeded cache with correct, one-byte-changed, truncated, wrong-size, and corrupt-metadata blobs; fake installer/privileged verifier seam. | Cache hit re-verifies digest/size/signature; corrupt entry quarantined/removed and never passed on; unprivileged hash does not authorize root install path; user cache path refused by v1 helper. |
+| ST-01 | PRIV-03, T-01 | Table-driven and fuzz tests for the closed helper grammar and all package/target parsers. Include valid names/repo qualifiers/constraints; exact action mappings install/remove/full-upgrade; caller `--noconfirm`; raw flags; leading `-`/`.`; bare `-`; paths/URLs/`-U`; config/root/dbpath/keyring/hook overrides; NUL/CR/LF/whitespace/control/Unicode/shell metacharacters; unknown fields/actions/version; empty/oversize tokens; duplicate operands; extra operands for `full-upgrade`. | Valid grammar accepted with exact fixed pacman argv; every invalid case rejected before spawn with bounded typed error and no truncation acceptance; no panic/unbounded allocation; helper rejects even if unprivileged validator bypassed; `full-upgrade` has no operands. |
+| ST-02 | PRIV-03/04/07, T-01/02/05 | Fake absolute pacman executable and fake helper at fixed path/environment; capture argv, env, cwd, stdio, inherited FDs for exact install/remove/full-upgrade actions. Seed hostile `LD_PRELOAD`, `PATH`, `TMPDIR`, `HOME`, `BASH_ENV`, `SUDO_*`, `PKEXEC_UID`, `SUDO_ASKPASS`, `ASKPASS`, `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, proxy/token variables and local `-U`/path/URL attempts; provide TTY fds and extra unrelated caller fds. | No shell; exact fixed action flags/absolute path; `--` before operands; no forbidden flags/paths/config/root/dbpath/keyring/hook overrides or caller `--noconfirm`; cwd `/`; minimal allowlisted env; no hostile variables/credentials/unexpected FDs (unrelated fds closed); local paths/URLs/`-U` rejected; missing spawn/pacman fails cleanly; interactive mutation passes stdin+stderr terminals, redirects pacman stdout to pscku stderr (never stdout), and `--json` stdout only final envelope. |
+| ST-03 | PRIV-01/03/05/06/07, T-04/05/26/27 | Fake admin elevation path/helper and fake fixed system elevator with scripted exit codes (including 126/127/cancel/timeout/missing policy/helper-not-root); run read-only queries/previews, interactive-TTY mutations, non-TTY/`--no-input` attempts (including held removals), AUR/external/local artifact plans; check fallback attempts/helper path overrides; run euid-0 mutating/build/state-config-writing commands with user config/registry/state/logs/network traps; held-removal TTY/planner-level noninteractive fixtures. | Read-only zero elevation; euid-0 mutating/build/state/config-writing commands (including `repair` and `source add/remove/enable/disable`) fail before reading/loading user config/registry/state/logs or network with zero side effects; CLI non-TTY/unattended/`--no-input` mutation gate runs before config/planner resolution and returns `policy.unattended_unsupported` (exit 5) before storage/network/elevation, including held removals (never `policy.holdpkg` at CLI gate); interactive mutation preserves TTY/pacman prompts; `--yes` only skips pscku confirmation and cannot pre-answer HoldPkg; interactive TTY held removal emits warning `planner.hold.target` and proceeds to pacman's preserved HoldPkg prompt; planner/API-level noninteractive held-removal evaluation outside the CLI gate fails `policy.holdpkg`/`planner.hold.refused` (exit 5) before elevation; canceled/denied/missing helper/auth distinct error; no second prompt, no direct sudo pacman/su/shell/askpass/GUI/PATH helper fallback, no lock deletion/config/helper path change; local/AUR/external artifact plans fail `policy.verified_staging_unavailable` before consent/elevation. |
+| ST-04 | PRIV-08, T-18/26 | Fixed helper audit sink `/var/log/pscku/helper-audit.jsonl` fixture with failure injection (`EACCES`, `ENOSPC`, wrong owner/mode, unwritable path), hostile target/pacman error text with CR/LF/ANSI, oversized output; fake pacman success/denial; separate user audit log. | Accepted/denied requests logged only to fixed root-owned `0700` dir/`0600` file as bounded structured records; controls escaped; no secrets/raw env; audit setup/write failure before launch prevents pacman spawn; no caller-selected log path; user `pscku-audit.log` distinct and never used by helper. |
+| ST-05 | BUILD-05/07/09, T-02/14/30 | Fake fixed bwrap/sandbox/builder captures child argv/env; inject `LD_*`, `BASH_ENV`, `MAKEPKG_CONF`, `PACMAN_AUTH`, `SSH_AUTH_SOCK`, `GNUPGHOME`, tokens, proxy variables, caller `HOME`/`TMPDIR`; include canary secrets; attempt `--install`/`--syncdeps`, effective `aur.build.install_after_build=true`, auto-installing build deps. | Build env contains only allowlist/fixed private paths; no canary/env/agent/token inherited; no `makepkg --syncdeps`/`--install`/bypass execution; effective `aur.build.install_after_build=true` rejected `policy.install_after_build_unsupported` exit 5 before build (recognized key, not unknown-key/config error); auto-install/AUR build-dep install cannot occur; separate output/log paths; fake helper sees no secrets in argv/env/files. |
+| ST-06 | BUILD-04/05/06/09, T-14/24/30 | Capability injection tests disabling each required fixed-bwrap sandbox feature (`bwrap` missing, userns disabled, seccomp load fail, required namespace option unsupported, rootfs missing/changed/missing build deps, cgroup limits unavailable); inspect default network flag; configure schema-valid `aur.build.backend` values `nspawn`/`podman`, invalid backend enum/type, `aur.build.network=true`, and `--allow-network` without stdin+stderr TTY approval; attempt arbitrary backend/path config. | Missing required sandbox isolation/rootfs fails closed (`sandbox.unavailable`, exit 3); schema-valid non-bwrap `aur.build.backend` values `nspawn`/`podman` are recognized but fail `sandbox.unavailable` exit 3 before build; invalid backend enum/type/unknown key fails config error exit 3 (`config.enum`/`config.type`/`unknown_key`); unmet build/check deps fail planner `planner.build.dependency_unmet` -> CLI `build.failed` exit 1 with details; no unsandboxed/host makepkg/plain chroot/fakeroot/external/auto-install fallback; effective `aur.build.network=true` rejected `policy.refused` exit 5 before build; network disconnected by default and `--allow-network` requires explicit per-invocation interactive TTY (stdin+stderr) confirmation/audit; config rejects arbitrary paths and cannot silently enable unsandboxed build. |
+| ST-07 | BUILD-01/02/03, T-13/15 | Synthetic AUR fixtures: `.SRCINFO` malformed/duplicate/split/arch-suffixed/`SKIP`/weak/local/VCS; fuzz parser. Git tree with symlink/traversal/hooks/submodule; approval fixture `files[{path,mode,sha256}]` with modes `100644|100755`; change one file/content/commit/delete/rename/symlink/mode (`100644`<->`100755`), missing required approval, explicitly queried missing record, existing mismatched record. | Parser never shells/sources/evaluates; risky metadata surfaced; malformed rejected; Git argv safe and config/hooks isolated; materialization escapes rejected; approval schema requires path/mode/sha256 with exact mode values; any mode/content/file/commit/rename/delete/link change invalidates approval and blocks build; error mapping is exact (missing required -> `review.required` exit 5; queried missing record -> `review.not_found` exit 4; existing mismatched/invalid -> `verification.failed` exit 5 with `planner.review.invalid_approval`); build does not authorize installation and any future AUR install remains blocked until prerequisites. |
+| ST-08 | AUTH-01..05, T-03/17/18/27 | V1 no-askpass/no-GUI matrix: inject `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, inherited `SUDO_ASKPASS`/`ASKPASS`, arbitrary askpass/helper path/env, fakebin `zenity`/`kdialog`/`sudo -S`/`sudo -A`/`pkexec`/TTY with canary password bytes; fake helper/elevation logs argv/env/files/errors/stdout/stderr. | pscku never invokes GUI password/askpass/zenity/kdialog/sudo -S/sudo -A, desktop notifications, or PATH/configured helper; authentication only through admin-configured fixed system elevator launching fixed `/usr/lib/pscku/pscku-helper`; canary never in pscku argv/env/files/logs/notifications/errors; non-TTY/`--no-input` mutations fail `policy.unattended_unsupported`; interactive stdio mapping (pacman output to stderr, never stdout) and `--json` envelope-only stdout preserved; cancel/deny distinct; no fallback/retry; no helper/elevation/desktop config keys accepted. |
+| ST-09 | AUTH-02/06/07, T-02/17 | V1 CLI desktop-dormancy matrix with minimal env; PATH contains only test dir/fake `notify-send`/`zenity`/`kdialog`; conflicting X11/Wayland hints; injected `SUDO_ASKPASS`/`ASKPASS`/`PSCKU_DESKTOP_OVERRIDE`/`PSCKU_ELEVATE`/askpass paths; if later explicitly enabled, future notification fixtures with CR/LF/ANSI/markup/oversize and failure/timeout. | v1 CLI emits no desktop notifications and spawns no notify-send/zenity/kdialog/askpass/elevation/session helper; no PATH/SUDO_ASKPASS hijack; if future contract explicitly enabled, only fixed trusted notification path invoked with allowlisted env excluding loader/credential/sudo/elevation/askpass/override variables, untrusted text sanitized, non-fatal failure. |
+| ST-10 | INT-01/03, T-05/06/22 | Fake pacman/runner and fake verifier fixtures for required/optional/unsigned/invalid/unknown/expired/revoked/disabled keys and policy lookup errors; mutate config/keyring/root/DBPath/CacheDir/db.lck/hook_dirs/root_fingerprint/installed set between preview and execute. | No `SigLevel`/keyring/config/path/root override passed; official verification remains pacman; signature failure surfaces original error and stops; official optional unsigned never labeled verified; external unsigned/no-fingerprint rejected; no auto key fetch/trust; stale verdict or any root/cache/DB/lock/hook/`RootIdentity`/`root_fingerprint`/policy change invalidates plan and requires revalidation. |
+| ST-11 | INT-05/06/07/11/12, NET-01..04, T-06/07/08/15/16/28/29 | Checked-in tiny test keys/manifests/artifacts and `pscku.sources.v1` registry fixtures; invalid signatures/bytes; duplicate keys/BOM/unknown fields/trailing data; traversal filenames/URLs/encoded separators; rollback/equivocation; unsigned/no-fingerprint sources; `pacman-repo` kind at add/load; `--key-file` import; fake `/usr/bin/gpg` recording argv/env/status/expiry/revocation/unknown-key; manifest lacking dependency metadata; SSRF/DNS-rebinding/redirect/TLS/corrupt body fixtures. | Registry strict `0600`/`0700` owner/no-symlink, fields validated, unsigned/no-fingerprint rejected, any `pacman-repo` rejected `policy.source_unsupported` exit 5 before network; only exact signed raw bytes accepted via fixed gpg with sanitized env/private homedir under state/v1 (`$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, `0700`/`0600`/no-symlink)/strict `--status-fd` and explicit fingerprint keyring; unknown/expired/revoked/disabled/gpg-config/agent env fail closed; schema all-or-nothing; revision downgrade/equivocation reject; exact SHA-256+size required; SSRF/redirect/TLS fail before commit; dependency-requiring resolution fails closed `policy.metadata_unavailable`; `--key-file` imports only bounded public key material into the state/v1 keyring path without network. |
+| ST-12 | INT-09/10, T-05/08 | Pre-seeded cache with correct, one-byte-changed, truncated, wrong-size, and corrupt-metadata blobs; fake installer/privileged verifier seam. | Cache hit re-verifies digest/size/signature; corrupt entry quarantined/removed and never passed on; unprivileged hash does not authorize root install path; user cache path refused by v1 helper; external/local/AUR artifact install fails `policy.verified_staging_unavailable`. |
 | ST-13 | FS-01..06/09, T-09/10/12 | Synthetic tar/zip/gzip fixtures with `../`, absolute, encoded separators, backslashes, `.`/`..`, duplicates/collisions, symlink/hardlink escapes, devices/FIFOs/sockets, bombs, oversized/deep names; extract into fresh temp tree. | Every malicious archive rejected with no partial publication; no entry written outside staging; valid regular reviewed entries extract safely; no mount/symlink following for hostile archive; cleanup contains no escaped artifacts. |
 | ST-14 | FS-04/05/07, T-10/12 | Archive entries with setuid/setgid/sticky, owner UID/GID, xattrs/ACLs/capabilities, unexpected links, bind mount/mount crossing fixtures; verify post-walk. | Special bits/owner/xattrs/caps never applied; disallowed types/links/mounts rejected; allowed reviewed hardlink only to already-extracted regular file; observed nlink/type/device verified; failure removes/quarantines only owned tree. |
 | ST-15 | FS-03/07/10, T-05/10/11 | Deterministic race hooks at syscall boundaries swap a parent directory to symlink, replace regular file with symlink/FIFO, or mount a bind point between validation/use; `-race` where relevant. | No write/verify follows swapped symlink or crosses mount; fd-based identity checks reject mismatch; no `chmod`/`chown`/`RemoveAll` on raced path; boundary fails closed without escaping staging. |
-| ST-16 | STATE-01, FS-01/08, T-11/25 | Run with umask `0022`, pre-create temp names/symlinks/hardlinks, world/group-writable roots, wrong owner, concurrent temp creation; assert modes via stat. | Private dirs `0700`, files `0600`; temp creation with `O_EXCL` and `O_NOFOLLOW` fails on squatting; insecure roots refused; no shared/predictable temp; cleanup preserves containment. |
-| ST-17 | STATE-02/03, T-15/19 | Config fixtures: duplicate keys/escaped duplicates, BOM/invalid UTF-8, null/wrong types, unknown/security-weakening keys, oversized/deep, cycles/duplicates/includes, relative/URI include, wrong owner/mode, symlink target, cwd-only config; valid profiles/includes. | Strict decoder rejects every invalid document and entire effective config before side effects; no cwd auto-load; symlink target ownership/mode checked; includes bounded/deterministic; frozen config cannot change mid-run; no secret/ordered-exec fields accepted. |
-| ST-18 | STATE-04/05/09/10, T-08/20 | Fault-inject `EIO`/`ENOSPC` at temp write, fsync, rename, parent dir fsync, and state commit; simulate crash at each point and corrupt state/cache metadata; restart recovery under lock. | No partial entry/state visible; old valid state remains; blob-first/state-last ordering holds; fsync/rename error fails commit; corrupt cache quarantined; corrupt durable state fails closed without resetting approvals/revisions. |
-| ST-19 | STATE-06/07, T-20/21/23 | Instrumented lock registry + fake blocking pacman/prompt/network/build; concurrent processes for cache/state/refresh/build; timeout injection and SIGKILL; monitor pacman `db.lck` path sentinel. | Lock order fixed/no deadlock; no cache/state/transaction lock held across prompts/network/build/pacman; timeout returns typed busy; process crash releases flock; pacman sentinel never created/modified/deleted by pscku. |
-| ST-20 | STATE-08, INT-04, T-07/22 | Change sync DB digest/config order/Usage/Architecture/keyring/installed set between plan pin and execution; fake helper/pacman with catalog generation fixtures. | Pinned plan invalidated/re-resolved on any fingerprint change; stale snapshot cannot authorize new mutation; changed generation is surfaced; root-side helper resolves against current live config. |
-| ST-21 | LOG-01..08, T-03/17/18/25/26 | Canary secrets/tokens/JWT/auth headers/URL userinfo/query/home paths/usernames/hostnames/emails/child output/search text through every logger/error/diagnostic/notification/display path; CRLF/ANSI/huge fields; umask `0022`; rotation/ENOSPC. | No canary/secret/private search text appears in any sink/preview; logs valid bounded JSONL; controls escaped; paths symbolically redacted; dirs `0700`/files `0600`; rotation bounded and concurrency-safe; logging failure does not leak or break non-critical operation. |
-| ST-22 | FS-09, STATE-01, T-07/11 | Malicious source IDs/package names/manifest filenames/`%FILENAME%` metadata with traversal, symlink pre-seeding, hardlinks, wrong file types; concurrent replacement of cache blob path. | Cache/state path never derived from unsafe metadata; containment opens reject symlink/wrong type; only digest/label paths used; replaced blob re-verified and rejected; no path escape/overwrite. |
-| ST-23 | PKG-02..04, BUILD-01, T-13/23 | Synthetic package archive containing `.install`, `.hook` payload under hook dirs, systemd units, and changed hook content; fake hook scanner and simulated post-hook failure; try hook-bypass flags in helper/config. | Payload inspection finds hooks/scripts without executing/extracting to host; unreviewed AUR/external hook blocks according to policy; hook/change invalidates approval; `--dbonly`/`--noscriptlet` not accepted; post-hook failure/uncertainty reported honestly and no rollback claimed. |
-| ST-24 | NET-05/06, BUILD-05, T-24 | Injected transport that fails test on any DNS/socket attempt; run offline queries/cache refresh/telemetry paths and network-enabled/unavailable build fixture. | Offline mode performs zero DNS/socket calls and returns explicit stale/missing results; default build uses network-disconnected flags; telemetry remains disabled/absent; failed network transfer does not commit cache/state. |
-| ST-25 | PRIV/BUILD/LOG static guardrails, T-01/02/03 | Architecture/import/build guard scanning implementation for `sh -c`/shell execution, `syscall.Setuid`/setuid bits, forbidden helper imports, raw pacman flag exposure, and logging of secret-named attrs; fuzz all parsers with bounded corpus. | Build fails on forbidden patterns/setuid artifact/helper importing untrusted modules; helper dependency surface is minimal; fuzz targets show no panic/unbounded allocation/hang on bounded inputs. |
-| ST-26 | PRIV-01/02/05/08, T-04/21 | Run CLI with euid 0 simulated/in guarded harness; verify read-only unprivileged paths; inspect packaged helper mode and policy examples in disposable test only. | Mutating/build root orchestration refused; read-only works unprivileged without helper; helper binary is non-setuid root-owned with fixed path; policy examples avoid wildcard/`NOPASSWD`/`yes`/`keepenv` and are not auto-installed. |
+| ST-16 | STATE-01/02, FS-01/08, T-11/25 | Run with umask `0022`, pre-create temp names/symlinks/hardlinks, world/group-writable roots, wrong owner, registry/keyring symlinks/wrong modes/locations, concurrent temp creation; assert modes via stat. | Private dirs `0700`, files `0600`; registry `0600`/`0700` no-symlink/owner-only; keyring exists only under `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` with `0700` dirs/`0600` files/no symlinks; temp creation with `O_EXCL` and `O_NOFOLLOW` fails on squatting; insecure roots refused; no shared/predictable temp; cleanup preserves containment. |
+| ST-17 | STATE-02/03, T-15/19/29 | Config fixtures: duplicate keys/escaped duplicates, BOM/invalid UTF-8, null/wrong types, unknown/security-weakening/elevation/desktop keys, oversized/deep, cycles/duplicates/includes, relative/URI include, wrong owner/mode, symlink target, cwd-only config; valid profiles/includes; recognized `aur.build.backend` schema enum values `bwrap|nspawn|podman` plus invalid enum/type/unknown key, `aur.build.network` (false vs true), `aur.build.install_after_build` (false vs true); precedence system base + user/profile overrides for sources.order/network/UI; registry fixtures including `kind=manifest` and `kind=pacman-repo`. | Strict decoder rejects every invalid document and entire effective config before side effects; no cwd auto-load; symlink/owner/mode checked; includes bounded/deterministic; frozen config cannot change mid-run; permitted user/profile overrides apply; no secret/ordered-exec/elevation/desktop/helper/unsandboxed fields accepted; invalid backend enum/type/unknown key fails config errors `config.enum`/`config.type`/`unknown_key` exit 3; schema-valid `aur.build.backend` `nspawn`/`podman` recognized but unsupported v1 -> `sandbox.unavailable` exit 3 before build; `network=true` -> `policy.refused` exit 5; `install_after_build=true` -> `policy.install_after_build_unsupported` exit 5; `pacman-repo` fails `policy.source_unsupported` exit 5 at add/load before resolution/network. |
+| ST-18 | STATE-04/05/09/10/11, T-08/20 | Fault-inject `EIO`/`ENOSPC` at temp write, fsync, rename, parent dir fsync, and state commit; simulate crash at each point and corrupt state/cache metadata; restart recovery under lock; simulate `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` with new mutation request; simulate `source remove`/destructive reset; exercise ordinary read/verify of corrupt blob/metadata under short resource+state locks and invoke `pscku repair` / `pscku repair --cache-maintenance` with/without TTY confirmation and with competing cache lock; verify consent records `AUR_BUILD_NETWORK|CONFIRM_MUTATION|SOURCE_REMOVE`. | No partial entry/state visible; old valid state remains; blob-first/state-last ordering holds; fsync/rename error fails commit; corrupt cache quarantined; corrupt durable state fails closed without resetting approvals/revisions/source memory; unresolved operation blocks new mutations until explicit recorded resolution; `source remove`/reset requires destructive confirmation warning lost rollback memory and writes SOURCE_REMOVE consent; consent records live at `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` (`0700`/`0600`/no symlinks), retained with operation evidence, never cache-GC'd, deleted only by explicit documented rules; ordinary read/verify atomically quarantines only that specific corrupt blob/metadata under short resource+state locks with reason record (no bulk cleanup/usage rewrite/confirmation); `pscku repair --cache-maintenance` requires exclusive cache maintenance lock+TTY confirmation and is the only bulk action (owned temp/orphan cleanup, usage recompute, corrupt pscku cache quarantine); `pscku repair` state/journal remains idempotent pscku-owned state only; neither repair path touches pacman cache/DB/locks/package files or deletes `db.lck`. |
+| ST-19 | STATE-06/07, T-20/21/23 | Instrumented lock registry + fake blocking pacman/prompt/network/build with long-lived transaction; concurrent processes for cache/state/source-refresh/build/GC; timeout injection and SIGKILL; observe pins/leases/GC; monitor pacman `db.lck` path sentinel. | Lock order fixed/no deadlock; global/state/cache-resource/blob/budget locks are short and never held across prompts/network/builds/pacman child; per-source refresh lock `locks/source-<id>.lock` may be held only across one source refresh fetch/verify/commit and never across prompts/builds/pacman/transaction gates; per-canonical-DBPath transaction gate is outer held from prelaunch pin/intent through child exit and short post-run reconciliation; build gate held across build; cache/state nest only in short boundary sections; durable pins/leases prevent GC eviction across child lifetime; crash releases flock; active locks never unlinked; pacman sentinel never created/modified/deleted/flocked by pscku. |
+| ST-20 | STATE-08, INT-04/10, T-07/22 | Change sync DB digest/config order/Usage/Architecture/keyring/installed set and every `RootIdentity` field (`kind`, `root_path`, `db_path_canonical`, `cache_dir_canonical`, `db_lock_path_canonical`, effective `hook_dirs`, `allows_host_mutation`, `root_fingerprint`) between plan pin and execution; `--root` preview then real install; offline stale/missing metadata/artifact; fake helper/pacman with catalog generation fixtures. | Pinned plan invalidated/re-resolved on any fingerprint or root/cache/DB/db.lck/hook/`context_digest` change; `RootIdentity` full fields and `root_fingerprint` included; `--root` preview has `allows_host_mutation=false`, never forwarded to helper, stays unprivileged, and cannot authorize host mutation; real `--root` mutation fails `policy.root_override_denied` (exit 5); offline/stale/missing blocks new plan with age/revision labels; changed generation surfaced; root-side helper resolves against current live admin config. |
+| ST-21 | LOG-01..08, T-03/17/18/25/26 | Canary secrets/tokens/JWT/auth headers/URL userinfo/query/home paths/usernames/hostnames/emails/child output/search text through every logger/error/diagnostic/display/helper-audit path; CRLF/ANSI/huge fields; umask `0022`; rotation/ENOSPC; inspect `/var/log/pscku/helper-audit.jsonl` vs user audit; validate diagnostic JSON fields/enums. | No canary/secret/private search text appears in any sink/preview/read-only-root path; user logs valid bounded JSONL under `$XDG_STATE_HOME/pscku/logs/`; helper audit only fixed root-owned `0700` dir/`0600` file; controls escaped; paths symbolically redacted; diagnostics use lowercase `severity/code/stage/message/subject/details/hint/retryable` shape with no `schema`/uppercase fields; rotation bounded/concurrency-safe; logging failure does not leak or break non-critical operation; user logs not treated as root-trusted. |
+| ST-22 | FS-09, STATE-01, T-07/11 | Malicious source IDs/package names/manifest filenames/`%FILENAME%` metadata with traversal, symlink pre-seeding, hardlinks, wrong file types; concurrent replacement of cache blob path; registry/keyring paths including `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`. | Cache/state/registry/keyring paths never derived from unsafe metadata; containment opens reject symlink/wrong type; only digest/label/validated-id paths used; replaced blob re-verified and rejected; no path escape/overwrite; registry/keyring stay private under exact allowed roots. |
+| ST-23 | PKG-02..06, BUILD-01/07, T-23 | Synthetic package archive containing `.install`, `.hook` payload under hook dirs, systemd units, and changed hook content; fake hook scanner; simulated post-hook failure; attempt to enable future local/AUR/external install or hook bypass flags; completed-operation output. | v1 official-only installs preserve host pacman/admin hook config and make no advisory hook-security claim; advisory hook scanner is never treated as security control/install authorization; payload/admin-hook override protection is future enablement prerequisite only; future local/AUR/external install is blocked `policy.verified_staging_unavailable` until root helper enforces root-owned hook-policy snapshot (guarded/strict allow/deny/mask/validation + PostTransaction same-transaction hooks); mode/content/file/hook change invalidates approval (`review.required` exit 5 for missing required approval; `review.not_found` exit 4 for explicitly queried missing record; `verification.failed` exit 5 with `planner.review.invalid_approval` for existing mismatch); `--dbonly`/`--noscriptlet` not accepted; `manual_effect_flags` include hooks/scriptlets/`.pacnew`/reboot; success only after reconciliation; no rollback claimed. |
+| ST-24 | NET-05/06, BUILD-05, T-24 | Injected transport that fails test on any DNS/socket attempt; run offline queries/cache refresh/telemetry paths, offline mutation attempts, stale/missing cache plans, network-enabled/unavailable build fixture, effective `aur.build.network=true`. | Offline mode performs zero DNS/socket calls; offline mutations fail `offline.refused` (exit 3); cached results labeled offline/stale with age/revision; stale/missing blocks new plan with no silent override; default build network disconnected and effective `aur.build.network=true` rejected `policy.refused` exit 5 before build; per-build network only via `--allow-network` + explicit per-invocation interactive TTY (stdin+stderr) confirmation/audit; telemetry disabled/absent; failed transfer commits no cache/state. |
+| ST-25 | PRIV/BUILD/LOG/INT static guardrails, T-01/02/03/06/29 | Architecture/import/build guard scanning implementation for `sh -c`/shell execution, `syscall.Setuid`/setuid bits, forbidden helper imports, user-config/registry reads in helper, raw pacman flag/`--noconfirm` exposure, askpass/zenity/kdialog/sudo -S/PSCKU_ELEVATE/PSCKU_DESKTOP_OVERRIDE handling, cgo/GPGME/external-keyring paths, notification surface absence, `pacman-repo` acceptance, and logging of secret-named attrs; fuzz all parsers with bounded corpus. | Build fails on forbidden patterns/setuid artifact/helper importing untrusted modules/user-config reads; helper dependency surface is minimal; external verification uses only fixed `/usr/bin/gpg` sanitized path contract; no v1 desktop notification/pacman-repo acceptance paths; fuzz targets show no panic/unbounded allocation/hang on bounded inputs. |
+| ST-26 | PRIV-01/02/05/08, T-04/21/22/27 | Run CLI with euid 0 simulated/in guarded harness for mutating/build/state-config-writing/read-only commands with root-owned vs user-owned paths; verify read-only unprivileged paths; inspect packaged helper mode/path/audit sink and policy examples in disposable test only; attempt helper path/elevation/desktop overrides. | euid-0 mutating/build/state/config-writing commands (including `repair` and `source add/remove/enable/disable`) fail `policy.root_execution_denied` before reading/loading user config/registry/state/logs or network with zero side effects; root read-only allowed only for root-owned paths or refused and never reads/writes user config/registry/state/cache/logs; read-only works unprivileged without helper; helper binary `/usr/lib/pscku/pscku-helper` non-setuid root-owned `0755`; audit sink `/var/log/pscku/helper-audit.jsonl` root-owned `0700`/`0600`; policy examples avoid wildcard/`NOPASSWD`/`yes`/`keepenv`/direct pacman and are not auto-installed; no override accepted. |
+| ST-27 | PRIV-03/04/06, AUTH-04, T-27 | Fake TTY/non-TTY stdio combinations (stdin/stdout/stderr independent) with/without `--yes`/`--no-input`/`--json` for mutations and dry-runs; fake system elevator; provider ambiguity vs ignored-explicit/conflict/origin fixtures; HoldPkg install/upgrade/dependency vs interactive TTY removal vs CLI non-TTY held removal vs planner-level noninteractive held-removal evaluation; check exit/status, fds, spawns, warnings/flags, and override-record absence. | Dry-run/read-only work non-interactively without elevation; mutations require stdin+stderr TTYs and preserve pacman prompts; pacman stdout is on pscku stderr, never stdout; `--json` stdout has only final envelope; unrelated fds closed; CLI non-TTY/unattended/`--no-input` gate runs before config/planner resolution and fails `policy.unattended_unsupported` (exit 5) before storage/network/elevation even with `--yes`, including held removals (not `policy.holdpkg`); `--yes` only skips pscku confirmation on interactive TTY; only PROVIDER interactive selection exists; explicit ignored targets/pre-known conflicts/origin changes fail `policy.refused` without override records; HoldPkg never affects install/upgrade/dependency resolution; interactive TTY held removal emits warning `planner.hold.target` and proceeds to pacman's preserved HoldPkg prompt (default No, final; `--yes` cannot pre-answer); planner/API-level noninteractive held-removal evaluation outside the CLI unattended gate fails `policy.holdpkg`/`planner.hold.refused` (exit 5) before elevation; no sleeps/stdin reads/fallback. |
+| ST-28 | INT-05/11, T-28 | External manifest fixtures with valid signature but no dependency/provides/conflicts metadata; resolution requiring dependency closure; attempt external install; attempt to use a metadata-bearing source in v1. | Dependency-requiring external manifest resolution fails closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5) with no inferred dependencies; only future verified adapter/new schema metadata may satisfy and no `pacman-repo` adapter exists in v1; external artifact install fails `policy.verified_staging_unavailable` before consent/elevation; no unverified artifact/mirror inference. |
+| ST-29 | INT-05/12, STATE-02, NET-02, T-29 | Registry/add fixtures with `kind=pacman-repo` remote/local; source list/load/search/info/dry-run/install attempts; instrumented transport/DNS to detect any network attempt. | `pacman-repo` rejected `policy.source_unsupported` (exit 5) at `source add` and registry load before resolution, network, or elevation; no fetch/DNS/socket attempt; message identifies unsupported source kind without echoing secrets; manifest sources still work. |
+| ST-30 | BUILD-04/06/09, T-30 | Fixed bwrap rootfs fixture missing a declared build_depends or check_depends; fake makepkg/package-install probe; attempt auto-install/syncdeps/host dependency installation; verify-plan mapping fixture. | Unmet AUR build/check dependency fails closed `build.failed` exit 1 with details `planner.build.dependency_unmet`; no auto-install/`--syncdeps`/host package mutation; fixed rootfs with dependencies succeeds; no unsandboxed fallback; planner error mapping matches canonical `build.failed` 1. |
 
 ## 10. Open decisions and limitations
 
 - **No implementation or verification.** These requirements have not been tested
-  against code. Exact Go package layout, helper protocol encoding/path, audit sink,
-  and policy snippets remain implementation decisions constrained by the
-  requirements above.
-- **Toolchain baseline.** `go.mod` currently declares Go 1.23 and stdlib-only v1.
-  Safe filesystem containment must use an internal fd-relative layer or a reviewed
-  module/toolchain bump; `os.Root` alone is not a complete containment answer.
-- **Local/AUR/external installation.** v1 supports reviewed official-repository
-  transactions through the fixed helper, while local package-file installation
-  from AUR/external artifacts is deferred pending a root-owned staging and root-
-  side verification design. This is a functional limitation, not a security gap to
-  work around with `sudo pacman -U`.
+  against code. The helper path `/usr/lib/pscku/pscku-helper`, closed action
+  grammar, audit sink `/var/log/pscku/helper-audit.jsonl`, and audit modes are
+  fixed by this v1 boundary; exact Go package layout, helper wire encoding, and
+  administrator policy examples remain implementation decisions constrained by
+  the requirements above.
+- **Toolchain baseline.** `go.mod` currently declares Go 1.23 and stdlib-only/no-
+  cgo v1. Safe filesystem containment must use an internal fd-relative layer or a
+  reviewed module/toolchain bump; `os.Root` alone is not a complete containment
+  answer. External manifest verification must remain compatible with the
+  stdlib-only/no-cgo baseline via fixed `/usr/bin/gpg` with sanitized env, private
+  homedir, explicit keyring/fingerprints, and strict `--status-fd` parsing; do
+  not introduce GPGME/cgo for v1.
+- **External keyring details.** The keyring location is fixed at
+  `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` directories, `0600` files, no
+  symlinks; private GPG homedir under `$XDG_STATE_HOME/pscku/v1/`) with explicit
+  `--key-file` import only and matching full fingerprints. Remaining keyring
+  file-format and import UX details are implementation choices constrained by
+  no-network/no-user-gpg-config/fail-closed verification; the CLI writer must use
+  the same fixed path.
+- **External source kinds.** v1 accepts signed manifest sources only. Any
+  `pacman-repo` source at add/load fails closed `policy.source_unsupported`
+  (exit 5) before resolution/network; a future verified adapter requires separate
+  design/tests before this restriction changes.
+- **Local/AUR/external installation.** v1 supports only official-repository
+  transactions through the fixed helper; local/AUR/external artifact
+  installation is deferred and fails closed
+  `policy.verified_staging_unavailable`. Future enablement requires root-owned
+  staging, root-side byte/signature verification, root-helper enforcement of a
+  root-owned hook policy snapshot (guarded/strict allow/deny/mask/validation and
+  PostTransaction same-transaction hooks), and a separate privilege review. This
+  is a functional limitation, not a security gap to work around with
+  `sudo pacman -U`.
+- **External manifest metadata gap.** Manifest v1 has no dependency/provides/
+  conflicts metadata; resolution/installs requiring it fail closed
+  (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`,
+  exit 5). Do not infer it from unverified bytes; v1 has no `pacman-repo`
+  adapter.
 - **Delegated verification.** Official signature/keyring enforcement is delegated
-  to pacman. Any future independent verifier must reproduce pacman's policy and
-  keyring semantics or be used only as non-authoritative diagnostics.
-- **Sandbox availability.** Strong build isolation depends on host kernel support
-  (unprivileged user namespaces, namespaces, seccomp, cgroup delegation) and
-  administrator-provisioned rootfs templates/external backends. When unavailable,
-  untrusted builds fail closed rather than using host makepkg or plain chroot.
-- **Hooks and root content remain root-equivalent.** Hook policy and review
-  reduce surprises; installed package scripts/executables and hooks can still
-  modify the system. Post-hook effects and rollback are not guaranteed.
-- **Local audit is not tamper-proof.** Same-UID attackers can alter user logs;
-  root helper audit still depends on the host's logging/storage integrity. Strong
-  non-repudiation requires external/admin-controlled audit, which is outside v1.
+  to pacman. The v1 external verifier is a fixed-path `gpg` status parser for
+  user-configured external manifests only, never an official-policy replacement
+  or authoritative diagnostic substitute.
+- **Recognized AUR build configuration keys.** `aur.build.backend` has
+  schema-valid closed enum values `bwrap|nspawn|podman` and defaults to `bwrap`;
+  `aur.build.network` defaults `false`; `aur.build.install_after_build` defaults
+  `false`. These are recognized closed-schema keys with safe defaults. Effective
+  schema-valid non-`bwrap` backend values (`nspawn`/`podman`) are recognized but
+  unsupported in v1 and fail closed `sandbox.unavailable` (exit 3) before build;
+  `network=true` fails `policy.refused` (exit 5) before build; and
+  `install_after_build=true` fails `policy.install_after_build_unsupported` (exit
+  5) before build. Invalid enum/type or unknown keys are config errors
+  (`config.enum`/`config.type`/`unknown_key`, exit 3). Per-build network is
+  possible only via `--allow-network` plus explicit interactive TTY confirmation
+  (default no) and audit.
+- **Sandbox and build dependency availability.** Fixed `bwrap` build isolation
+  depends on host kernel support (unprivileged user namespaces, namespaces,
+  seccomp, cgroup delegation) and an administrator-provisioned rootfs template
+  that must contain required build/check dependencies. When unavailable or
+  dependencies are unmet, builds fail closed (`sandbox.unavailable` exit 3 or
+  `build.failed` exit 1 with details `planner.build.dependency_unmet`) rather
+  than using host makepkg, plain chroot, fakeroot, another backend, or
+  auto-installing AUR build dependencies. Network-enabled builds require explicit
+  per-invocation interactive TTY (stdin+stderr) approval/audit and remain
+  secret-free.
+- **Unattended mutation and choice surface.** v1 refuses non-TTY/unattended
+  mutations with `policy.unattended_unsupported` (exit 5); supporting an
+  unattended action would require a separately reviewed non-interactive design
+  and cannot be enabled by config. Only PROVIDER ambiguity supports interactive
+  selection; explicit ignored targets fail `policy.refused` with no opt-in
+  override (IgnorePkg/IgnoreGroup are separate filters), pre-known conflicts fail
+  `policy.refused`, and origin changes fail `policy.refused`. HoldPkg is
+  removal-only and never participates in install/upgrade/dependency resolution.
+  The CLI unattended/non-TTY/`--no-input` mutation gate runs before config/
+  planner resolution and always returns `policy.unattended_unsupported` (exit
+  5), including held removals; `policy.holdpkg`/`planner.hold.refused` applies
+  only to planner/API-level noninteractive held-removal evaluation outside that
+  gate. Interactive TTY removal of a held target emits warning
+  `planner.hold.target` and proceeds to pacman's preserved HoldPkg prompt (default
+  No) as final while `--yes` cannot pre-answer.
+- **Consent record path.** Durable consent records live only at
+  `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` (`0700` dirs, `0600`
+  files, no symlinks), use `pscku.consent.v1` kinds
+  `AUR_BUILD_NETWORK|CONFIRM_MUTATION|SOURCE_REMOVE`, and are retained with
+  operation evidence (never cache-GC'd; deletion only via explicit documented
+  rules acknowledging evidence loss).
+- **Desktop notifications.** v1 CLI emits no desktop notifications; the desktop
+  notification/session contract is dormant/deferred/future unless explicitly
+  enabled later, with no v1 config/CLI surface.
+- **Hooks and root content remain root-equivalent.** v1 installs official
+  packages only and preserves host pacman/admin hook policy. Advisory hook
+  inventory is not a security control; future local/AUR/external installation
+  requires root-helper hook policy enforcement before it is enabled. Installed
+  package scripts/executables and hooks can still modify the system; post-hook
+  effects and rollback are not guaranteed.
+- **Local audit is not tamper-proof.** Same-UID attackers can alter user-local
+  logs (`$XDG_STATE_HOME/pscku/logs/pscku-audit.log`); the helper audit sink is
+  root-owned at `/var/log/pscku/helper-audit.jsonl` but still depends on host
+  logging/storage integrity. Strong non-repudiation requires external/admin-
+  controlled audit, outside v1.
 - **Offline refresh/revocation limits.** Offline use cannot discover new key
-  revocations, source revisions, or mirror freshness; the last verified cache
-  remains stale-labeled and cannot authorize new mutations.
+  revocations, source revisions, or mirror freshness; cached metadata/artifacts
+  are labeled offline/stale with age/revision, stale/missing blocks new plans,
+  and offline mutations fail `offline.refused`. No silent stale override exists.
+- **Locking and recovery details.** The locking model (short global/state/
+  cache-resource/blob/budget locks; documented narrow `locks/source-<id>.lock`
+  exception across one source refresh fetch/verify/commit; outer
+  per-canonical-`DBPath` transaction gate held across the pacman child; build
+  gate across build; durable pins/leases; no active lock unlink/no `db.lck`
+  access) and unresolved-operation block are fixed; exact lock-key encoding and
+  event schema remain implementation choices consistent with `pacman-locking.md`,
+  `cache-offline.md`, `transactions.md`, and `recovery-model.md`. Ordinary
+  read/verify may atomically quarantine only the specific corrupt blob/metadata
+  it just verified under short resource+state locks with a reason record (narrow
+  exception; no bulk cleanup/usage rewrite/confirmation). Repair actions are
+  `pscku repair` (idempotent pscku-owned state/journal resolution) and
+  `pscku repair --cache-maintenance` (exclusive cache lock + TTY confirmation;
+  the only bulk action: owned temp/orphan cleanup, usage recompute, corrupt
+  pscku cache quarantine; never pacman cache/DB/lock/package files).
 - **Cross-distribution variation.** Tool versions, policy syntax, sandbox support,
   keyring layout, and filesystem semantics differ on Arch-based derivatives and
   non-systemd/minimal systems. Capabilities must be probed, and unsupported safety
   prerequisites must fail closed rather than silently degrade.
+
+## 11. Supersedes/Deviations from research
+
+This section records where v1's normative security boundary is stricter than or
+supersedes earlier research proposals. Research documents remain useful evidence
+and subsystem detail, but the following older proposals are not authorized:
+
+| Earlier research proposal | v1 normative resolution |
+| --- | --- |
+| `pacman-backend.md` re-exec through configured `sudo --`/`doas --` with the exact pacman argv; allowing "invoke pscku as root (simplest)"; `pkexec --disable-internal-agent /usr/bin/pacman`; optional `--noconfirm` pass-through; probing helper via `PATH`. | Direct elevator->pacman is superseded. Only the admin-configured fixed elevator launching fixed `/usr/lib/pscku/pscku-helper` is allowed. Helper rejects caller `--noconfirm`, raw flags, paths/URLs/`-U`, and overrides. Root mutating/build orchestration is refused; root read-only is restricted to root-owned paths or refusal. Helper path is fixed, not PATH-discovered. Non-TTY/unattended mutations fail closed `policy.unattended_unsupported`. |
+| `privilege-boundary.md` proposed `/usr/libexec/pscku-helper` path, unspecified audit sink, optional `--noconfirm`/separate future local action without hook-policy enforcement, and illustrative askpass/elevation seams. | Path fixed at `/usr/lib/pscku/pscku-helper` (`0755`, non-setuid); audit fixed at `/var/log/pscku/helper-audit.jsonl` (`0700`/`0600`, fail-closed); exact closed actions; future local/AUR/external install additionally requires root-helper-enforced root-owned hook policy snapshot (guarded/strict allow/deny/mask/validation and PostTransaction same-transaction hooks) plus separate privilege review. |
+| `wayland.md`, `x11-xfce.md`, and `minimal-runtime.md` GUI password/askpass designs: `zenity --password`/`kdialog`, fixed or arbitrary askpass helpers (`/usr/lib/pscku/pscku-askpass`, `SUDO_ASKPASS`/`sudo.conf`), `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, PATH/`LookPath` helper selection, TTY password fallback, and `sudo -S` stdin secret pipe (wayland also shows `sudo -S`). | Superseded by v1: pscku performs no GUI password, askpass, `zenity`/`kdialog`, `sudo -S`/`sudo -A`, or password capture/forwarding. No `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`, inherited `SUDO_ASKPASS`/`ASKPASS`, arbitrary askpass config, PATH helper selection, or auth fallback chain. Authentication is solely the admin-configured fixed system elevator launching the fixed helper. v1 CLI emits no desktop notifications; the desktop notification/session contract is dormant/deferred/future unless explicitly enabled later. |
+| `minimal-runtime.md` process diagram direct elevator->pacman and askpass helper path; `pacman-backend.md` root-invocation option/direct elevation path. | Same supersession as above: fixed helper is the only elevated executable and user-configurable helper/askpass path is absent. Helper interactive stdio requires stdin+stderr TTYs, redirects pacman stdout to pscku stderr, and keeps `--json` stdout envelope-only. |
+| `aur-workflow.md` and `config-format.md` optional `makepkg --syncdeps`/`--install`, illustrative `makepkg --install --needed --noconfirm`, and `aur.build.install_after_build=true` behavior; backend enum/fallback/external backend proposals in `build-sandbox.md`/`config-format.md`; earlier approval schema without modes. | v1 never executes `makepkg --install`/`--syncdeps`, unsandboxed host makepkg, plain-chroot/fakeroot fallback, or auto-installation of AUR build deps. Recognized closed-schema keys `aur.build.backend` (schema-valid enum `bwrap|nspawn|podman`, default `bwrap`; recognized `nspawn`/`podman` unsupported in v1 -> `sandbox.unavailable` exit 3 before build; invalid enum/type/unknown key -> config errors `config.enum`/`config.type`/`unknown_key` exit 3), `aur.build.network` (default false; effective true fails `policy.refused` exit 5), and `aur.build.install_after_build` (default false; effective true fails `policy.install_after_build_unsupported` exit 5) fail closed before build. Builds use fixed unprivileged `bwrap` with admin-provisioned rootfs containing build/check deps; unmet deps fail `build.failed`/details `planner.build.dependency_unmet` exit 1. Per-build network only via `--allow-network` + explicit interactive TTY (stdin+stderr) approval/audit. AUR approval schema is `files[{path,mode,sha256}]` with mode `100644|100755`; mode/content/commit/rename/delete/link change invalidates. |
+| `external-sources.md` local unsigned repository opt-in, local unsigned pacman-repo opt-in, and unspecified source config location/key import; `signatures.md` GPGME/cgo preference for independent verification; `cache-offline.md` future explicit offline/stale override; earlier keyring base ambiguity. | v1 requires `pscku.sources.v1` at `$XDG_CONFIG_HOME/pscku/sources.json` (`0600`/`0700`, no-symlink); accepts signed manifest sources only and rejects any `pacman-repo` source fail-closed `policy.source_unsupported` (exit 5) at add/load until a verified adapter exists; rejects unsigned/no-fingerprint external sources. External keys live only at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` dirs/`0600` files/no symlinks; private GPG homedir under state/v1) via explicit `--key-file`. Verification uses fixed `/usr/bin/gpg` with sanitized env/private homedir/strict `--status-fd` and explicit fingerprint keyring to stay stdlib-only/no-cgo. `source remove` requires destructive confirmation warning lost rollback/equivocation memory. Offline mode is read-only for mutations (`offline.refused`); stale/missing blocks new plans with no silent override. |
+| `hooks-policy.md` proposal to use advisory/unprivileged `guarded`/`strict` hook scanning as a pre-install control for AUR/external packages. | v1 installs only official-repository packages and preserves host pacman/admin hook configuration. pscku makes no advisory hook-security claim; preventing package payloads from overriding admin hook directories is a future/enablement prerequisite only. Static hook inventory is diagnostic only; future local/AUR/external installation remains blocked until the root helper independently enforces a root-owned hook-policy snapshot (guarded/strict allow/deny/mask/validation and PostTransaction same-transaction hooks). |
+| `config-format.md` implication that user config cannot override admin policy because system config is authoritative; earlier security-model wording to the same effect. | Corrected: `config-format.md` defines system config as the base with documented user/profile overrides for `sources.order`, `network`, and `ui`. That is user policy, not a security-boundary weakening. The security boundary is the code-fixed helper path/closed grammar, fixed action set, fixed sandbox, signature rules, and non-configurable controls. The root helper reads no user config, registry, keyring, state, cache, or logs. |
+| Earlier security-model blanket rule "never hold transaction locks across an entire pacman child". | Corrected to the researched model: global/state/cache-resource/blob/budget locks are short and never held across prompts/network/builds/pacman child; the documented narrow exception `locks/source-<id>.lock` may be held across one source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); the per-canonical-`DBPath` pscku transaction gate is the outer mutation gate held from pre-launch pin/intent through pacman child exit and short post-run reconciliation; the build gate is held across a build; cache/state locks may nest only in short boundary sections; durable pins/leases protect referenced artifacts and GC observes them; never unlink active locks or touch pacman's `db.lck`. |
+| `external-sources.md`/`transaction-planner` gap around external artifact installation without dependency metadata and earlier `pacman-repo` adapter availability assumptions. | Manifest v1 lacks dependency metadata; v1 performs no unverified inference. Resolution/installs requiring it fail closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); v1 has no `pacman-repo` adapter and rejects that kind `policy.source_unsupported` at add/load; artifact installation still fails `policy.verified_staging_unavailable` pending root-side staging/verification/hook-policy/review. Future adapter/new schema requires separate design/tests. |
+| Earlier security-model repair/cache-maintenance wording allowing on-open cleanup/recompute and treating repair as a single monolithic action. | Corrected: ordinary read/verify may atomically quarantine only the specific corrupt blob/metadata it just verified under short resource+state locks with a reason record (narrow exception; no bulk cleanup, no usage rewrite, no confirmation). `pscku repair --cache-maintenance` under exclusive cache maintenance lock + TTY confirmation is the only bulk action (known owned temp/orphan cleanup, usage recompute, corrupt pscku cache quarantine). `pscku repair` state/journal work remains idempotent pscku-owned state only; neither touches pacman cache/DB/locks/package files. |
+
+Historical earlier drafts/proposals of `cli-contract.md` that predated the current
+canonical contract accepted non-TTY mutations with `--yes`, referenced the old
+keyring base path, allowed `pacman-repo` kinds, offered non-PROVIDER choice
+overrides, or omitted `pscku repair --cache-maintenance` are superseded: current
+CLI/planner/security v1 require interactive stdin+stderr TTYs for mutations,
+state/v1 keyrings, manifest-only external sources, PROVIDER-only interactive
+selection with fail-closed policy refusals, and the explicit repair/cache-
+maintenance actions described above.
