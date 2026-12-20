@@ -663,30 +663,46 @@ func admissionAbsPath(path string) string {
 
 func rootAdmitsPath(path string) bool {
 	clean := filepath.Clean(path)
-	if clean == "" || clean == "." {
+	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
 		return false
 	}
-	if !filepath.IsAbs(clean) {
-		clean = admissionAbsPath(clean)
-		if !filepath.IsAbs(clean) {
-			return false
-		}
+	volume := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean[len(volume):], string(filepath.Separator))
+	cur := volume + string(filepath.Separator)
+
+	// The root component itself must be present, root-owned, and
+	// non-writable; an unexpected failure there is never admitted.
+	info, err := os.Lstat(cur)
+	if err != nil || !rootOwnedNonWritable(info) {
+		return false
 	}
-	cur := clean
-	for {
+	if rest == "" {
+		return true
+	}
+	for _, component := range strings.Split(rest, string(filepath.Separator)) {
+		if component == "" {
+			continue
+		}
+		cur = filepath.Join(cur, component)
 		info, err := os.Lstat(cur)
 		if err == nil {
-			return rootOwnedNonWritable(info)
+			if !rootOwnedNonWritable(info) {
+				return false
+			}
+			continue
 		}
-		if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, syscall.ENOTDIR) {
 			return false
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return false
+		if errors.Is(err, syscall.ENOENT) || os.IsNotExist(err) {
+			// Every existing ancestor was already admitted (root-owned and
+			// non-writable), so a non-root user cannot create this missing
+			// component or any of its descendants.
+			return true
 		}
-		cur = parent
+		return false
 	}
+	return true
 }
 
 func rootOwnedNonWritable(info os.FileInfo) bool {
