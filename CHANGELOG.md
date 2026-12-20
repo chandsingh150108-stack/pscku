@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to pscku are recorded here. Release notes for the v0.2.0
-line live in [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) (verification
-results recorded after final testing); v0.1.0 notes remain in
+All notable changes to pscku are recorded here. Release notes and observed
+verification results for the v0.2.0 line are in
+[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md); v0.1.0 notes remain in
 [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md).
 
 ## [0.2.0]
@@ -10,8 +10,8 @@ results recorded after final testing); v0.1.0 notes remain in
 This release adds verified external signed-manifest metadata and AUR
 review/approval plus sandboxed build workflows, while keeping official
 repositories as the only mutation source and keeping AUR/external installation
-fail-closed. Verification results for this line will be recorded in
-[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) after final testing.
+fail-closed. Verification results and observed commands for this line are
+recorded in [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md).
 
 ### Components
 
@@ -110,6 +110,40 @@ fail-closed. Verification results for this line will be recorded in
   headers): documents v0.2 external metadata and AUR review/build scope,
   schemas, paths, failure modes, and explicit limitations, including additive
   deviations from broader v1 design text.
+
+### Verification and bugfixes
+
+Verification was run on the review tree at HEAD `a92475e` (2026-12-20) on
+Linux/amd64 with Go 1.27.5 (`go1.27.5-X:nodwarf5`) and `PSCKU_VERSION=0.2.0`:
+`env PSCKU_VERSION=0.2.0 make release` exited `0` with
+`go test -count=1 ./...` reporting all 49 packages `ok`, `go vet ./...` and
+`make fmt-check` passing, the release script building `pscku` `0.2.0` (commit
+`a92475e...`, date `2026-12-20T22:42:54Z`) and `pscku-helper`, and
+`cd dist && sha256sum -c SHA256SUMS` reporting both files `OK`.
+`go test -race -count=1 ./...` exited `0` with all 49 packages `ok`;
+`./dist/pscku --version` printed `pscku 0.2.0 (commit a92475e..., built
+2026-12-20T22:42:54Z)`; `./dist/pscku --json version` printed a one-line
+`pscku.output.v1` envelope with `data.version` `0.2.0`; and Linux/arm64
+`CGO_ENABLED=0` cross-builds of `./cmd/pscku` and `./cmd/pscku-helper` exited
+`0`. The module remains `go 1.23` stdlib-only and CI declares Go `1.23.x`; no
+actual Go 1.23 toolchain, native arm64 runtime, real bwrap/seccomp/makepkg,
+git/AUR/network/gpg/sudo/helper/pacman transaction, artifact/AUR/source
+installation, or push/publish/deploy was exercised. See
+[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) for the full observed table,
+"What was not verified here" boundaries, and the version-metadata note
+(`git describe` currently reports `0.1.0-42-g<sha>` without a `v0.2.0` tag or
+`PSCKU_VERSION`).
+
+Independent testing/bugfix review findings addressed before this review tree
+included the arm64 seccomp `AUDIT_ARCH_AARCH64` (`0xC00000B7`), runner
+canonical fixed-argument validation, repair cache blob hardlink quarantine and
+validated legacy source locks directory, `patches/*.patch` risk highlighting,
+`AuditPKGBUILD` flagged patterns, URL port/percent-encoded control validation,
+shared per-source locks coordinated with cache maintenance, concurrent
+`source add` keyring cleanup race, `aurgit` output-limit mapping to
+`verification.failed`, root read-only component walk validation, registry
+location limits, artifact extension allowlist alignment, parallel test temp
+isolation, and documentation status/limitations alignment.
 
 ### Known limitations
 
