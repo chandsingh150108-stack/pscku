@@ -211,6 +211,11 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	root := t.TempDir()
+	tmp := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		t.Fatalf("mkdir tmp: %v", err)
+	}
+	t.Setenv("TMPDIR", tmp)
 	e := &testEnv{
 		t:      t,
 		root:   root,

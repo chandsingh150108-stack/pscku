@@ -1127,6 +1127,11 @@ makedepends = extra-missing
 	}
 
 	root := t.TempDir()
+	tmp := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		t.Fatalf("mkdir tmp: %v", err)
+	}
+	t.Setenv("TMPDIR", tmp)
 	home := filepath.Join(root, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatalf("mkdir home: %v", err)
