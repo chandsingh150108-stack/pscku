@@ -1,0 +1,16 @@
+# Agent workspace
+.agent-workspace/
+
+# Build artifacts
+bin/
+dist/
+*.test
+coverage.out
+
+# Editor temp files
+*.swp
+*.swo
+*~
+.*.swp
+.#*
+\#*\#
