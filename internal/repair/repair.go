@@ -3602,6 +3602,13 @@ func (cr *cacheRun) scanBlobPrefixDir(dir *fsDir, relPrefix, prefix string, blob
 			continue
 		}
 		full := prefix + name
+		if m.nlink != 1 {
+			corruptDigests[full] = true
+			if err := cr.quarantineCacheItem(dir, name, rel, "hardlink", fmt.Sprintf("blob file has %d links, want 1", m.nlink), m.size, ""); err != nil {
+				return err
+			}
+			continue
+		}
 		actual, readErr := hashFileAt(cr.ctx, dir, name)
 		if readErr != nil {
 			return readErr
