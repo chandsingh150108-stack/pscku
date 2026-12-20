@@ -2,15 +2,16 @@
 // read-only pscku search/info catalog data and freshness metadata.
 //
 // The catalog is intentionally read-only and deterministic. It accepts
-// caller-configured sources in resolution order and an injectable Loader (and,
-// for the default manifest loader, an injectable Fetcher) so tests and callers
-// can supply synthetic manifests without network access.
+// caller-configured sources in resolution order and an injected Loader that
+// supplies already-verified, parsed manifest data (loading itself is owned by
+// the external-source package). Tests and callers can therefore supply
+// synthetic manifests without any network access.
 //
 // Manifest v1 carries package identity and artifact-verification data only.
-// Every adapted entry is therefore labeled metadata_status=identity_only, even
-// if an older baseline manifest parser exposes relation fields. Resolution
-// helpers that require depends/conflicts/provides/replaces metadata fail closed
-// with planner.external.metadata_unavailable (CLI policy.metadata_unavailable)
+// Every adapted entry is therefore labeled metadata_status=identity_only and
+// carries a null description. Resolution helpers that require
+// depends/conflicts/provides/replaces metadata fail closed with
+// planner.external.metadata_unavailable (CLI policy.metadata_unavailable)
 // rather than inferring or trusting missing metadata.
 package manifestcatalog
 
@@ -103,27 +104,25 @@ const (
 	MetadataRequiresReplaces  MetadataRequirement = "replaces"
 )
 
-// Package is the normalized package identity supplied by a Loader. The
-// MetadataStatus is always assigned by the catalog as identity_only.
+// Package is the normalized package identity supplied by a Loader. Manifest v1
+// carries no description, so the catalog always emits a null description and
+// labels the adapted entry identity_only.
 type Package struct {
-	Name        string
-	Version     string
-	Arch        string
-	Description string
-	Filename    string
-	URL         string
-	SHA256      string
-	Size        int64
+	Name     string
+	Version  string
+	Arch     string
+	Filename string
+	URL      string
+	SHA256   string
+	Size     int64
 }
 
 // LoadedSource is the result returned by a Loader for one source.
 //
-// Either Manifest (the baseline internal/external parsed manifest) or Packages
-// (an adapter carrying explicit architecture/version records) must be supplied.
-// If Packages is non-nil it is used as-is; an explicitly empty non-nil slice
-// represents a source with no packages. Manifest and Packages are not combined.
+// Packages carries explicit architecture/version records. A nil slice is
+// invalid metadata; an explicitly empty non-nil slice represents a source with
+// no packages.
 type LoadedSource struct {
-	Manifest    *external.Manifest
 	Packages    []Package
 	Revision    any // integer/string or nil, per DataFreshness
 	FetchedAt   *time.Time
@@ -150,55 +149,6 @@ type LoaderFunc func(ctx context.Context, req LoadRequest) (*LoadedSource, error
 // Load implements Loader.
 func (f LoaderFunc) Load(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
 	return f(ctx, req)
-}
-
-// Fetcher retrieves raw manifest bytes from a validated source location. It is
-// structurally identical to external.Fetcher.
-type Fetcher interface {
-	Fetch(ctx context.Context, url string) ([]byte, error)
-}
-
-// FetcherFunc adapts a function to Fetcher.
-type FetcherFunc func(ctx context.Context, url string) ([]byte, error)
-
-// Fetch implements Fetcher.
-func (f FetcherFunc) Fetch(ctx context.Context, url string) ([]byte, error) {
-	return f(ctx, url)
-}
-
-// ManifestLoader is the default online Loader. It fetches the source manifest
-// through the injected Fetcher and uses the baseline strict parser in
-// internal/external.
-type ManifestLoader struct {
-	Fetcher Fetcher
-	// Now supplies the successful fetch timestamp. Nil means time.Now.
-	Now func() time.Time
-}
-
-// Load implements Loader. In offline mode it fails closed without calling the
-// Fetcher; callers needing cached offline metadata should inject a cache-backed
-// Loader instead.
-func (l *ManifestLoader) Load(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
-	ref := SourceRef{Kind: SourceKindExternal, ID: req.Source.ID}
-	if req.Offline {
-		return nil, &OfflineMetadataError{Source: ref}
-	}
-	if l == nil || l.Fetcher == nil {
-		return nil, errors.New("manifestcatalog: manifest loader has nil fetcher")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	m, err := external.Load(ctx, req.Source.Location, l.Fetcher)
-	if err != nil {
-		return nil, &SourceError{Source: ref, CodeName: "source.unavailable", Err: err}
-	}
-	now := time.Now
-	if l.Now != nil {
-		now = l.Now
-	}
-	fetched := now().UTC()
-	return &LoadedSource{Manifest: m, FetchedAt: &fetched}, nil
 }
 
 // Options controls catalog freshness evaluation.
@@ -258,7 +208,7 @@ type Candidate struct {
 	Name           string         `json:"name"`
 	Version        string         `json:"version"`
 	Arch           string         `json:"arch"`
-	Description    string         `json:"description,omitempty"`
+	Description    *string        `json:"description"`
 	Filename       string         `json:"filename,omitempty"`
 	URL            string         `json:"url,omitempty"`
 	SHA256         string         `json:"sha256,omitempty"`
@@ -481,14 +431,16 @@ func NewCatalog(ctx context.Context, sources []Source, loader Loader, opts Optio
 				Stage:    "resolve",
 				Message:  fmt.Sprintf("external source %q could not be loaded", src.ID),
 				Subject:  "source:" + src.ID,
-				Details:  map[string]any{"source": ref, "error": boundedString(err.Error(), 512)},
+				Details:  map[string]any{"source": ref},
 			})
 			continue
 		}
 
 		candidates, normErr := normalizeLoadedSource(loaded, ref)
 		if normErr != nil {
-			cat.freshness = append(cat.freshness, freshnessFor(ref, src, loaded, opts.Offline, now))
+			// A rejected source contributes no candidates and is reported as a
+			// failed source: stale with no fetched_at/revision labels.
+			cat.freshness = append(cat.freshness, errorFreshness(ref, src, opts.Offline))
 			code := "planner.metadata.invalid"
 			var invalidMeta *InvalidMetadataError
 			if !errors.As(normErr, &invalidMeta) {
@@ -500,7 +452,7 @@ func NewCatalog(ctx context.Context, sources []Source, loader Loader, opts Optio
 				Stage:    "resolve",
 				Message:  fmt.Sprintf("external source %q metadata is invalid and contributes no candidates", src.ID),
 				Subject:  "source:" + src.ID,
-				Details:  map[string]any{"source": ref, "error": boundedString(normErr.Error(), 512)},
+				Details:  map[string]any{"source": ref},
 			})
 			continue
 		}
@@ -537,15 +489,10 @@ func NewCatalog(ctx context.Context, sources []Source, loader Loader, opts Optio
 	return cat, nil
 }
 
-// AdaptManifest converts baseline internal/external manifest packages into
-// normalized identity-only catalog packages.
-//
-// The baseline external.Package type does not carry an explicit arch field, so
-// architecture is recovered from the conventional safe filename form
-// <name>-<version>-<arch>.pkg.tar[.<compression>] when unambiguous; otherwise
-// the package is labeled "any". Adapters that have richer architecture metadata
-// should supply LoadedSource.Packages directly. Relation fields exposed by the
-// baseline parser are deliberately ignored because manifest v1 is identity-only.
+// AdaptManifest converts manifest v1 packages into normalized identity-only
+// catalog packages, mapping each entry's explicit arch field directly. A nil
+// manifest returns nil. Descriptions are absent because manifest v1 carries no
+// description field.
 func AdaptManifest(m *external.Manifest) []Package {
 	if m == nil {
 		return nil
@@ -554,54 +501,16 @@ func AdaptManifest(m *external.Manifest) []Package {
 	for i := range m.Packages {
 		p := &m.Packages[i]
 		out = append(out, Package{
-			Name:        p.Name,
-			Version:     p.Version,
-			Arch:        deriveArch(p.Name, p.Version, p.Filename),
-			Description: p.Description,
-			Filename:    p.Filename,
-			URL:         p.URL,
-			SHA256:      p.SHA256,
-			Size:        p.Size,
+			Name:     p.Name,
+			Version:  p.Version,
+			Arch:     p.Arch,
+			Filename: p.Filename,
+			URL:      p.URL,
+			SHA256:   p.SHA256,
+			Size:     p.Size,
 		})
 	}
 	return out
-}
-
-func deriveArch(name, version, filename string) string {
-	stem, ok := trimPackageExtension(filename)
-	if !ok {
-		return "any"
-	}
-	prefix := name + "-" + version + "-"
-	if !strings.HasPrefix(stem, prefix) {
-		return "any"
-	}
-	arch := stem[len(prefix):]
-	if archRE.MatchString(arch) {
-		return arch
-	}
-	return "any"
-}
-
-func trimPackageExtension(filename string) (string, bool) {
-	extensions := []string{
-		".pkg.tar.zst",
-		".pkg.tar.xz",
-		".pkg.tar.bz2",
-		".pkg.tar.gz",
-		".pkg.tar.lz4",
-		".pkg.tar.lzo",
-		".pkg.tar.lrz",
-		".pkg.tar.lz",
-		".pkg.tar.Z",
-		".pkg.tar",
-	}
-	for _, ext := range extensions {
-		if strings.HasSuffix(filename, ext) {
-			return strings.TrimSuffix(filename, ext), true
-		}
-	}
-	return "", false
 }
 
 func validateSource(src Source) error {
@@ -628,6 +537,11 @@ func validateSource(src Source) error {
 	return nil
 }
 
+type packageNameArch struct {
+	name string
+	arch string
+}
+
 func normalizeLoadedSource(loaded *LoadedSource, ref SourceRef) ([]Candidate, error) {
 	if loaded == nil {
 		return nil, &InvalidMetadataError{Source: ref, Reason: "loader returned nil result"}
@@ -635,29 +549,23 @@ func normalizeLoadedSource(loaded *LoadedSource, ref SourceRef) ([]Candidate, er
 	if _, err := normalizeRevision(loaded.Revision); err != nil {
 		return nil, &InvalidMetadataError{Source: ref, Reason: err.Error()}
 	}
-
-	var pkgs []Package
-	switch {
-	case loaded.Packages != nil:
-		pkgs = loaded.Packages
-	case loaded.Manifest != nil:
-		pkgs = AdaptManifest(loaded.Manifest)
-	default:
-		return nil, &InvalidMetadataError{Source: ref, Reason: "loaded source has neither manifest nor packages"}
+	if loaded.Packages == nil {
+		return nil, &InvalidMetadataError{Source: ref, Reason: "loaded source has no packages"}
 	}
+	pkgs := loaded.Packages
 
-	seenIdentity := make(map[string]struct{}, len(pkgs))
+	seenIdentity := make(map[packageNameArch]struct{}, len(pkgs))
 	seenFilename := make(map[string]struct{}, len(pkgs))
 	out := make([]Candidate, 0, len(pkgs))
 	for i, p := range pkgs {
 		if err := validatePackage(p); err != nil {
 			return nil, &InvalidMetadataError{Source: ref, Reason: fmt.Sprintf("package %d: %s", i, err.Error())}
 		}
-		identity := p.Name + "\x00" + p.Arch + "\x00" + p.Version
+		identity := packageNameArch{name: p.Name, arch: p.Arch}
 		if _, dup := seenIdentity[identity]; dup {
 			return nil, &InvalidMetadataError{
 				Source: ref,
-				Reason: fmt.Sprintf("duplicate package identity (name=%q, arch=%q, version=%q)", p.Name, p.Arch, p.Version),
+				Reason: fmt.Sprintf("duplicate package (name, arch) (%q, %q)", p.Name, p.Arch),
 			}
 		}
 		seenIdentity[identity] = struct{}{}
@@ -671,7 +579,7 @@ func normalizeLoadedSource(loaded *LoadedSource, ref SourceRef) ([]Candidate, er
 			Name:           p.Name,
 			Version:        p.Version,
 			Arch:           p.Arch,
-			Description:    p.Description,
+			Description:    nil,
 			Filename:       p.Filename,
 			URL:            p.URL,
 			SHA256:         p.SHA256,
@@ -692,12 +600,6 @@ func validatePackage(p Package) error {
 	}
 	if len(p.Arch) < 1 || len(p.Arch) > 32 || !archRE.MatchString(p.Arch) {
 		return fmt.Errorf("invalid package arch")
-	}
-	if !utf8.ValidString(p.Description) {
-		return fmt.Errorf("package description is not valid UTF-8")
-	}
-	if strings.ContainsRune(p.Description, 0) {
-		return fmt.Errorf("package description contains NUL")
 	}
 	if p.Size < 0 {
 		return fmt.Errorf("invalid package size")
@@ -775,9 +677,14 @@ func freshnessFor(ref SourceRef, src Source, loaded *LoadedSource, catalogOfflin
 	if limit == 0 {
 		limit = DefaultStalenessSeconds
 	}
-	if f.FetchedAt == nil || f.AgeSeconds == nil {
+	switch {
+	case f.Offline:
+		// Offline catalog views and cached/offline loads are always labeled
+		// stale regardless of age; stale cached data is never treated as fresh.
 		f.Stale = true
-	} else {
+	case f.FetchedAt == nil || f.AgeSeconds == nil:
+		f.Stale = true
+	default:
 		f.Stale = *f.AgeSeconds > limit
 	}
 	if loaded.Stale || loaded.StaleReason != "" {
@@ -788,16 +695,6 @@ func freshnessFor(ref SourceRef, src Source, loaded *LoadedSource, catalogOfflin
 
 func errorFreshness(ref SourceRef, src Source, catalogOffline bool) DataFreshness {
 	return freshnessFor(ref, src, nil, catalogOffline, time.Time{})
-}
-
-func boundedString(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	if max <= 3 {
-		return s[:max]
-	}
-	return s[:max-3] + "..."
 }
 
 func sourceDiagnosticCode(err error, offline bool) string {
@@ -863,10 +760,10 @@ func (c *Catalog) Diagnostics() []Diagnostic {
 }
 
 // Search returns entries matching all literal terms (fixed-string AND matching
-// over package name and description). Invalid terms return InvalidInputError.
-// No matches is a successful empty result.
+// over the package name only; descriptions are absent in manifest v1). Invalid
+// terms return InvalidInputError. No matches is a successful empty result.
 func (c *Catalog) Search(terms []string) (*SearchResult, error) {
-	if err := validateSearchTerms(terms); err != nil {
+	if err := ValidateSearchTerms(terms); err != nil {
 		return nil, err
 	}
 	items := make([]SearchItem, 0)
@@ -877,7 +774,7 @@ func (c *Catalog) Search(terms []string) (*SearchResult, error) {
 					Name:        cand.Name,
 					Version:     cand.Version,
 					Arch:        cand.Arch,
-					Description: descriptionPtr(cand.Description),
+					Description: nil,
 					Source:      cand.Source,
 				})
 			}
@@ -897,7 +794,7 @@ func (c *Catalog) Search(terms []string) (*SearchResult, error) {
 // result. All distinct matching source/arch/version entries are returned in
 // deterministic order. installed maps installed package name to version.
 func (c *Catalog) Info(targets []string, installed map[string]string) (*InfoResult, error) {
-	if err := validateInfoTargets(targets); err != nil {
+	if err := ValidateInfoTargets(targets); err != nil {
 		return nil, err
 	}
 	wanted := make(map[string]struct{}, len(targets))
@@ -917,7 +814,7 @@ func (c *Catalog) Info(targets []string, installed map[string]string) (*InfoResu
 				Name:        cand.Name,
 				Version:     cand.Version,
 				Arch:        cand.Arch,
-				Description: descriptionPtr(cand.Description),
+				Description: nil,
 				Source:      cand.Source,
 			}
 			if version, ok := installed[cand.Name]; ok {
@@ -1018,7 +915,10 @@ func validMetadataRequirement(req MetadataRequirement) bool {
 	}
 }
 
-func validateSearchTerms(terms []string) error {
+// ValidateSearchTerms validates search input before I/O. It enforces the
+// documented term count, byte length, UTF-8, control-character, and leading
+// '-'/'.' rules, returning *InvalidInputError (usage.invalid_argument).
+func ValidateSearchTerms(terms []string) error {
 	if len(terms) < 1 || len(terms) > maxSearchTerms {
 		return &InvalidInputError{Field: "term", Index: -1, Reason: fmt.Sprintf("must supply 1..%d search terms", maxSearchTerms)}
 	}
@@ -1048,7 +948,10 @@ func validateSearchTerm(term string) error {
 	return nil
 }
 
-func validateInfoTargets(targets []string) error {
+// ValidateInfoTargets validates info targets before I/O. It enforces the
+// documented target count, total operand bytes, and package-name rules,
+// returning *InvalidInputError (usage.invalid_target).
+func ValidateInfoTargets(targets []string) error {
 	if len(targets) < 1 || len(targets) > maxInfoTargets {
 		return &InvalidInputError{Field: "target", Index: -1, Reason: fmt.Sprintf("must supply 1..%d targets", maxInfoTargets), CodeID: "usage.invalid_target"}
 	}
@@ -1074,19 +977,11 @@ func validateTarget(target string) error {
 
 func matchesAllTerms(cand Candidate, terms []string) bool {
 	for _, term := range terms {
-		if !strings.Contains(cand.Name, term) && !strings.Contains(cand.Description, term) {
+		if !strings.Contains(cand.Name, term) {
 			return false
 		}
 	}
 	return true
-}
-
-func descriptionPtr(s string) *string {
-	if s == "" {
-		return nil
-	}
-	v := s
-	return &v
 }
 
 func cloneFreshness(in []DataFreshness) []DataFreshness {

@@ -14,52 +14,16 @@ import (
 
 const testSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-type fakeFetcher struct {
-	calls  int
-	gotURL string
-	data   []byte
-	err    error
-}
-
-func (f *fakeFetcher) Fetch(ctx context.Context, u string) ([]byte, error) {
-	f.calls++
-	f.gotURL = u
-	if f.err != nil {
-		return nil, f.err
-	}
-	return f.data, nil
-}
-
-func manifestJSON(t *testing.T, packages ...map[string]any) []byte {
-	t.Helper()
-	if len(packages) == 0 {
-		packages = []map[string]any{manifestPackage("example-cli")}
-	}
-	m := map[string]any{
-		"schema_version": 1,
-		"name":           "example",
-		"description":    "Example source",
-		"packages":       packages,
-	}
-	b, err := json.Marshal(m)
-	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
-	}
-	return b
-}
-
-func manifestPackage(name string) map[string]any {
-	return map[string]any{
-		"name":        name,
-		"version":     "1.2.3-1",
-		"description": "Example CLI package",
-		"url":         "https://example.com/pkg/" + name + "-1.2.3-1-x86_64.pkg.tar.zst",
-		"filename":    name + "-1.2.3-1-x86_64.pkg.tar.zst",
-		"sha256":      testSHA,
-		"size":        1048576,
-		"depends":     []string{"glibc"},
-		"provides":    []string{"example-virtual"},
-		"conflicts":   []string{"example-old"},
+func testPackage(name, version, arch string) Package {
+	filename := name + "-" + version + "-" + arch + ".pkg.tar.zst"
+	return Package{
+		Name:     name,
+		Version:  version,
+		Arch:     arch,
+		Filename: filename,
+		URL:      "https://example.invalid/" + filename,
+		SHA256:   testSHA,
+		Size:     1024,
 	}
 }
 
@@ -69,7 +33,11 @@ func enabledSource(id string) Source {
 
 func loaderFor(packages map[string][]Package) Loader {
 	return LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
-		return &LoadedSource{Packages: packages[req.Source.ID]}, nil
+		pkgs := packages[req.Source.ID]
+		if pkgs == nil {
+			pkgs = []Package{}
+		}
+		return &LoadedSource{Packages: pkgs}, nil
 	})
 }
 
@@ -79,149 +47,6 @@ func errorCode(err error) string {
 		return coder.Code()
 	}
 	return ""
-}
-
-func TestManifestLoaderAdaptsBaselineManifest(t *testing.T) {
-	t.Parallel()
-
-	fixedNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	data := manifestJSON(t, manifestPackage("example-cli"))
-	fetcher := &fakeFetcher{data: data}
-	loader := &ManifestLoader{Fetcher: fetcher, Now: func() time.Time { return fixedNow }}
-
-	src := enabledSource("example")
-	cat, err := NewCatalog(context.Background(), []Source{src}, loader, Options{Now: func() time.Time { return fixedNow }})
-	if err != nil {
-		t.Fatalf("NewCatalog() error = %v", err)
-	}
-	if fetcher.calls != 1 || fetcher.gotURL != src.Location {
-		t.Fatalf("fetcher calls = %d url = %q, want 1 and %q", fetcher.calls, fetcher.gotURL, src.Location)
-	}
-
-	candidates := cat.Candidates()
-	if len(candidates) != 1 {
-		t.Fatalf("len(Candidates()) = %d, want 1", len(candidates))
-	}
-	c := candidates[0]
-	if c.Name != "example-cli" || c.Version != "1.2.3-1" || c.Arch != "x86_64" {
-		t.Fatalf("unexpected candidate identity: %+v", c)
-	}
-	if c.Source != (SourceRef{Kind: SourceKindExternal, ID: "example"}) {
-		t.Fatalf("unexpected source ref: %+v", c.Source)
-	}
-	if c.MetadataStatus != MetadataStatusIdentityOnly {
-		t.Fatalf("metadata_status = %q, want %q", c.MetadataStatus, MetadataStatusIdentityOnly)
-	}
-
-	freshness := cat.Freshness()
-	if len(freshness) != 1 {
-		t.Fatalf("len(Freshness()) = %d, want 1", len(freshness))
-	}
-	f := freshness[0]
-	if f.Offline || f.Stale {
-		t.Fatalf("unexpected freshness flags: %+v", f)
-	}
-	if f.FetchedAt == nil || *f.FetchedAt != "2026-12-20T12:00:00Z" {
-		t.Fatalf("fetched_at = %v, want 2026-12-20T12:00:00Z", f.FetchedAt)
-	}
-	if f.AgeSeconds == nil || *f.AgeSeconds != 0 {
-		t.Fatalf("age_seconds = %v, want 0", f.AgeSeconds)
-	}
-	if f.Revision != nil {
-		t.Fatalf("revision = %v, want nil", f.Revision)
-	}
-}
-
-func TestManifestLoaderInvalidManifestAndOffline(t *testing.T) {
-	t.Parallel()
-
-	t.Run("invalid baseline manifest contributes no candidates", func(t *testing.T) {
-		// Baseline parser rejects duplicate package names; the whole source must
-		// contribute nothing, with a structured diagnostic.
-		dupA := manifestPackage("dup")
-		dupB := manifestPackage("dup")
-		dupB["filename"] = "dup-2-1.2.3-1-any.pkg.tar.zst"
-		data := manifestJSON(t, dupA, dupB)
-		fetcher := &fakeFetcher{data: data}
-		loader := &ManifestLoader{Fetcher: fetcher, Now: func() time.Time {
-			return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-		}}
-
-		cat, err := NewCatalog(context.Background(), []Source{enabledSource("bad")}, loader, Options{Now: func() time.Time {
-			return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-		}})
-		if err != nil {
-			t.Fatalf("NewCatalog() error = %v", err)
-		}
-		if got := len(cat.Candidates()); got != 0 {
-			t.Fatalf("len(Candidates()) = %d, want 0", got)
-		}
-		diags := cat.Diagnostics()
-		if len(diags) != 1 {
-			t.Fatalf("len(Diagnostics()) = %d, want 1", len(diags))
-		}
-		if diags[0].Severity != "error" || diags[0].Code != "source.unavailable" {
-			t.Fatalf("unexpected diagnostic: %+v", diags[0])
-		}
-		if fetcher.calls != 1 {
-			t.Fatalf("fetcher calls = %d, want 1", fetcher.calls)
-		}
-		freshness := cat.Freshness()
-		if len(freshness) != 1 || !freshness[0].Stale || freshness[0].FetchedAt != nil {
-			t.Fatalf("unexpected error freshness: %+v", freshness)
-		}
-	})
-
-	t.Run("manifest loader offline fails closed without fetch", func(t *testing.T) {
-		fetcher := &fakeFetcher{data: manifestJSON(t)}
-		loader := &ManifestLoader{Fetcher: fetcher}
-		_, err := loader.Load(context.Background(), LoadRequest{Source: enabledSource("example"), Offline: true})
-		if err == nil {
-			t.Fatal("Load() error = nil, want error")
-		}
-		var offlineErr *OfflineMetadataError
-		if !errors.As(err, &offlineErr) || offlineErr.Code() != "offline.metadata_unavailable" {
-			t.Fatalf("Load() error = %v, want OfflineMetadataError", err)
-		}
-		if fetcher.calls != 0 {
-			t.Fatalf("fetcher calls = %d, want 0 in offline mode", fetcher.calls)
-		}
-	})
-
-	t.Run("invalid schema manifest is rejected", func(t *testing.T) {
-		data := manifestJSON(t)
-		data = []byte(strings.Replace(string(data), `"schema_version":1`, `"schema_version":2`, 1))
-		fetcher := &fakeFetcher{data: data}
-		loader := &ManifestLoader{Fetcher: fetcher}
-		_, err := loader.Load(context.Background(), LoadRequest{Source: enabledSource("example")})
-		var srcErr *SourceError
-		if !errors.As(err, &srcErr) || srcErr.Code() != "source.unavailable" {
-			t.Fatalf("Load() error = %v, want SourceError source.unavailable", err)
-		}
-	})
-
-	t.Run("manifest loader fetch failure is structured error", func(t *testing.T) {
-		fetcher := &fakeFetcher{err: errors.New("network disabled")}
-		loader := &ManifestLoader{Fetcher: fetcher}
-		_, err := loader.Load(context.Background(), LoadRequest{Source: enabledSource("example")})
-		var srcErr *SourceError
-		if !errors.As(err, &srcErr) {
-			t.Fatalf("Load() error = %v, want *SourceError", err)
-		}
-		if srcErr.Code() != "source.unavailable" {
-			t.Fatalf("SourceError.Code() = %q, want source.unavailable", srcErr.Code())
-		}
-		if !errors.Is(err, fetcher.err) {
-			t.Fatalf("Load() error does not wrap fetcher error: %v", err)
-		}
-	})
-
-	t.Run("nil fetcher fails closed", func(t *testing.T) {
-		loader := &ManifestLoader{}
-		if _, err := loader.Load(context.Background(), LoadRequest{Source: enabledSource("example")}); err == nil {
-			t.Fatal("Load() error = nil, want error")
-		}
-	})
 }
 
 func TestNewCatalogSourceValidation(t *testing.T) {
@@ -238,6 +63,7 @@ func TestNewCatalogSourceValidation(t *testing.T) {
 		{name: "control in location", sources: []Source{{ID: "example", Location: "https://example.invalid/\n", Enabled: true}}},
 		{name: "negative staleness", sources: []Source{{ID: "example", Location: "https://example.invalid/m.json", Enabled: true, StalenessSeconds: -1}}},
 		{name: "duplicate id", sources: []Source{enabledSource("example"), enabledSource("example")}},
+		{name: "invalid disabled source still rejected", sources: []Source{{ID: "Bad", Location: "https://example.invalid/m.json", Enabled: false}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -247,7 +73,7 @@ func TestNewCatalogSourceValidation(t *testing.T) {
 				t.Fatalf("NewCatalog() error = %v, want *InvalidSourceError", err)
 			}
 			if ise.Code() != "planner.source.invalid" {
-				t.Fatalf("Code() = %q", ise.Code())
+				t.Fatalf("Code() = %q, want planner.source.invalid", ise.Code())
 			}
 		})
 	}
@@ -257,20 +83,20 @@ func TestNewCatalogSourceValidation(t *testing.T) {
 	}
 }
 
-func TestSearchDeterministicOrderLiteralANDAndValidation(t *testing.T) {
+func TestSearchDeterministicOrderLiteralANDNameOnly(t *testing.T) {
 	t.Parallel()
 
 	packages := map[string][]Package{
 		"zeta": {
-			{Name: "tool", Version: "2.0-1", Arch: "any", Description: "shared Foo helper"},
-			{Name: "tool", Version: "1.0-1", Arch: "x86_64", Description: "shared Foo helper"},
-			{Name: "tool", Version: "1.0-1", Arch: "any", Description: "shared Foo helper"},
-			{Name: "alpha", Version: "1.0-1", Arch: "x86_64", Description: "literal a.c marker"},
+			testPackage("tool", "2.0-1", "any"),
+			testPackage("tool", "1.0-1", "x86_64"),
+			testPackage("a.c", "1.0-1", "x86_64"),
+			testPackage("FooTool", "1.0-1", "any"),
 		},
 		"beta": {
-			{Name: "tool", Version: "2.0-1", Arch: "any", Description: "shared Foo helper"},
-			{Name: "beta", Version: "1.0-1", Arch: "x86_64", Description: "unrelated description"},
-			{Name: "regex", Version: "1.0-1", Arch: "any", Description: "abc does not contain dot"},
+			testPackage("tool", "2.0-1", "any"),
+			testPackage("beta", "1.0-1", "x86_64"),
+			testPackage("regex", "1.0-1", "any"),
 		},
 	}
 	sources := []Source{enabledSource("zeta"), enabledSource("beta")}
@@ -279,27 +105,74 @@ func TestSearchDeterministicOrderLiteralANDAndValidation(t *testing.T) {
 		t.Fatalf("NewCatalog() error = %v", err)
 	}
 
-	// Literal AND across name/description, preserving source order then
-	// name/arch/version, and never collapsing same-source arch/version entries.
-	res, err := cat.Search([]string{"shared", "Foo"})
+	// Source order, then package name bytes, arch bytes, version bytes, filename.
+	cands := cat.Candidates()
+	gotCandOrder := make([]string, 0, len(cands))
+	for _, c := range cands {
+		gotCandOrder = append(gotCandOrder, c.Source.ID+":"+c.Name+":"+c.Arch+":"+c.Version)
+		if c.Description != nil {
+			t.Fatalf("candidate %q description = %v, want nil for manifest v1", c.Name, *c.Description)
+		}
+		if c.MetadataStatus != MetadataStatusIdentityOnly {
+			t.Fatalf("candidate %q metadata_status = %q, want identity_only", c.Name, c.MetadataStatus)
+		}
+	}
+	wantCandOrder := []string{
+		"zeta:FooTool:any:1.0-1",
+		"zeta:a.c:x86_64:1.0-1",
+		"zeta:tool:any:2.0-1",
+		"zeta:tool:x86_64:1.0-1",
+		"beta:beta:x86_64:1.0-1",
+		"beta:regex:any:1.0-1",
+		"beta:tool:any:2.0-1",
+	}
+	if !reflect.DeepEqual(gotCandOrder, wantCandOrder) {
+		t.Fatalf("candidate order = %v, want %v", gotCandOrder, wantCandOrder)
+	}
+
+	res, err := cat.Search([]string{"tool"})
 	if err != nil {
-		t.Fatalf("Search() error = %v", err)
+		t.Fatalf("Search(tool) error = %v", err)
 	}
-	got := make([]string, 0, len(res.Items))
-	for _, it := range res.Items {
-		got = append(got, it.Source.ID+":"+it.Name+":"+it.Arch+":"+it.Version)
-	}
+	got := itemOrder(res.Items)
 	want := []string{
-		"zeta:tool:any:1.0-1",
 		"zeta:tool:any:2.0-1",
 		"zeta:tool:x86_64:1.0-1",
 		"beta:tool:any:2.0-1",
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("search order = %v, want %v", got, want)
+		t.Fatalf("search(tool) order = %v, want %v", got, want)
 	}
 	if res.Freshness == nil || len(res.Freshness) != 2 {
 		t.Fatalf("freshness = %#v, want 2 records", res.Freshness)
+	}
+	for _, item := range res.Items {
+		if item.Description != nil {
+			t.Fatalf("search item %q description = %v, want nil", item.Name, *item.Description)
+		}
+	}
+
+	// Literal case-sensitive fixed-substring AND matching over package names only.
+	res, err = cat.Search([]string{"to", "ol"})
+	if err != nil {
+		t.Fatalf("Search(to,ol) error = %v", err)
+	}
+	if got := itemOrder(res.Items); !reflect.DeepEqual(got, want) {
+		t.Fatalf("search(to,ol) order = %v, want %v", got, want)
+	}
+	res, err = cat.Search([]string{"Tool"})
+	if err != nil {
+		t.Fatalf("Search(Tool) error = %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Name != "FooTool" {
+		t.Fatalf("case-sensitive Search(Tool) = %+v, want only FooTool", res.Items)
+	}
+	res, err = cat.Search([]string{"foo"})
+	if err != nil {
+		t.Fatalf("Search(foo) error = %v", err)
+	}
+	if len(res.Items) != 0 {
+		t.Fatalf("lowercase foo unexpectedly matched %+v", res.Items)
 	}
 
 	// Regex metacharacters are literal data, not regular expressions.
@@ -307,8 +180,8 @@ func TestSearchDeterministicOrderLiteralANDAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search(a.c) error = %v", err)
 	}
-	if len(res.Items) != 1 || res.Items[0].Name != "alpha" {
-		t.Fatalf("literal a.c search = %+v, want only alpha", res.Items)
+	if len(res.Items) != 1 || res.Items[0].Name != "a.c" {
+		t.Fatalf("literal a.c search = %+v, want only a.c", res.Items)
 	}
 	res, err = cat.Search([]string{"a.*c"})
 	if err != nil {
@@ -318,13 +191,13 @@ func TestSearchDeterministicOrderLiteralANDAndValidation(t *testing.T) {
 		t.Fatalf("regex-like term matched: %+v", res.Items)
 	}
 
-	// Case-sensitive literal fixed-string semantics.
-	res, err = cat.Search([]string{"foo"})
+	// Descriptions are unavailable, so description-like text never matches.
+	res, err = cat.Search([]string{"package"})
 	if err != nil {
-		t.Fatalf("Search(foo) error = %v", err)
+		t.Fatalf("Search(package) error = %v", err)
 	}
 	if len(res.Items) != 0 {
-		t.Fatalf("lowercase foo unexpectedly matched %+v", res.Items)
+		t.Fatalf("description-like term matched: %+v", res.Items)
 	}
 
 	// No matches is successful with a non-nil empty slice.
@@ -336,20 +209,9 @@ func TestSearchDeterministicOrderLiteralANDAndValidation(t *testing.T) {
 		t.Fatalf("items = %#v, want empty non-nil slice", res.Items)
 	}
 
-	// Empty description serializes as null via pointer.
-	packages["zeta"] = append(packages["zeta"], Package{Name: "nodesc", Version: "1", Arch: "any"})
-	cat, err = NewCatalog(context.Background(), sources, loaderFor(packages), Options{})
-	if err != nil {
-		t.Fatalf("NewCatalog() error = %v", err)
+	if err := ValidateSearchTerms([]string{"tool", "Foo"}); err != nil {
+		t.Fatalf("ValidateSearchTerms(valid) error = %v", err)
 	}
-	res, err = cat.Search([]string{"nodesc"})
-	if err != nil {
-		t.Fatalf("Search(nodesc) error = %v", err)
-	}
-	if len(res.Items) != 1 || res.Items[0].Description != nil {
-		t.Fatalf("nodesc item = %+v, want nil description", res.Items)
-	}
-
 	invalid := [][]string{
 		nil,
 		{},
@@ -363,21 +225,63 @@ func TestSearchDeterministicOrderLiteralANDAndValidation(t *testing.T) {
 		{"\xff"},
 	}
 	for _, terms := range invalid {
-		_, err := cat.Search(terms)
+		err := ValidateSearchTerms(terms)
 		var ie *InvalidInputError
 		if !errors.As(err, &ie) {
-			t.Fatalf("Search(%q) error = %v, want *InvalidInputError", terms, err)
+			t.Fatalf("ValidateSearchTerms(%q) error = %v, want *InvalidInputError", terms, err)
 		}
 		if ie.Code() != "usage.invalid_argument" {
-			t.Fatalf("Search(%q) code = %q", terms, ie.Code())
+			t.Fatalf("ValidateSearchTerms(%q) code = %q", terms, ie.Code())
+		}
+		if _, err := cat.Search(terms); errorCode(err) != errorCode(ie) {
+			t.Fatalf("Search(%q) error = %v, want code %q", terms, err, errorCode(ie))
 		}
 	}
 	tooMany := make([]string, maxSearchTerms+1)
 	for i := range tooMany {
 		tooMany[i] = "x"
 	}
-	if _, err := cat.Search(tooMany); err == nil {
-		t.Fatal("Search(>16 terms) error = nil, want error")
+	if err := ValidateSearchTerms(tooMany); err == nil {
+		t.Fatal("ValidateSearchTerms(>16 terms) error = nil, want error")
+	}
+}
+
+func itemOrder(items []SearchItem) []string {
+	got := make([]string, 0, len(items))
+	for _, it := range items {
+		got = append(got, it.Source.ID+":"+it.Name+":"+it.Arch+":"+it.Version)
+	}
+	return got
+}
+
+func TestEmptyLoadedSourceProducesEmptyResults(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
+		return &LoadedSource{Packages: []Package{}, FetchedAt: &now}, nil
+	})
+	cat, err := NewCatalog(context.Background(), []Source{enabledSource("empty")}, loader, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewCatalog() error = %v", err)
+	}
+	if cands := cat.Candidates(); cands == nil || len(cands) != 0 {
+		t.Fatalf("Candidates() = %#v, want empty non-nil slice", cands)
+	}
+	res, err := cat.Search([]string{"anything"})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if res.Items == nil || len(res.Items) != 0 {
+		t.Fatalf("Search items = %#v, want empty non-nil slice", res.Items)
+	}
+	if len(res.Freshness) != 1 || res.Freshness[0].Stale {
+		t.Fatalf("freshness = %+v, want one fresh record", res.Freshness)
+	}
+	_, err = cat.Info([]string{"anything"}, nil)
+	var nf *NotFoundError
+	if !errors.As(err, &nf) || nf.Code() != "package.not_found" {
+		t.Fatalf("Info() error = %v, want *NotFoundError", err)
 	}
 }
 
@@ -386,13 +290,12 @@ func TestInfoExactLookupNotFoundInstalledAndOrder(t *testing.T) {
 
 	packages := map[string][]Package{
 		"one": {
-			{Name: "dup", Version: "2.0-1", Arch: "any", Description: "any build"},
-			{Name: "dup", Version: "1.0-1", Arch: "x86_64", Description: "native build"},
-			{Name: "dup", Version: "1.0-1", Arch: "any", Description: "any old build"},
-			{Name: "other", Version: "3.0-1", Arch: "x86_64", Description: "other package"},
+			testPackage("dup", "2.0-1", "any"),
+			testPackage("dup", "1.0-1", "x86_64"),
+			testPackage("other", "3.0-1", "x86_64"),
 		},
 		"two": {
-			{Name: "dup", Version: "2.0-1", Arch: "any", Description: "other source"},
+			testPackage("dup", "2.0-1", "any"),
 		},
 	}
 	cat, err := NewCatalog(context.Background(), []Source{enabledSource("one"), enabledSource("two")}, loaderFor(packages), Options{})
@@ -409,10 +312,12 @@ func TestInfoExactLookupNotFoundInstalledAndOrder(t *testing.T) {
 		if !it.Installed || it.InstalledVersion == nil || *it.InstalledVersion != "1.0-1" {
 			t.Fatalf("unexpected installed fields: %+v", it)
 		}
+		if it.Description != nil {
+			t.Fatalf("info item %q description = %v, want nil", it.Name, *it.Description)
+		}
 		got = append(got, it.Source.ID+":"+it.Name+":"+it.Arch+":"+it.Version)
 	}
 	want := []string{
-		"one:dup:any:1.0-1",
 		"one:dup:any:2.0-1",
 		"one:dup:x86_64:1.0-1",
 		"two:dup:any:2.0-1",
@@ -425,18 +330,28 @@ func TestInfoExactLookupNotFoundInstalledAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Info(other) error = %v", err)
 	}
-	if len(res.Items) != 1 || res.Items[0].Installed || res.Items[0].InstalledVersion != nil {
+	if len(res.Items) != 1 || res.Items[0].Installed || res.Items[0].InstalledVersion != nil || res.Items[0].Description != nil {
 		t.Fatalf("unexpected uninstalled item: %+v", res.Items)
 	}
 
 	// Multiple targets are returned in deterministic catalog order regardless of
-	// request order (name bytes: dup < other).
+	// request order.
 	res, err = cat.Info([]string{"other", "dup"}, nil)
 	if err != nil {
 		t.Fatalf("Info(other, dup) error = %v", err)
 	}
-	if len(res.Items) != 5 || res.Items[0].Name != "dup" || res.Items[3].Name != "other" || res.Items[4].Source.ID != "two" {
-		t.Fatalf("multi-target info order = %+v", res.Items)
+	got = make([]string, 0, len(res.Items))
+	for _, it := range res.Items {
+		got = append(got, it.Source.ID+":"+it.Name+":"+it.Arch+":"+it.Version)
+	}
+	wantMulti := []string{
+		"one:dup:any:2.0-1",
+		"one:dup:x86_64:1.0-1",
+		"one:other:x86_64:3.0-1",
+		"two:dup:any:2.0-1",
+	}
+	if !reflect.DeepEqual(got, wantMulti) {
+		t.Fatalf("multi-target info order = %v, want %v", got, wantMulti)
 	}
 
 	// Any missing target fails the whole lookup (no partial data).
@@ -452,6 +367,9 @@ func TestInfoExactLookupNotFoundInstalledAndOrder(t *testing.T) {
 		t.Fatalf("unexpected NotFoundError: %+v code=%q", nf, nf.Code())
 	}
 
+	if err := ValidateInfoTargets([]string{"dup", "other"}); err != nil {
+		t.Fatalf("ValidateInfoTargets(valid) error = %v", err)
+	}
 	invalid := [][]string{
 		nil,
 		{},
@@ -463,14 +381,27 @@ func TestInfoExactLookupNotFoundInstalledAndOrder(t *testing.T) {
 		{"pkg with space"},
 	}
 	for _, targets := range invalid {
-		_, err := cat.Info(targets, nil)
+		err := ValidateInfoTargets(targets)
 		var ie *InvalidInputError
 		if !errors.As(err, &ie) {
-			t.Fatalf("Info(%q) error = %v, want *InvalidInputError", targets, err)
+			t.Fatalf("ValidateInfoTargets(%q) error = %v, want *InvalidInputError", targets, err)
 		}
 		if ie.Code() != "usage.invalid_target" {
-			t.Fatalf("Info(%q) code = %q", targets, ie.Code())
+			t.Fatalf("ValidateInfoTargets(%q) code = %q", targets, ie.Code())
 		}
+		if _, err := cat.Info(targets, nil); errorCode(err) != errorCode(ie) {
+			t.Fatalf("Info(%q) error = %v, want code %q", targets, err, errorCode(ie))
+		}
+	}
+	tooMany := make([]string, maxInfoTargets+1)
+	for i := range tooMany {
+		tooMany[i] = "pkg"
+	}
+	if err := ValidateInfoTargets(tooMany); errorCode(err) != "usage.invalid_target" {
+		t.Fatalf("ValidateInfoTargets(>max) error = %v, want usage.invalid_target", err)
+	}
+	if err := ValidateInfoTargets([]string{"ok", strings.Repeat("a", maxInfoOperandBytes)}); errorCode(err) != "usage.invalid_target" {
+		t.Fatalf("ValidateInfoTargets(oversized operands) error = %v, want usage.invalid_target", err)
 	}
 }
 
@@ -480,15 +411,20 @@ func TestDuplicateAndInvalidMetadataHandling(t *testing.T) {
 	tests := []struct {
 		name     string
 		packages []Package
-		wantDiag string
 	}{
 		{
-			name: "duplicate (name,arch,version)",
+			name: "duplicate (name,arch) with different version",
 			packages: []Package{
-				{Name: "dup", Version: "1", Arch: "x86_64"},
-				{Name: "dup", Version: "1", Arch: "x86_64"},
+				{Name: "dup", Version: "1", Arch: "x86_64", Filename: "a.pkg.tar.zst"},
+				{Name: "dup", Version: "2", Arch: "x86_64", Filename: "b.pkg.tar.zst"},
 			},
-			wantDiag: "planner.metadata.invalid",
+		},
+		{
+			name: "duplicate (name,arch) identical",
+			packages: []Package{
+				testPackage("dup", "1", "x86_64"),
+				testPackage("dup", "1", "x86_64"),
+			},
 		},
 		{
 			name: "duplicate filename",
@@ -496,34 +432,37 @@ func TestDuplicateAndInvalidMetadataHandling(t *testing.T) {
 				{Name: "one", Version: "1", Arch: "x86_64", Filename: "same.pkg.tar.zst"},
 				{Name: "two", Version: "1", Arch: "x86_64", Filename: "same.pkg.tar.zst"},
 			},
-			wantDiag: "planner.metadata.invalid",
 		},
 		{
 			name:     "invalid name",
 			packages: []Package{{Name: ".bad", Version: "1", Arch: "x86_64"}},
-			wantDiag: "planner.metadata.invalid",
 		},
 		{
 			name:     "invalid version",
 			packages: []Package{{Name: "ok", Version: "1 0", Arch: "x86_64"}},
-			wantDiag: "planner.metadata.invalid",
 		},
 		{
 			name:     "invalid arch",
 			packages: []Package{{Name: "ok", Version: "1", Arch: "x86-64"}},
-			wantDiag: "planner.metadata.invalid",
 		},
 		{
 			name:     "missing arch",
 			packages: []Package{{Name: "ok", Version: "1", Arch: ""}},
-			wantDiag: "planner.metadata.invalid",
+		},
+		{
+			name:     "negative size",
+			packages: []Package{{Name: "ok", Version: "1", Arch: "any", Size: -1}},
+		},
+		{
+			name:     "invalid filename",
+			packages: []Package{{Name: "ok", Version: "1", Arch: "any", Filename: "../escape.pkg.tar.zst"}},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			loader := loaderFor(map[string][]Package{
 				"bad":   tc.packages,
-				"valid": {{Name: "good", Version: "1", Arch: "any"}},
+				"valid": {testPackage("good", "1", "any")},
 			})
 			cat, err := NewCatalog(context.Background(), []Source{enabledSource("bad"), enabledSource("valid")}, loader, Options{})
 			if err != nil {
@@ -534,73 +473,114 @@ func TestDuplicateAndInvalidMetadataHandling(t *testing.T) {
 				t.Fatalf("candidates = %+v, want only valid source good", cands)
 			}
 			diags := cat.Diagnostics()
-			if len(diags) != 1 || diags[0].Code != tc.wantDiag {
-				t.Fatalf("diagnostics = %+v, want code %q", diags, tc.wantDiag)
+			if len(diags) != 1 || diags[0].Code != "planner.metadata.invalid" {
+				t.Fatalf("diagnostics = %+v, want planner.metadata.invalid", diags)
+			}
+			if diags[0].Severity != "error" || diags[0].Subject != "source:bad" {
+				t.Fatalf("unexpected diagnostic = %+v", diags[0])
 			}
 			// Invalid source contributes no candidates, so lookup is not found.
 			if matches := cat.Lookup("dup"); len(matches) != 0 {
 				t.Fatalf("Lookup(dup) = %+v, want none", matches)
 			}
+			freshness := cat.Freshness()
+			if len(freshness) != 2 || freshness[0].Source.ID != "bad" || freshness[1].Source.ID != "valid" {
+				t.Fatalf("freshness = %+v, want both sources in order", freshness)
+			}
+			if !freshness[0].Stale || freshness[0].FetchedAt != nil || freshness[0].Revision != nil {
+				t.Fatalf("invalid-source freshness = %+v, want stale with nil fetched_at/revision", freshness[0])
+			}
 		})
 	}
 
-	// Distinct versions and architectures with the same name are preserved.
+	// Distinct architectures with the same name are preserved.
 	loader := loaderFor(map[string][]Package{
 		"example": {
-			{Name: "dup", Version: "2", Arch: "any"},
-			{Name: "dup", Version: "1", Arch: "any"},
-			{Name: "dup", Version: "1", Arch: "x86_64"},
+			testPackage("dup", "2", "any"),
+			testPackage("dup", "1", "x86_64"),
+			testPackage("other", "1", "any"),
 		},
 	})
 	cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{})
 	if err != nil {
 		t.Fatalf("NewCatalog() error = %v", err)
 	}
-	if got := len(cat.Lookup("dup")); got != 3 {
-		t.Fatalf("len(Lookup(dup)) = %d, want 3 distinct entries", got)
+	if got := len(cat.Lookup("dup")); got != 2 {
+		t.Fatalf("len(Lookup(dup)) = %d, want 2 distinct arch entries", got)
+	}
+
+	// Filename uniqueness is per source; distinct sources may reuse a filename.
+	pkgs := []Package{
+		{Name: "dup", Version: "1", Arch: "any", Filename: "shared.pkg.tar.zst"},
+	}
+	cat, err = NewCatalog(context.Background(), []Source{enabledSource("one"), enabledSource("two")}, loaderFor(map[string][]Package{"one": pkgs, "two": pkgs}), Options{})
+	if err != nil {
+		t.Fatalf("NewCatalog(shared filename across sources) error = %v", err)
+	}
+	if got := len(cat.Candidates()); got != 2 {
+		t.Fatalf("len(Candidates()) = %d, want 2 across sources", got)
 	}
 }
 
-func TestAdaptManifestLabelsIdentityOnlyAndIgnoresRelationFields(t *testing.T) {
+func TestAdaptManifestMapsExplicitArchIdentityOnly(t *testing.T) {
 	t.Parallel()
 
 	m := &external.Manifest{
-		SchemaVersion: 1,
-		Name:          "example",
+		Schema:      external.SchemaV1,
+		Name:        "example",
+		Revision:    1,
+		GeneratedAt: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC),
 		Packages: []external.Package{
 			{
-				Name:        "foo",
-				Version:     "1.0-1",
-				Description: "Foo",
-				URL:         "https://example.invalid/foo.pkg.tar.zst",
-				Filename:    "foo-1.0-1-x86_64.pkg.tar.zst",
-				SHA256:      testSHA,
-				Size:        10,
-				Depends:     []string{"dep"},
-				Provides:    []string{"virt"},
-				Conflicts:   []string{"old"},
+				Name:     "foo",
+				Version:  "1.0-1",
+				Arch:     "x86_64",
+				Filename: "custom-name.pkg.tar.zst",
+				URL:      "https://example.invalid/foo.pkg.tar.zst",
+				SHA256:   testSHA,
+				Size:     10,
 			},
 			{
-				Name:        "bare",
-				Version:     "2.0-1",
-				Description: "Bare",
-				URL:         "https://example.invalid/bare.pkg.tar.zst",
-				Filename:    "custom-name.pkg.tar.zst",
-				SHA256:      testSHA,
-				Size:        10,
+				Name:     "bar",
+				Version:  "2.0-1",
+				Arch:     "any",
+				Filename: "bar-2.0-1-any.pkg.tar.zst",
+				URL:      "packages/bar.pkg.tar.zst",
+				SHA256:   testSHA,
+				Size:     20,
 			},
 		},
 	}
-	packages := AdaptManifest(m)
-	if len(packages) != 2 {
-		t.Fatalf("len(AdaptManifest) = %d, want 2", len(packages))
+	got := AdaptManifest(m)
+	want := []Package{
+		{
+			Name:     "foo",
+			Version:  "1.0-1",
+			Arch:     "x86_64",
+			Filename: "custom-name.pkg.tar.zst",
+			URL:      "https://example.invalid/foo.pkg.tar.zst",
+			SHA256:   testSHA,
+			Size:     10,
+		},
+		{
+			Name:     "bar",
+			Version:  "2.0-1",
+			Arch:     "any",
+			Filename: "bar-2.0-1-any.pkg.tar.zst",
+			URL:      "packages/bar.pkg.tar.zst",
+			SHA256:   testSHA,
+			Size:     20,
+		},
 	}
-	if packages[0].Arch != "x86_64" || packages[1].Arch != "any" {
-		t.Fatalf("derived archs = %q, %q; want x86_64, any", packages[0].Arch, packages[1].Arch)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AdaptManifest() = %+v, want %+v", got, want)
+	}
+	if got := AdaptManifest(nil); got != nil {
+		t.Fatalf("AdaptManifest(nil) = %#v, want nil", got)
 	}
 
 	loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
-		return &LoadedSource{Manifest: m}, nil
+		return &LoadedSource{Packages: AdaptManifest(m)}, nil
 	})
 	cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{})
 	if err != nil {
@@ -614,30 +594,20 @@ func TestAdaptManifestLabelsIdentityOnlyAndIgnoresRelationFields(t *testing.T) {
 		if c.MetadataStatus != MetadataStatusIdentityOnly {
 			t.Fatalf("candidate %q metadata_status = %q, want identity_only", c.Name, c.MetadataStatus)
 		}
+		if c.Description != nil {
+			t.Fatalf("candidate %q description = %v, want nil", c.Name, *c.Description)
+		}
+	}
+	if cands[0].Name != "bar" || cands[0].Arch != "any" || cands[1].Name != "foo" || cands[1].Arch != "x86_64" {
+		t.Fatalf("unexpected adapted candidates: %+v", cands)
 	}
 }
 
 func TestMetadataFailClosedHelpers(t *testing.T) {
 	t.Parallel()
 
-	m := &external.Manifest{
-		SchemaVersion: 1,
-		Name:          "example",
-		Packages: []external.Package{{
-			Name:        "foo",
-			Version:     "1.0-1",
-			Description: "Foo",
-			URL:         "https://example.invalid/foo.pkg.tar.zst",
-			Filename:    "foo-1.0-1-x86_64.pkg.tar.zst",
-			SHA256:      testSHA,
-			Size:        10,
-			Depends:     []string{"dep"},
-			Provides:    []string{"virt"},
-			Conflicts:   []string{"old"},
-		}},
-	}
-	loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
-		return &LoadedSource{Manifest: m}, nil
+	loader := loaderFor(map[string][]Package{
+		"example": {testPackage("foo", "1.0-1", "x86_64")},
 	})
 	cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{})
 	if err != nil {
@@ -714,6 +684,9 @@ func TestMetadataFailClosedHelpers(t *testing.T) {
 			t.Fatalf("complete candidate failed requirement %s: %v", req, err)
 		}
 	}
+	if err := EnsureResolutionMetadata(complete, MetadataRequirement("bogus")); err == nil {
+		t.Fatal("EnsureResolutionMetadata(unknown requirement) error = nil, want error")
+	}
 }
 
 func TestFreshnessComputationAndSourceOrder(t *testing.T) {
@@ -723,47 +696,69 @@ func TestFreshnessComputationAndSourceOrder(t *testing.T) {
 	fetchedFresh := now.Add(-10 * time.Second)
 	fetchedStale := now.Add(-48 * time.Hour)
 	fetchedFuture := now.Add(10 * time.Second)
+	fetchedDefaultFresh := now.Add(-86399 * time.Second)
+	fetchedDefaultBoundary := now.Add(-86400 * time.Second)
+	fetchedDefaultStale := now.Add(-86401 * time.Second)
 
-	type loadedByID struct {
+	type result struct {
 		loaded *LoadedSource
 		err    error
 	}
-	results := map[string]loadedByID{
+	results := map[string]result{
 		"fresh": {
 			loaded: &LoadedSource{
-				Packages:  []Package{{Name: "fresh", Version: "1", Arch: "any"}},
+				Packages:  []Package{testPackage("fresh", "1", "any")},
 				Revision:  42,
 				FetchedAt: &fetchedFresh,
 			},
 		},
 		"stale": {
 			loaded: &LoadedSource{
-				Packages:  []Package{{Name: "stale", Version: "1", Arch: "any"}},
+				Packages:  []Package{testPackage("stale", "1", "any")},
 				Revision:  "rev-7",
 				FetchedAt: &fetchedStale,
 			},
 		},
 		"future": {
 			loaded: &LoadedSource{
-				Packages:  []Package{{Name: "future", Version: "1", Arch: "any"}},
+				Packages:  []Package{testPackage("future", "1", "any")},
 				FetchedAt: &fetchedFuture,
 			},
 		},
 		"forcedstale": {
 			loaded: &LoadedSource{
-				Packages:    []Package{{Name: "forced", Version: "1", Arch: "any"}},
+				Packages:    []Package{testPackage("forced", "1", "any")},
 				FetchedAt:   &fetchedFresh,
 				StaleReason: "OFFLINE_CACHE",
 			},
 		},
 		"offlinecache": {
 			loaded: &LoadedSource{
-				Packages:  []Package{{Name: "cached", Version: "1", Arch: "any"}},
+				Packages:  []Package{testPackage("cached", "1", "any")},
+				Revision:  "cached-r",
 				FetchedAt: &fetchedFresh,
 				Offline:   true,
 			},
 		},
-		"failed": {err: &SourceError{CodeName: "source.unavailable", Err: errors.New("boom")}},
+		"defaultfresh": {
+			loaded: &LoadedSource{
+				Packages:  []Package{testPackage("defaultfresh", "1", "any")},
+				FetchedAt: &fetchedDefaultFresh,
+			},
+		},
+		"defaultboundary": {
+			loaded: &LoadedSource{
+				Packages:  []Package{testPackage("defaultboundary", "1", "any")},
+				FetchedAt: &fetchedDefaultBoundary,
+			},
+		},
+		"defaultstale": {
+			loaded: &LoadedSource{
+				Packages:  []Package{testPackage("defaultstale", "1", "any")},
+				FetchedAt: &fetchedDefaultStale,
+			},
+		},
+		"failed": {err: &SourceError{CodeName: "source.unavailable", Err: errors.New("raw-failure-secret")}},
 	}
 	calls := make([]string, 0)
 	loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
@@ -781,6 +776,9 @@ func TestFreshnessComputationAndSourceOrder(t *testing.T) {
 		{ID: "future", Location: "https://example.invalid/future", Enabled: true},
 		{ID: "forcedstale", Location: "https://example.invalid/forced", Enabled: true, StalenessSeconds: 60},
 		{ID: "offlinecache", Location: "https://example.invalid/cached", Enabled: true, StalenessSeconds: 60},
+		{ID: "defaultfresh", Location: "https://example.invalid/df", Enabled: true},
+		{ID: "defaultboundary", Location: "https://example.invalid/db", Enabled: true},
+		{ID: "defaultstale", Location: "https://example.invalid/ds", Enabled: true},
 		{ID: "failed", Location: "https://example.invalid/failed", Enabled: true},
 		{ID: "disabled", Location: "https://example.invalid/disabled", Enabled: false},
 	}
@@ -788,19 +786,25 @@ func TestFreshnessComputationAndSourceOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCatalog() error = %v", err)
 	}
-	if want := []string{"fresh", "stale", "future", "forcedstale", "offlinecache", "failed"}; !reflect.DeepEqual(calls, want) {
-		t.Fatalf("loader calls = %v, want %v (disabled skipped)", calls, want)
+	wantCalls := []string{"fresh", "stale", "future", "forcedstale", "offlinecache", "defaultfresh", "defaultboundary", "defaultstale", "failed"}
+	if !reflect.DeepEqual(calls, wantCalls) {
+		t.Fatalf("loader calls = %v, want %v (disabled skipped)", calls, wantCalls)
 	}
 
 	f := cat.Freshness()
-	if len(f) != 6 {
-		t.Fatalf("len(Freshness()) = %d, want 6", len(f))
+	if len(f) != len(wantCalls) {
+		t.Fatalf("len(Freshness()) = %d, want %d", len(f), len(wantCalls))
+	}
+	for i, item := range f {
+		if item.Source.ID != wantCalls[i] {
+			t.Fatalf("freshness[%d] source = %q, want %q", i, item.Source.ID, wantCalls[i])
+		}
 	}
 	byID := make(map[string]DataFreshness, len(f))
 	for _, item := range f {
 		byID[item.Source.ID] = item
 	}
-	if fres := byID["fresh"]; fres.Offline || fres.Stale || fres.Revision != int64(42) || fres.AgeSeconds == nil || *fres.AgeSeconds != 10 {
+	if fres := byID["fresh"]; fres.Offline || fres.Stale || fres.Revision != int64(42) || fres.AgeSeconds == nil || *fres.AgeSeconds != 10 || fres.FetchedAt == nil || *fres.FetchedAt != "2026-12-20T11:59:50Z" {
 		t.Fatalf("fresh freshness = %+v", fres)
 	}
 	if fres := byID["stale"]; !fres.Stale || fres.Revision != "rev-7" || fres.AgeSeconds == nil || *fres.AgeSeconds != 172800 {
@@ -812,39 +816,214 @@ func TestFreshnessComputationAndSourceOrder(t *testing.T) {
 	if fres := byID["forcedstale"]; !fres.Stale || fres.Offline {
 		t.Fatalf("forced stale freshness = %+v", fres)
 	}
-	if fres := byID["offlinecache"]; !fres.Offline || fres.Stale {
-		t.Fatalf("offline cache freshness = %+v", fres)
+	if fres := byID["offlinecache"]; !fres.Offline || !fres.Stale || fres.Revision != "cached-r" || fres.AgeSeconds == nil || *fres.AgeSeconds != 10 || fres.FetchedAt == nil {
+		t.Fatalf("offline cache freshness = %+v, want offline and stale with cached labels", fres)
+	}
+	if fres := byID["defaultfresh"]; fres.Stale || fres.AgeSeconds == nil || *fres.AgeSeconds != 86399 {
+		t.Fatalf("default fresh freshness = %+v", fres)
+	}
+	if fres := byID["defaultboundary"]; fres.Stale || fres.AgeSeconds == nil || *fres.AgeSeconds != 86400 {
+		t.Fatalf("default boundary freshness = %+v", fres)
+	}
+	if fres := byID["defaultstale"]; !fres.Stale || fres.AgeSeconds == nil || *fres.AgeSeconds != 86401 {
+		t.Fatalf("default stale freshness = %+v", fres)
 	}
 	if fres := byID["failed"]; !fres.Stale || fres.FetchedAt != nil || fres.AgeSeconds != nil || fres.Revision != nil || fres.Offline {
-		t.Fatalf("failed freshness = %+v", fres)
+		t.Fatalf("failed freshness = %+v, want stale with nil fetched_at/revision/age", fres)
 	}
 
-	// Failure diagnostic keeps source order and structured code.
+	// Failure diagnostic keeps source order, structured code, fixed message,
+	// and never exposes raw loader error text.
 	diags := cat.Diagnostics()
 	if len(diags) != 1 || diags[0].Subject != "source:failed" {
 		t.Fatalf("diagnostics = %+v, want source:failed", diags)
 	}
+	diag := diags[0]
+	if diag.Code != "source.unavailable" || diag.Severity != "error" || diag.Stage != "resolve" {
+		t.Fatalf("unexpected failure diagnostic: %+v", diag)
+	}
+	if diag.Message != `external source "failed" could not be loaded` {
+		t.Fatalf("diagnostic message = %q, want fixed bounded message", diag.Message)
+	}
+	if len(diag.Details) != 1 {
+		t.Fatalf("diagnostic details = %+v, want only source ref", diag.Details)
+	}
+	if ref, ok := diag.Details["source"].(SourceRef); !ok || ref != (SourceRef{Kind: SourceKindExternal, ID: "failed"}) {
+		t.Fatalf("diagnostic details source = %#v", diag.Details["source"])
+	}
+	encoded, err := json.Marshal(diags)
+	if err != nil {
+		t.Fatalf("marshal diagnostics: %v", err)
+	}
+	if strings.Contains(string(encoded), "raw-failure-secret") {
+		t.Fatalf("diagnostics leaked raw loader error: %s", encoded)
+	}
+	if len(cat.Candidates()) != 8 {
+		t.Fatalf("len(Candidates()) = %d, want 8", len(cat.Candidates()))
+	}
+}
 
-	// Offline mode labels all freshness offline and fails closed without
-	// network if using the default ManifestLoader (injected here via fake).
-	offlineLoader := &ManifestLoader{Fetcher: &fakeFetcher{data: manifestJSON(t)}}
-	offlineCat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, offlineLoader, Options{
+func TestOfflineCatalogForcesOfflineAndStale(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	fetched := now.Add(-5 * time.Second)
+	gotOfflineFlag := false
+	loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
+		gotOfflineFlag = req.Offline
+		return &LoadedSource{
+			Packages:  []Package{testPackage("cached", "1", "any")},
+			Revision:  5,
+			FetchedAt: &fetched,
+		}, nil
+	})
+	cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{
 		Offline: true,
 		Now:     func() time.Time { return now },
 	})
 	if err != nil {
-		t.Fatalf("NewCatalog(offline) error = %v", err)
+		t.Fatalf("NewCatalog() error = %v", err)
 	}
-	if got := len(offlineCat.Candidates()); got != 0 {
-		t.Fatalf("offline candidates = %d, want 0", got)
+	if !gotOfflineFlag {
+		t.Fatal("loader request.Offline = false, want true")
 	}
-	offDiags := offlineCat.Diagnostics()
-	if len(offDiags) != 1 || offDiags[0].Code != "offline.metadata_unavailable" {
-		t.Fatalf("offline diagnostics = %+v", offDiags)
+	if got := len(cat.Candidates()); got != 1 {
+		t.Fatalf("len(Candidates()) = %d, want 1 cached candidate", got)
 	}
-	offFresh := offlineCat.Freshness()
-	if len(offFresh) != 1 || !offFresh[0].Offline || !offFresh[0].Stale {
-		t.Fatalf("offline freshness = %+v", offFresh)
+	fresh := cat.Freshness()
+	if len(fresh) != 1 {
+		t.Fatalf("freshness = %+v, want one record", fresh)
+	}
+	f := fresh[0]
+	if !f.Offline || !f.Stale {
+		t.Fatalf("offline freshness = %+v, want offline=true stale=true", f)
+	}
+	if f.Revision != int64(5) || f.FetchedAt == nil || *f.FetchedAt != "2026-12-20T11:59:55Z" || f.AgeSeconds == nil || *f.AgeSeconds != 5 {
+		t.Fatalf("offline freshness labels = %+v, want cached metadata labels retained", f)
+	}
+
+	// Offline plain loader errors use the canonical offline code without raw text.
+	offlineErrLoader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
+		return nil, errors.New("offline-raw-secret")
+	})
+	cat, err = NewCatalog(context.Background(), []Source{enabledSource("example")}, offlineErrLoader, Options{
+		Offline: true,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewCatalog(offline error) error = %v", err)
+	}
+	diags := cat.Diagnostics()
+	if len(diags) != 1 || diags[0].Code != "offline.metadata_unavailable" {
+		t.Fatalf("offline diagnostics = %+v, want offline.metadata_unavailable", diags)
+	}
+	encoded, err := json.Marshal(diags)
+	if err != nil {
+		t.Fatalf("marshal diagnostics: %v", err)
+	}
+	if strings.Contains(string(encoded), "offline-raw-secret") {
+		t.Fatalf("offline diagnostics leaked raw error: %s", encoded)
+	}
+	f = cat.Freshness()[0]
+	if !f.Offline || !f.Stale || f.FetchedAt != nil || f.Revision != nil || f.AgeSeconds != nil {
+		t.Fatalf("offline failed freshness = %+v, want offline stale with nil labels", f)
+	}
+}
+
+func TestDiagnosticsHideRawErrorsAndPreserveCodes(t *testing.T) {
+	t.Parallel()
+
+	const rawSecret = "raw-secret https://user:password@internal.invalid/path"
+
+	t.Run("default code and fixed message", func(t *testing.T) {
+		loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
+			return nil, errors.New(rawSecret)
+		})
+		cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{})
+		if err != nil {
+			t.Fatalf("NewCatalog() error = %v", err)
+		}
+		diags := cat.Diagnostics()
+		if len(diags) != 1 || diags[0].Code != "source.unavailable" {
+			t.Fatalf("diagnostics = %+v, want source.unavailable", diags)
+		}
+		checkSanitizedDiagnostic(t, diags[0], rawSecret)
+	})
+
+	t.Run("coder code preserved", func(t *testing.T) {
+		loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
+			return nil, &SourceError{
+				Source:   SourceRef{Kind: SourceKindExternal, ID: req.Source.ID},
+				CodeName: "verify.signature_invalid",
+				Err:      errors.New(rawSecret),
+			}
+		})
+		cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{})
+		if err != nil {
+			t.Fatalf("NewCatalog() error = %v", err)
+		}
+		diags := cat.Diagnostics()
+		if len(diags) != 1 || diags[0].Code != "verify.signature_invalid" {
+			t.Fatalf("diagnostics = %+v, want verify.signature_invalid", diags)
+		}
+		checkSanitizedDiagnostic(t, diags[0], rawSecret)
+	})
+
+	t.Run("invalid metadata sanitized with canonical code", func(t *testing.T) {
+		const rawFilename = "raw-secret-dup.pkg.tar.zst"
+		fetched := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
+			return &LoadedSource{
+				Packages: []Package{
+					{Name: "one", Version: "1", Arch: "x86_64", Filename: rawFilename},
+					{Name: "two", Version: "1", Arch: "x86_64", Filename: rawFilename},
+				},
+				Revision:  3,
+				FetchedAt: &fetched,
+			}, nil
+		})
+		cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{})
+		if err != nil {
+			t.Fatalf("NewCatalog() error = %v", err)
+		}
+		if got := len(cat.Candidates()); got != 0 {
+			t.Fatalf("len(Candidates()) = %d, want 0", got)
+		}
+		diags := cat.Diagnostics()
+		if len(diags) != 1 || diags[0].Code != "planner.metadata.invalid" {
+			t.Fatalf("diagnostics = %+v, want planner.metadata.invalid", diags)
+		}
+		if diags[0].Message != `external source "example" metadata is invalid and contributes no candidates` {
+			t.Fatalf("diagnostic message = %q, want fixed message", diags[0].Message)
+		}
+		checkSanitizedDiagnostic(t, diags[0], rawFilename)
+		fresh := cat.Freshness()
+		if len(fresh) != 1 || !fresh[0].Stale || fresh[0].FetchedAt != nil || fresh[0].Revision != nil || fresh[0].AgeSeconds != nil {
+			t.Fatalf("invalid metadata freshness = %+v, want stale with nil fetched_at/revision", fresh)
+		}
+	})
+}
+
+func checkSanitizedDiagnostic(t *testing.T, d Diagnostic, forbidden string) {
+	t.Helper()
+	if d.Severity != "error" || d.Stage != "resolve" {
+		t.Fatalf("unexpected diagnostic severity/stage: %+v", d)
+	}
+	if len(d.Details) != 1 {
+		t.Fatalf("diagnostic details = %+v, want only source ref", d.Details)
+	}
+	if _, ok := d.Details["error"]; ok {
+		t.Fatalf("diagnostic details include raw error key: %+v", d.Details)
+	}
+	if ref, ok := d.Details["source"].(SourceRef); !ok || ref.Kind != SourceKindExternal {
+		t.Fatalf("diagnostic source detail = %#v", d.Details["source"])
+	}
+	encoded, err := json.Marshal(d)
+	if err != nil {
+		t.Fatalf("marshal diagnostic: %v", err)
+	}
+	if strings.Contains(string(encoded), forbidden) {
+		t.Fatalf("diagnostic leaked raw text %q: %s", forbidden, encoded)
 	}
 }
 
@@ -856,11 +1035,11 @@ func TestNilLoadedSourceAndRevisionValidation(t *testing.T) {
 		case "nil":
 			return nil, nil
 		case "badrev":
-			return &LoadedSource{Revision: 1.5, Packages: []Package{{Name: "x", Version: "1", Arch: "any"}}}, nil
+			return &LoadedSource{Revision: 1.5, Packages: []Package{testPackage("x", "1", "any")}}, nil
 		case "empty":
 			return &LoadedSource{}, nil
 		default:
-			return &LoadedSource{Packages: []Package{{Name: "ok", Version: "1", Arch: "any"}}}, nil
+			return &LoadedSource{Packages: []Package{testPackage("ok", "1", "any")}}, nil
 		}
 	})
 	cat, err := NewCatalog(context.Background(), []Source{
@@ -883,6 +1062,20 @@ func TestNilLoadedSourceAndRevisionValidation(t *testing.T) {
 		if d.Code != "planner.metadata.invalid" {
 			t.Fatalf("diagnostic code = %q, want planner.metadata.invalid", d.Code)
 		}
+		if len(d.Details) != 1 {
+			t.Fatalf("diagnostic details = %+v, want only source ref", d.Details)
+		}
+	}
+	freshness := cat.Freshness()
+	if len(freshness) != 4 {
+		t.Fatalf("len(Freshness()) = %d, want 4", len(freshness))
+	}
+	for _, id := range []string{"nil", "badrev", "empty"} {
+		for _, f := range freshness {
+			if f.Source.ID == id && (!f.Stale || f.FetchedAt != nil || f.Revision != nil || f.AgeSeconds != nil) {
+				t.Fatalf("invalid source %q freshness = %+v, want stale with nil labels", id, f)
+			}
+		}
 	}
 }
 
@@ -894,8 +1087,8 @@ func TestJSONShapesMatchContract(t *testing.T) {
 	loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
 		return &LoadedSource{
 			Packages: []Package{
-				{Name: "foo", Version: "1.0-1", Arch: "x86_64", Description: "Foo package"},
-				{Name: "nodesc", Version: "1.0-1", Arch: "any"},
+				testPackage("foo", "1.0-1", "x86_64"),
+				testPackage("nodesc", "1.0-1", "any"),
 			},
 			Revision:  7,
 			FetchedAt: &fetched,
@@ -906,7 +1099,27 @@ func TestJSONShapesMatchContract(t *testing.T) {
 		t.Fatalf("NewCatalog() error = %v", err)
 	}
 
-	searchJSON, err := json.Marshal(cat.mustSearch(t, []string{"foo"}))
+	// Candidate JSON keeps a nullable description field that is always null.
+	candJSON, err := json.Marshal(cat.Candidates()[0])
+	if err != nil {
+		t.Fatalf("marshal candidate: %v", err)
+	}
+	var candDoc map[string]any
+	if err := json.Unmarshal(candJSON, &candDoc); err != nil {
+		t.Fatalf("unmarshal candidate: %v", err)
+	}
+	if v, ok := candDoc["description"]; !ok || v != nil {
+		t.Fatalf("candidate description = %v (present=%v), want present null", v, ok)
+	}
+	if candDoc["metadata_status"] != "identity_only" {
+		t.Fatalf("candidate metadata_status = %v", candDoc["metadata_status"])
+	}
+
+	searchRes, err := cat.Search([]string{"foo"})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	searchJSON, err := json.Marshal(searchRes)
 	if err != nil {
 		t.Fatalf("marshal search: %v", err)
 	}
@@ -921,8 +1134,11 @@ func TestJSONShapesMatchContract(t *testing.T) {
 			t.Fatalf("SearchItem missing field %q: %s", field, searchJSON)
 		}
 	}
-	if item["description"] != "Foo package" {
-		t.Fatalf("unexpected search description: %v", item["description"])
+	if item["description"] != nil {
+		t.Fatalf("search description = %v, want null for manifest v1", item["description"])
+	}
+	if item["name"] != "foo" || item["version"] != "1.0-1" || item["arch"] != "x86_64" {
+		t.Fatalf("unexpected search item identity: %v", item)
 	}
 	source := item["source"].(map[string]any)
 	if source["kind"] != "external" || source["id"] != "example" {
@@ -954,33 +1170,34 @@ func TestJSONShapesMatchContract(t *testing.T) {
 	}
 	first := infoItems[0].(map[string]any)
 	second := infoItems[1].(map[string]any)
-	if first["installed"] != true || first["installed_version"] != "0.9-1" {
+	if _, ok := first["description"]; !ok || first["description"] != nil {
+		t.Fatalf("first info description = %v, want present null", first["description"])
+	}
+	if _, ok := second["description"]; !ok || second["description"] != nil {
+		t.Fatalf("second info description = %v, want present null", second["description"])
+	}
+	if first["name"] != "foo" || first["installed"] != true || first["installed_version"] != "0.9-1" {
 		t.Fatalf("unexpected installed JSON: %v", first)
 	}
-	if second["description"] != nil {
-		t.Fatalf("empty description JSON = %v, want null", second["description"])
-	}
-	if second["installed"] != false || second["installed_version"] != nil {
+	if second["name"] != "nodesc" || second["installed"] != false || second["installed_version"] != nil {
 		t.Fatalf("unexpected uninstalled JSON: %v", second)
 	}
-}
-
-func (c *Catalog) mustSearch(t *testing.T, terms []string) *SearchResult {
-	t.Helper()
-	res, err := c.Search(terms)
-	if err != nil {
-		t.Fatalf("Search(%q) error = %v", terms, err)
-	}
-	return res
 }
 
 func TestCatalogCopiesAreDefensive(t *testing.T) {
 	t.Parallel()
 
+	fetched := time.Date(2026, 12, 20, 11, 59, 55, 0, time.UTC)
 	loader := LoaderFunc(func(ctx context.Context, req LoadRequest) (*LoadedSource, error) {
-		return &LoadedSource{Packages: []Package{{Name: "foo", Version: "1", Arch: "any", Description: "Foo"}}}, nil
+		if req.Source.ID == "fail" {
+			return nil, errors.New("failure")
+		}
+		return &LoadedSource{
+			Packages:  []Package{testPackage("foo", "1", "any")},
+			FetchedAt: &fetched,
+		}, nil
 	})
-	cat, err := NewCatalog(context.Background(), []Source{enabledSource("example")}, loader, Options{})
+	cat, err := NewCatalog(context.Background(), []Source{enabledSource("example"), enabledSource("fail")}, loader, Options{})
 	if err != nil {
 		t.Fatalf("NewCatalog() error = %v", err)
 	}
@@ -995,11 +1212,23 @@ func TestCatalogCopiesAreDefensive(t *testing.T) {
 		t.Fatalf("Lookup leaked internal state: %q", got)
 	}
 	fresh := cat.Freshness()
-	if len(fresh) != 1 {
+	if len(fresh) != 2 {
 		t.Fatalf("freshness len = %d", len(fresh))
 	}
 	fresh[0].Offline = true
+	*fresh[0].FetchedAt = "mutated"
 	if cat.Freshness()[0].Offline {
 		t.Fatal("Freshness leaked internal state")
+	}
+	if got := *cat.Freshness()[0].FetchedAt; got != "2026-12-20T11:59:55Z" {
+		t.Fatalf("Freshness fetched_at leaked pointer state: %q", got)
+	}
+	diags := cat.Diagnostics()
+	if len(diags) != 1 {
+		t.Fatalf("diagnostics = %+v, want 1", diags)
+	}
+	diags[0].Details["source"] = "mutated"
+	if _, ok := cat.Diagnostics()[0].Details["source"].(SourceRef); !ok {
+		t.Fatalf("Diagnostics leaked details map state: %+v", cat.Diagnostics()[0].Details)
 	}
 }
