@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"pscku/internal/aur"
+	"pscku/internal/aurgit"
 	"pscku/internal/aurmeta"
 	"pscku/internal/buildinfo"
+	"pscku/internal/buildsandbox"
 	"pscku/internal/cliargs"
 	"pscku/internal/config"
 	"pscku/internal/doctor"
@@ -74,6 +76,13 @@ type Deps struct {
 	AURClient     aurmeta.Client
 	Elevation     ElevationRunner
 	KeyringRunner keyring.Runner
+
+	// GitRunner, BuildHost, and BuildRunner are AUR review/build seams. They
+	// are never defaulted inside New; RunMain wires the fixed production
+	// implementations and tests inject deterministic fakes.
+	GitRunner   aurgit.Runner
+	BuildHost   buildsandbox.Host
+	BuildRunner buildsandbox.InvocationRunner
 
 	PacmanConfig     *pacmanconf.Config
 	LoadPacmanConfig func() (*pacmanconf.Config, error)
@@ -143,6 +152,9 @@ func RunMain(ctx context.Context, argv []string) int {
 		AURClient:        aur.New(aur.DefaultBaseURL),
 		Elevation:        elev,
 		KeyringRunner:    keyring.ExecRunner{},
+		GitRunner:        aurgit.ExecRunner{},
+		BuildHost:        buildsandbox.DefaultHost(),
+		BuildRunner:      buildsandbox.NewBwrapRunner(),
 		SystemConfigPath: config.SystemConfigPath,
 		ExternalServices: func(p paths.Paths, offline bool, now func() time.Time, validate func(context.Context, string, string) (bool, error)) (externalsource.Loader, error) {
 			return externalsource.New(externalsource.Options{
@@ -729,17 +741,8 @@ func mapError(err error) *appFailure {
 			exit: errs.ExitCode(errsErr),
 		}
 	}
-	var aurErr *aurmeta.Error
-	if errors.As(err, &aurErr) {
-		exit := aurErr.ExitStatus
-		if exit == 0 {
-			exit = errs.ExitForCode(aurErr.ErrorCode)
-		}
-		ce := errs.NewErrorWithDetails(aurErr.ErrorCode, aurErr.Message, cloneDetails(aurErr.Details))
-		return &appFailure{
-			err:  jsonout.Error{Code: ce.Code, Message: ce.Message, Details: ce.Details, Hint: hintFromDetails(aurErr.Details)},
-			exit: exit,
-		}
+	if fail := mapAURError(err); fail != nil {
+		return fail
 	}
 	if fail := mapExternalError(err); fail != nil {
 		return fail

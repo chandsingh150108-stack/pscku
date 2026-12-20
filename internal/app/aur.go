@@ -87,52 +87,6 @@ func requireSingleAURPkgbase(operation string, operands []string) (string, *appF
 	return pkgbase, nil
 }
 
-func (a *App) cmdAURReview(ctx context.Context, inv *invocation, operands []string) outcome {
-	pkgbase, fail := requireSingleAURPkgbase("aur.review", operands)
-	if fail != nil {
-		return outcome{fail: fail}
-	}
-	if inv.opts.CommitSet {
-		if err := aurmeta.ValidateCommit(inv.opts.Commit); err != nil {
-			return outcome{fail: mapError(err)}
-		}
-	}
-	return outcome{fail: newFailure(
-		errs.CodeReviewRequired,
-		"AUR review is not implemented in v0.1; no repository was fetched and no approval was recorded",
-		"interactive review of fetched AUR commits is not available in v0.1; git and PKGBUILD execution were not run",
-		map[string]any{
-			"operation":   "aur.review",
-			"pkgbase":     pkgbase,
-			"implemented": false,
-			"reason":      "not_implemented_v0_1",
-		},
-		errs.ExitPolicy)}
-}
-
-func (a *App) cmdAURBuild(ctx context.Context, inv *invocation, operands []string) outcome {
-	pkgbase, fail := requireSingleAURPkgbase("aur.build", operands)
-	if fail != nil {
-		return outcome{fail: fail}
-	}
-	if inv.opts.CommitSet {
-		if err := aurmeta.ValidateCommit(inv.opts.Commit); err != nil {
-			return outcome{fail: mapError(err)}
-		}
-	}
-	return outcome{fail: newFailure(
-		errs.CodePolicyRefused,
-		"AUR build is not available in v0.1; no repository was fetched, no sandbox ran, and no package was built",
-		"reviewed AUR build support is not implemented in v0.1; git, makepkg, and PKGBUILD execution were not run",
-		map[string]any{
-			"operation":   "aur.build",
-			"pkgbase":     pkgbase,
-			"implemented": false,
-			"reason":      "not_implemented_v0_1",
-		},
-		errs.ExitPolicy)}
-}
-
 func (a *App) cmdAURInstall(ctx context.Context, inv *invocation, operands []string) outcome {
 	pkgbase, fail := requireSingleAURPkgbase("aur.install", operands)
 	if fail != nil {
