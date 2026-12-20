@@ -9,10 +9,18 @@
 //
 // Important limitation: AuditPKGBUILD is a best-effort static heuristic for
 // obvious dangerous patterns. It is NOT a sandbox and must not be treated as a
-// security boundary. PKGBUILD scripts can trivially evade line-based pattern
-// checks through variables, aliases, encoding, line continuations, or helper
-// scripts. Actually executing a PKGBUILD must be isolated (for example in a
-// container, VM, or unprivileged namespace).
+// security boundary. Its findings are advisory warnings only; they are never a
+// blocking security verdict and never by themselves authorize execution.
+// PKGBUILD scripts can trivially evade line-based pattern checks through
+// variables, aliases, encoding, line continuations, or helper scripts. Actually
+// executing a PKGBUILD must be isolated (for example in the fixed v1 bwrap
+// sandbox, not on the host).
+//
+// This package provides low-level, unprivileged helpers. It never invokes a
+// shell, never adds makepkg install/sync-dependency/integrity-bypass flags, and
+// never falls back to unsandboxed host execution. Callers are responsible for
+// supplying a Runner that executes makepkg inside the fixed v1 bwrap sandbox
+// and for passing an allowlisted environment (including private HOME/TMPDIR).
 package aurbuild
 
 import (
@@ -28,8 +36,10 @@ import (
 )
 
 const (
-	aurCloneBase  = "https://aur.archlinux.org/"
-	maxPackageLen = 255
+	aurCloneBase    = "https://aur.archlinux.org/"
+	maxPackageLen   = 255
+	maxSRCINFOBytes = 8 << 20
+	maxSRCINFOLine  = 4 << 20
 )
 
 var (
@@ -103,6 +113,9 @@ func Prepare(ctx context.Context, r Runner, root, pkg string) (string, error) {
 	if root == "" {
 		return "", errors.New("aurbuild: empty workspace root")
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("aurbuild: prepare %s: %w", pkg, err)
+	}
 
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
@@ -119,7 +132,11 @@ func Prepare(ctx context.Context, r Runner, root, pkg string) (string, error) {
 		return "", fmt.Errorf("aurbuild: workspace root %q is not a directory", absRoot)
 	}
 
-	dir, err := os.MkdirTemp(absRoot, "aurbuild-"+pkg+"-")
+	prefixPkg := pkg
+	if len(prefixPkg) > 48 {
+		prefixPkg = prefixPkg[:48]
+	}
+	dir, err := os.MkdirTemp(absRoot, "aurbuild-"+prefixPkg+"-")
 	if err != nil {
 		return "", fmt.Errorf("aurbuild: create workspace: %w", err)
 	}
@@ -132,7 +149,12 @@ func Prepare(ctx context.Context, r Runner, root, pkg string) (string, error) {
 
 	url := aurCloneBase + pkg + ".git"
 	args := []string{"clone", "--depth=1", url, dir}
-	env := currentEnv("GIT_TERMINAL_PROMPT=0")
+	// Disable prompts, user/system Git configuration, and credential helpers.
+	env := currentEnv(
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
 	if err := r.Run(ctx, absRoot, env, "git", args...); err != nil {
 		rmErr := os.RemoveAll(dir)
 		cloneErr := fmt.Errorf("aurbuild: clone %s: %w", pkg, err)
@@ -151,9 +173,15 @@ func Prepare(ctx context.Context, r Runner, root, pkg string) (string, error) {
 // The input slice is never modified. Variables removed include dynamic loader
 // variables (all "LD_*"), shell startup/function hooks (BASH_ENV, ENV,
 // BASH_FUNC_*, ...), git configuration/redirection variables (all "GIT_*"),
-// privilege helper variables (all "SUDO_*"), make flag injection, and makepkg
-// output/path overrides such as PKGDEST, SRCDEST, BUILDDIR, DESTDIR, PKGEXT.
-// PATH, HOME and ordinary variables are preserved.
+// privilege helper variables (all "SUDO_*", PSCKU_ELEVATE,
+// PSCKU_DESKTOP_OVERRIDE), interpreter injection prefixes ("PYTHON*",
+// "PERL*"), credential/agent variables (SSH_*, GNUPGHOME, ASKPASS, ...),
+// proxy variables, make flag injection, and makepkg configuration/output/path
+// overrides such as MAKEPKG_CONF, PACMAN_AUTH, PKGDEST, SRCDEST, BUILDDIR,
+// DESTDIR, PKGEXT. Caller TMPDIR/TEMP/TMP and display/session variables are
+// also dropped, as is the caller HOME. PATH and ordinary variables are
+// preserved; production callers must provide the fixed private HOME/TMPDIR
+// from the sandbox.
 func SanitizeEnv(env []string) []string {
 	if env == nil {
 		return nil
@@ -191,6 +219,8 @@ var dangerousEnvExact = map[string]struct{}{
 	"ZDOTDIR":        {},
 	"FPATH":          {},
 	"CONFIG_SHELL":   {},
+	"LESSOPEN":       {},
+	"LESSCLOSE":      {},
 	// Dynamic linker / libc helpers not covered by the LD_ prefix.
 	"GCONV_PATH":       {},
 	"LOCPATH":          {},
@@ -201,9 +231,14 @@ var dangerousEnvExact = map[string]struct{}{
 	"NLSPATH":          {},
 	"GETCONF_DIR":      {},
 	"RESOLV_HOST_CONF": {},
-	// Build tool flag injection.
+	// Build tool configuration, flag injection, and package-manager auth.
 	"MAKEFLAGS":    {},
+	"MFLAGS":       {},
 	"GNUMAKEFLAGS": {},
+	"MAKEPKG_CONF": {},
+	"PACMAN_AUTH":  {},
+	"PACMAN":       {},
+	"PACMAN_CONF":  {},
 	// makepkg path/output overrides and generic install root overrides.
 	"PKGDEST":    {},
 	"SRCDEST":    {},
@@ -213,8 +248,35 @@ var dangerousEnvExact = map[string]struct{}{
 	"PKGEXT":     {},
 	"SRCEXT":     {},
 	"DESTDIR":    {},
-	// SSH helper override.
-	"SSH_ASKPASS": {},
+	// Privilege/elevation hooks and credential/agent variables.
+	"PSCKU_ELEVATE":          {},
+	"PSCKU_DESKTOP_OVERRIDE": {},
+	"SUDO_ASKPASS":           {},
+	"ASKPASS":                {},
+	"SSH_ASKPASS":            {},
+	"SSH_AUTH_SOCK":          {},
+	"SSH_AGENT_PID":          {},
+	"GNUPGHOME":              {},
+	"GPG_AGENT_INFO":         {},
+	// Caller home, temporary, display, session, and proxy environment.
+	"HOME":                     {},
+	"TMPDIR":                   {},
+	"TEMP":                     {},
+	"TMP":                      {},
+	"DISPLAY":                  {},
+	"WAYLAND_DISPLAY":          {},
+	"DBUS_SESSION_BUS_ADDRESS": {},
+	"XAUTHORITY":               {},
+	"HTTP_PROXY":               {},
+	"HTTPS_PROXY":              {},
+	"FTP_PROXY":                {},
+	"ALL_PROXY":                {},
+	"NO_PROXY":                 {},
+	"http_proxy":               {},
+	"https_proxy":              {},
+	"ftp_proxy":                {},
+	"all_proxy":                {},
+	"no_proxy":                 {},
 }
 
 var dangerousEnvPrefixes = []string{
@@ -222,6 +284,13 @@ var dangerousEnvPrefixes = []string{
 	"BASH_FUNC_", // exported bash function definitions (%% suffix)
 	"GIT_",       // GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*, GIT_SSH_COMMAND, ...
 	"SUDO_",      // SUDO_ASKPASS, SUDO_EDITOR, ...
+	"SSH_",       // SSH_AUTH_SOCK, SSH_ASKPASS, SSH_CONFIG, ...
+	"GPG_",       // GPG_AGENT_INFO, GPG_TTY, ...
+	"PYTHON",     // PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, ...
+	"PERL",       // PERL5LIB, PERL5OPT, PERLLIB, ...
+	"PIP_",       // PIP_INDEX_URL, PIP_EXTRA_INDEX_URL, ...
+	"CURL_",      // CURL_HOME, CURL_CONFIG, ...
+	"WGET",       // WGETRC, ...
 }
 
 func isDangerousEnv(key string) bool {
@@ -306,8 +375,9 @@ func ParseSRCINFO(r io.Reader) (*SRCINFO, error) {
 		return nil, errors.New("aurbuild: nil SRCINFO reader")
 	}
 	info := &SRCINFO{}
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	limited := &io.LimitedReader{R: r, N: maxSRCINFOBytes + 1}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSRCINFOLine)
 
 	var cur *Package
 	firstLine := true
@@ -374,6 +444,9 @@ func ParseSRCINFO(r io.Reader) (*SRCINFO, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("aurbuild: read SRCINFO: %w", err)
 	}
+	if maxSRCINFOBytes+1-limited.N > maxSRCINFOBytes {
+		return nil, fmt.Errorf("aurbuild: SRCINFO exceeds %d bytes", maxSRCINFOBytes)
+	}
 	return info, nil
 }
 
@@ -433,11 +506,11 @@ var (
 	rePrivEsc = regexp.MustCompile(`\b(?:sudo|pkexec|doas)\b`)
 
 	reRemotePipe = regexp.MustCompile(
-		`\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:env\s+(?:\S+=\S+\s+)*)?(?:ba|z|da|k)?sh\b`)
+		`\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:(?:/\S*/)?env\s+(?:\S+=\S+\s+)*)?(?:/\S*/)?(?:ba|z|da|k)?sh\b`)
 	reRemoteProcSub = regexp.MustCompile(
 		`\b(?:ba|z|da|k)?sh\b[^|;&]*<\(\s*(?:curl|wget)\b`)
 	reRemoteSubshell = regexp.MustCompile(
-		`\b(?:ba|z|da|k)?sh\b[^|;&]*(?:-c\s*)?["']?\$\(\s*(?:curl|wget)\b`)
+		`\b(?:(?:ba|z|da|k)?sh|eval)\b[^|;&]*(?:-c\s*)?["']?\$\(\s*(?:curl|wget)\b`)
 
 	reSystemctl = regexp.MustCompile(`\bsystemctl\b`)
 
@@ -449,7 +522,7 @@ var (
 		`\binstall\b[^;&|]*-m\s*0?[2467][0-7]{3}\b`)
 
 	reChownRoot = regexp.MustCompile(
-		`\bchown\b[^;&|]*\s(?:root|0)(?:[:.](?:root|0))?(?:\s|$)`)
+		`\bchown\b[^;&|]*\s(?:root|0)(?:[:.][^\s;&|]*)?(?:\s|$)`)
 	reInstallRootOwner = regexp.MustCompile(
 		`\binstall\b[^;&|]*(?:-o|--owner)\s+(?:root|0)\b`)
 
@@ -466,9 +539,11 @@ var (
 // and writes/commands targeting paths outside $pkgdir (including absolute
 // paths, $HOME/~, and parent-directory escapes).
 //
-// This is NOT a sandbox and NOT a security boundary. It is line-based and can
-// both miss obfuscated behavior and report false positives (for example, a
-// string literal mentioning "sudo"). Comments are ignored, but line
+// Findings are advisory warning-severity review hints only: they are never
+// blocking by themselves, never change success/exit status, and never authorize
+// execution. This is NOT a sandbox and NOT a security boundary. It is line-based
+// and can both miss obfuscated behavior and report false positives (for example,
+// a string literal mentioning "sudo"). Comments are ignored, but line
 // continuations and command substitutions spanning multiple lines are not
 // reassembled. Never rely on this function to decide whether a PKGBUILD is
 // safe to execute.
@@ -895,45 +970,30 @@ func isAssignment(t string) bool {
 	return true
 }
 
-// BuildOptions controls the makepkg flags returned by BuildArgs.
+// BuildOptions controls the small, closed set of additive makepkg flags
+// returned by BuildArgs. Flags that install, sync dependencies, bypass
+// integrity/architecture/dependency checks, or auto-confirm prompts are not
+// representable.
 type BuildOptions struct {
-	CleanBuild bool // --cleanbuild
-	NoCheck    bool // --nocheck
-	Force      bool // --force
-	IgnoreArch bool // --ignorearch
-	NoDeps     bool // --nodeps
-	NoArchive  bool // --noarchive
+	NoCheck bool // --nocheck
 }
 
-// BuildArgs returns makepkg arguments for opts. At most one BuildOptions may
-// be supplied; with none, default flags are returned.
+// BuildArgs returns makepkg arguments for opts. It returns a fresh slice on
+// every call and accepts at most one BuildOptions value; with none the default
+// flags are returned.
 //
-// It always includes --noconfirm and never emits privilege-escalating or
-// system-modifying flags such as --asroot, --syncdeps, --install, or -i.
+// The fixed baseline is --cleanbuild --log (fresh source tree, controlled build
+// log); --nocheck is added only when explicitly requested. BuildArgs never
+// emits install or sync-dependency flags, privilege-escalating flags, integrity
+// or architecture/dependency bypass flags, or automatic confirmation flags.
 func BuildArgs(opts ...BuildOptions) []string {
 	var o BuildOptions
 	if len(opts) > 0 {
 		o = opts[0]
 	}
-	args := make([]string, 0, 7)
-	args = append(args, "--noconfirm")
-	if o.CleanBuild {
-		args = append(args, "--cleanbuild")
-	}
+	args := []string{"--cleanbuild", "--log"}
 	if o.NoCheck {
 		args = append(args, "--nocheck")
-	}
-	if o.Force {
-		args = append(args, "--force")
-	}
-	if o.IgnoreArch {
-		args = append(args, "--ignorearch")
-	}
-	if o.NoDeps {
-		args = append(args, "--nodeps")
-	}
-	if o.NoArchive {
-		args = append(args, "--noarchive")
 	}
 	return args
 }
@@ -942,12 +1002,40 @@ func BuildArgs(opts ...BuildOptions) []string {
 // changing the test process credentials.
 var geteuid = os.Geteuid
 
+// withoutEnv returns a copy of env omitting entries whose key is in keys.
+func withoutEnv(env []string, keys ...string) []string {
+	skip := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		skip[k] = struct{}{}
+	}
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		if _, drop := skip[entry[:eq]]; drop {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // Build runs makepkg in dir using the supplied Runner.
 //
-// Build refuses to run when os.Geteuid() == 0 (returning ErrRoot), requires a
-// non-nil Runner and an existing workspace directory, and passes a sanitized
-// process environment to makepkg. Optional opts (at most one is meaningful)
-// select BuildArgs flags; with no opts, default flags are used.
+// Build refuses to run when os.Geteuid() == 0 (returning ErrRoot) before
+// touching the workspace or invoking the Runner, requires a non-nil Runner and
+// an existing workspace directory, removes dangerous environment variables and
+// caller HOME, and pins a deterministic C locale. Optional opts (at most one is
+// meaningful) select BuildArgs flags; with no opts, default flags are used.
+//
+// Build never invokes a shell, never emits install/sync-dependency or
+// integrity-bypass flags, and contains no unsandboxed or network-enabled
+// fallback. In production the injected Runner must execute makepkg inside the
+// fixed v1 bwrap sandbox with a private HOME/TMPDIR, network disconnected, and
+// the fixed administrator-provisioned rootfs supplying build/check
+// dependencies.
 func Build(ctx context.Context, r Runner, dir string, opts ...BuildOptions) error {
 	if ctx == nil {
 		return errors.New("aurbuild: nil context")
@@ -957,6 +1045,9 @@ func Build(ctx context.Context, r Runner, dir string, opts ...BuildOptions) erro
 	}
 	if geteuid() == 0 {
 		return ErrRoot
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("aurbuild: build %s: %w", dir, err)
 	}
 	if dir == "" {
 		return errors.New("aurbuild: empty workspace directory")
@@ -974,7 +1065,12 @@ func Build(ctx context.Context, r Runner, dir string, opts ...BuildOptions) erro
 		o = opts[0]
 	}
 	args := BuildArgs(o)
-	if err := r.Run(ctx, dir, SanitizeEnv(os.Environ()), "makepkg", args...); err != nil {
+	env := SanitizeEnv(os.Environ())
+	// Caller HOME is untrusted build input; the fixed sandbox supplies its own
+	// private HOME. SanitizeEnv already drops caller TMPDIR/TEMP/TMP.
+	env = withoutEnv(env, "HOME", "LC_ALL", "LANG", "LANGUAGE")
+	env = append(env, "LC_ALL=C", "LANG=C")
+	if err := r.Run(ctx, dir, env, "makepkg", args...); err != nil {
 		return fmt.Errorf("aurbuild: makepkg in %s: %w", dir, err)
 	}
 	return nil

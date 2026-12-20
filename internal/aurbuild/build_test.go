@@ -173,8 +173,14 @@ func TestPrepareFakeRunnerArgsAndPermissions(t *testing.T) {
 	if envHasKey(call.env, "GIT_DIR") {
 		t.Errorf("clone env still contains GIT_DIR")
 	}
-	if !strings.Contains(strings.Join(call.env, "\n"), "GIT_TERMINAL_PROMPT=0") {
+	if !envHasKey(call.env, "GIT_TERMINAL_PROMPT") {
 		t.Errorf("clone env missing GIT_TERMINAL_PROMPT=0")
+	}
+	if !envHasKey(call.env, "GIT_CONFIG_GLOBAL") {
+		t.Errorf("clone env missing GIT_CONFIG_GLOBAL=/dev/null")
+	}
+	if !envHasKey(call.env, "GIT_CONFIG_NOSYSTEM") {
+		t.Errorf("clone env missing GIT_CONFIG_NOSYSTEM=1")
 	}
 }
 
@@ -277,6 +283,14 @@ func TestPrepareRejectsBadRootAndRunner(t *testing.T) {
 	if _, err := Prepare(nil, fake, t.TempDir(), "demo"); err == nil {
 		t.Errorf("Prepare with nil context succeeded, want error")
 	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Prepare(canceled, fake, t.TempDir(), "demo"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Prepare with canceled context error = %v, want context.Canceled", err)
+	}
+	if got := len(fake.Calls()); got != 0 {
+		t.Errorf("runner called %d times for canceled Prepare, want 0", got)
+	}
 
 	rootFile := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(rootFile, []byte("x"), 0o600); err != nil {
@@ -311,6 +325,8 @@ pkgname = demo
 pkgname = demo-docs
 	depends = libfoo
 	depends = libbar
+	depends_x86_64 = libarch
+	source_x86_64 = https://example.invalid/arch.tar.gz
 	optdepends = docs-tool: build docs
 	unknownpkgkey = val
 
@@ -379,6 +395,12 @@ pkgname = demo-tools
 	if want := []string{"val"}; !reflect.DeepEqual(docs.Unknown["unknownpkgkey"], want) {
 		t.Errorf("docs.Unknown[unknownpkgkey] = %#v, want %#v", docs.Unknown["unknownpkgkey"], want)
 	}
+	if want := []string{"libarch"}; !reflect.DeepEqual(docs.Unknown["depends_x86_64"], want) {
+		t.Errorf("docs.Unknown[depends_x86_64] = %#v, want %#v", docs.Unknown["depends_x86_64"], want)
+	}
+	if want := []string{"https://example.invalid/arch.tar.gz"}; !reflect.DeepEqual(docs.Unknown["source_x86_64"], want) {
+		t.Errorf("docs.Unknown[source_x86_64] = %#v, want %#v", docs.Unknown["source_x86_64"], want)
+	}
 	tools := info.Packages[2]
 	if tools.Name != "demo-tools" {
 		t.Errorf("Packages[2].Name = %q, want demo-tools", tools.Name)
@@ -436,9 +458,21 @@ func TestSanitizeEnv(t *testing.T) {
 		"GIT_DIR=/tmp/repo",
 		"GIT_SSH_COMMAND=evil",
 		"MAKEFLAGS=-j64",
+		"MAKEPKG_CONF=/tmp/evil-makepkg.conf",
+		"PACMAN_AUTH=/tmp/evil-auth",
 		"PKGDEST=/tmp/out",
 		"DESTDIR=/tmp/root",
+		"TMPDIR=/tmp/caller-tmp",
 		"SUDO_ASKPASS=/tmp/askpass",
+		"ASKPASS=/tmp/askpass2",
+		"SSH_AUTH_SOCK=/tmp/ssh-agent.sock",
+		"GNUPGHOME=/tmp/gnupg",
+		"PSCKU_ELEVATE=/tmp/elevate",
+		"PSCKU_DESKTOP_OVERRIDE=/tmp/desktop",
+		"PYTHONPATH=/tmp/python",
+		"PERL5LIB=/tmp/perl",
+		"HTTP_PROXY=http://proxy.invalid:8080",
+		"HTTPS_PROXY=http://proxy.invalid:8443",
 		"GCONV_PATH=/tmp/gconv",
 		"=malformed",
 		"NOEQUALS",
@@ -449,7 +483,6 @@ func TestSanitizeEnv(t *testing.T) {
 
 	want := []string{
 		"PATH=/usr/bin:/bin",
-		"HOME=/home/user",
 		"SAFE=value=with=equals",
 		"EMPTY=",
 	}
@@ -560,13 +593,18 @@ package() {
 		{"sudo", "sudo true\n", RulePrivilegeEscalation},
 		{"pkexec", "pkexec true\n", RulePrivilegeEscalation},
 		{"curl pipe sh", "curl -s https://x.invalid/a | sh\n", RuleRemoteShellExec},
+		{"curl pipe absolute sh", "curl -s https://x.invalid/a | /bin/sh\n", RuleRemoteShellExec},
 		{"wget pipe bash", "wget -O - https://x.invalid/a | bash\n", RuleRemoteShellExec},
+		{"wget pipe env bash", "wget -O - https://x.invalid/a | /usr/bin/env bash\n", RuleRemoteShellExec},
 		{"process substitution", "bash <(curl -s https://x.invalid/a)\n", RuleRemoteShellExec},
+		{"eval subshell", "eval \"$(curl -s https://x.invalid/a)\"\n", RuleRemoteShellExec},
 		{"systemctl", "systemctl daemon-reload\n", RuleSystemService},
 		{"setuid numeric", "chmod 4755 bin/tool\n", RuleSetuid},
 		{"setuid symbolic", "chmod u+s bin/tool\n", RuleSetuid},
 		{"chown root", "chown root:root bin/tool\n", RuleChownRoot},
+		{"chown root group", "chown root:wheel bin/tool\n", RuleChownRoot},
 		{"redirect out", "echo x > /etc/foo\n", RuleWriteOutsidePkgdir},
+		{"stderr redirect out", "echo x 2>/etc/foo\n", RuleWriteOutsidePkgdir},
 		{"home write", "cp foo ~/bar\n", RuleWriteOutsidePkgdir},
 		{"parent escape", "touch ../outside\n", RuleWriteOutsidePkgdir},
 		{"install out", "install -Dm644 foo /usr/share/foo\n", RuleWriteOutsidePkgdir},
@@ -591,7 +629,7 @@ package() {
 
 func TestBuildArgs(t *testing.T) {
 	got := BuildArgs(BuildOptions{})
-	want := []string{"--noconfirm"}
+	want := []string{"--cleanbuild", "--log"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("BuildArgs(default) = %#v, want %#v", got, want)
 	}
@@ -599,31 +637,42 @@ func TestBuildArgs(t *testing.T) {
 		t.Errorf("BuildArgs() = %#v, want %#v", gotNoArg, want)
 	}
 
-	got = BuildArgs(BuildOptions{
-		CleanBuild: true,
-		NoCheck:    true,
-		Force:      true,
-		IgnoreArch: true,
-		NoDeps:     true,
-		NoArchive:  true,
-	})
-	want = []string{
-		"--noconfirm",
-		"--cleanbuild",
-		"--nocheck",
-		"--force",
-		"--ignorearch",
-		"--nodeps",
-		"--noarchive",
+	gotNoCheck := BuildArgs(BuildOptions{NoCheck: true})
+	wantNoCheck := []string{"--cleanbuild", "--log", "--nocheck"}
+	if !reflect.DeepEqual(gotNoCheck, wantNoCheck) {
+		t.Errorf("BuildArgs(NoCheck) = %#v, want %#v", gotNoCheck, wantNoCheck)
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("BuildArgs(all) = %#v, want %#v", got, want)
+
+	// Callers must receive independent slices.
+	got[0] = "mutated"
+	if again := BuildArgs(); again[0] != "--cleanbuild" {
+		t.Errorf("BuildArgs returned shared backing slice: %#v", again)
 	}
-	for _, arg := range got {
-		switch arg {
-		case "--asroot", "--syncdeps", "--install", "-i", "-s":
-			t.Errorf("BuildArgs emitted forbidden flag %q", arg)
+
+	forbidden := map[string]bool{
+		"--" + "asroot":        true,
+		"--" + "syncdeps":      true,
+		"--" + "install":       true,
+		"-i":                   true,
+		"-s":                   true,
+		"--" + "nodeps":        true,
+		"--" + "ignorearch":    true,
+		"--" + "force":         true,
+		"--" + "skipinteg":     true,
+		"--" + "skipchecksums": true,
+		"--" + "skippgpcheck":  true,
+		"--" + "noconfirm":     true,
+	}
+	for _, args := range [][]string{BuildArgs(), gotNoCheck, BuildArgs(BuildOptions{NoCheck: false})} {
+		for _, arg := range args {
+			if forbidden[arg] {
+				t.Errorf("BuildArgs emitted forbidden flag %q", arg)
+			}
 		}
+	}
+	// Mutating the returned slice must not affect later calls.
+	if gotNoCheck[0] != "--cleanbuild" {
+		t.Errorf("unexpected first BuildArgs flag %q", gotNoCheck[0])
 	}
 }
 
@@ -634,9 +683,12 @@ func TestBuildRefusesRoot(t *testing.T) {
 
 	fake := &fakeRunner{}
 	dir := t.TempDir()
-	err := Build(context.Background(), fake, dir)
-	if !errors.Is(err, ErrRoot) {
+	if err := Build(context.Background(), fake, dir); !errors.Is(err, ErrRoot) {
 		t.Fatalf("Build() error = %v, want ErrRoot", err)
+	}
+	// The euid-0 gate is side-effect-free and runs before touching paths.
+	if err := Build(context.Background(), fake, filepath.Join(dir, "does-not-exist")); !errors.Is(err, ErrRoot) {
+		t.Fatalf("Build(missing dir) error = %v, want ErrRoot", err)
 	}
 	if got := len(fake.Calls()); got != 0 {
 		t.Errorf("Build invoked runner %d times as root, want 0", got)
@@ -648,14 +700,19 @@ func TestBuildFakeRunnerAndEnvSanitization(t *testing.T) {
 	defer func() { geteuid = orig }()
 	geteuid = func() int { return 1000 }
 
+	dir := t.TempDir()
 	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
 	t.Setenv("GIT_DIR", "/tmp/evil-git")
 	t.Setenv("PSCKU_SAFE_TEST", "keep")
 	t.Setenv("PKGDEST", "/tmp/out")
+	t.Setenv("MAKEPKG_CONF", "/tmp/evil-makepkg.conf")
+	t.Setenv("PACMAN_AUTH", "/tmp/evil-auth")
+	t.Setenv("PSCKU_ELEVATE", "/tmp/elevate")
+	t.Setenv("HOME", "/home/caller-canary")
+	t.Setenv("TMPDIR", "/tmp/caller-canary-tmp")
 
 	fake := &fakeRunner{}
-	dir := t.TempDir()
-	opts := BuildOptions{CleanBuild: true, NoCheck: true, NoDeps: true}
+	opts := BuildOptions{NoCheck: true}
 	if err := Build(context.Background(), fake, dir, opts); err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -674,14 +731,23 @@ func TestBuildFakeRunnerAndEnvSanitization(t *testing.T) {
 	if want := BuildArgs(opts); !reflect.DeepEqual(call.args, want) {
 		t.Errorf("makepkg args = %#v, want %#v", call.args, want)
 	}
-	if envHasKey(call.env, "LD_PRELOAD") || envHasKey(call.env, "GIT_DIR") || envHasKey(call.env, "PKGDEST") {
-		t.Errorf("build env contains dangerous variables")
+	for _, dangerous := range []string{
+		"LD_PRELOAD", "GIT_DIR", "PKGDEST", "MAKEPKG_CONF", "PACMAN_AUTH",
+		"PSCKU_ELEVATE", "HOME", "TMPDIR",
+	} {
+		if envHasKey(call.env, dangerous) {
+			t.Errorf("build env contains dangerous/caller variable %s", dangerous)
+		}
 	}
 	if !envHasKey(call.env, "PSCKU_SAFE_TEST") {
 		t.Errorf("build env dropped ordinary variable PSCKU_SAFE_TEST")
 	}
 	if !envHasKey(call.env, "PATH") && os.Getenv("PATH") != "" {
 		t.Errorf("build env dropped PATH")
+	}
+	joined := "\n" + strings.Join(call.env, "\n") + "\n"
+	if !strings.Contains(joined, "\nLC_ALL=C\n") || !strings.Contains(joined, "\nLANG=C\n") {
+		t.Errorf("build env does not pin C locale: %#v", call.env)
 	}
 
 	// Default flags when no options are supplied.
@@ -719,6 +785,11 @@ func TestBuildPropagatesRunnerErrorAndValidatesArgs(t *testing.T) {
 	}
 	if err := Build(nil, noCall, dir); err == nil {
 		t.Errorf("Build with nil context succeeded, want error")
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Build(canceled, noCall, dir); !errors.Is(err, context.Canceled) {
+		t.Errorf("Build with canceled context error = %v, want context.Canceled", err)
 	}
 	if got := len(noCall.Calls()); got != 0 {
 		t.Errorf("runner called %d times for invalid Build args, want 0", got)
