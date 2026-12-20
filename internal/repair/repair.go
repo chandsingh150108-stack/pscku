@@ -2924,6 +2924,12 @@ func protectSourceStateRefs(ctx context.Context, stateRoot *fsDir, refs *cacheRe
 			return err
 		}
 		rel := "sources/" + name
+		if name == "locks" {
+			if err := validateSourceLocksDir(ctx, dir, lim); err != nil {
+				return err
+			}
+			continue
+		}
 		if !strings.HasSuffix(name, ".json") {
 			return errStateCorrupt(fmt.Sprintf("source state entry %q must be named <valid-id>.json", rel), nil)
 		}
@@ -2974,6 +2980,71 @@ func protectSourceStateRefs(ctx context.Context, stateRoot *fsDir, refs *cacheRe
 		refs.digests[st.SignatureBlob] = true
 	}
 	return nil
+}
+
+// validateSourceLocksDir validates the optional legacy/known
+// <state>/sources/locks directory. Persistent per-source lock files are
+// immutable coordination sidecars: repair accepts them only when both the
+// directory and every entry satisfy the same private ownership, mode, link,
+// and non-symlink constraints as source state files. Any unexpected entry
+// fails closed without following symlinks or mutating state.
+func validateSourceLocksDir(ctx context.Context, sourcesDir *fsDir, lim *scanLimits) error {
+	const rel = "sources/locks"
+	meta, err := lstatEntry(sourcesDir, "locks")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errIO("inspect source locks directory", err)
+	}
+	if err := checkPrivateSourceDir(rel, meta); err != nil {
+		return err
+	}
+	lockDir, err := sourcesDir.openChildDir("locks", false)
+	if err != nil {
+		return err
+	}
+	defer lockDir.close()
+	info, err := lockDir.file.Stat()
+	if err != nil {
+		return errIO("stat source locks directory", err)
+	}
+	openedMeta, err := makeMeta(info)
+	if err != nil {
+		return errEnvironmentPermission("inspect source locks directory", err)
+	}
+	if err := checkPrivateSourceDir(rel, openedMeta); err != nil {
+		return err
+	}
+	names, err := lockDir.listNamesSorted()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := lim.add(ctx); err != nil {
+			return err
+		}
+		entryRel := rel + "/" + name
+		if !validSourceLockEntryName(name) {
+			return errStateCorrupt(fmt.Sprintf("source lock entry %q must be named source-<valid-id>.lock", entryRel), nil)
+		}
+		m, err := lstatEntry(lockDir, name)
+		if err != nil {
+			return errIO("inspect source lock entry "+entryRel, err)
+		}
+		if err := checkPrivateSourceFile(entryRel, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validSourceLockEntryName(name string) bool {
+	if !strings.HasPrefix(name, "source-") || !strings.HasSuffix(name, ".lock") {
+		return false
+	}
+	sourceID := strings.TrimSuffix(strings.TrimPrefix(name, "source-"), ".lock")
+	return externalsource.ValidSourceID(sourceID)
 }
 
 func checkPrivateSourceDir(rel string, m fileMeta) error {
