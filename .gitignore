@@ -14,3 +14,6 @@ coverage.out
 .*.swp
 .#*
 \#*\#
+
+# Local test reports and stress evidence
+docs/testing/
