@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"pscku/internal/elevation"
@@ -361,7 +362,7 @@ func installedFromList(data officialsearch.ListData) []plannerbridge.InstalledPa
 
 func plannerConfigFromObserved(observedRepos []string, observedArch string) *pacmanconf.Config {
 	if observedArch == "" {
-		observedArch = "x86_64"
+		observedArch = hostArchitecture(observedArch)
 	}
 	repos := make([]pacmanconf.Repository, 0, len(observedRepos))
 	for _, name := range observedRepos {
@@ -376,6 +377,45 @@ func plannerConfigFromObserved(observedRepos []string, observedArch string) *pac
 			GPGDir:       "/etc/pacman.d/gnupg",
 		},
 		Repositories: repos,
+	}
+}
+
+// resolvePacmanArchitectures applies pacman's "Architecture = auto" rule using
+// the observed target architecture (or the local runtime mapping) instead of
+// forwarding the literal token to the planner, which expects concrete names.
+func resolvePacmanArchitectures(configured []string, observed string) []string {
+	out := make([]string, 0, len(configured))
+	for _, arch := range configured {
+		trimmed := strings.TrimSpace(arch)
+		if trimmed == "" {
+			continue
+		}
+		if strings.EqualFold(trimmed, "auto") {
+			trimmed = hostArchitecture(observed)
+		}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		out = append(out, hostArchitecture(observed))
+	}
+	return out
+}
+
+func hostArchitecture(observed string) string {
+	if observed = strings.TrimSpace(observed); observed != "" && !strings.EqualFold(observed, "auto") && !strings.EqualFold(observed, "any") {
+		return observed
+	}
+	switch runtime.GOARCH {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "aarch64"
+	case "386":
+		return "i686"
+	case "arm":
+		return "armv7h"
+	default:
+		return runtime.GOARCH
 	}
 }
 
@@ -464,7 +504,11 @@ func (a *App) buildPlan(ctx context.Context, inv *invocation, req plannerbridge.
 		}
 		pcfg = plannerConfigFromObserved(observedRepos, observedArch)
 	}
-	cfg, perr := plannerbridge.AdaptPacmanConfig(pcfg)
+	planCfg := *pcfg
+	if len(pcfg.Options.Architecture) > 0 {
+		planCfg.Options.Architecture = resolvePacmanArchitectures(pcfg.Options.Architecture, observedArch)
+	}
+	cfg, perr := plannerbridge.AdaptPacmanConfig(&planCfg)
 	if perr != nil {
 		return planResult{failure: mapError(perr)}
 	}
