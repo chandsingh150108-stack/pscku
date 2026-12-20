@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"sort"
 	"strings"
 
@@ -125,6 +126,9 @@ func (w *Workspace) listTreeLocked(ctx context.Context, commit, op string) ([]tr
 	res, err := runGit(ctx, w.runner, w.repoDir, w.env, TimeoutLocal, MaxLsTreeBytes, maxControlOutput,
 		"ls-tree", "-r", "-z", "--full-tree", commit)
 	if err != nil {
+		if errors.Is(err, errOutputLimit) {
+			return nil, verificationError(op, w.pkgbase, commit, "ls-tree output exceeds limit", nil)
+		}
 		return nil, wrapGitErr(err, CodeRuntimeError, op, w.pkgbase, commit, "git ls-tree failed")
 	}
 	if res.ExitCode != 0 {
@@ -140,6 +144,9 @@ func (w *Workspace) readBlobLocked(ctx context.Context, commit, oid string, maxB
 	res, err := runGit(ctx, w.runner, w.repoDir, w.env, TimeoutLocal, maxBytes, maxControlOutput,
 		"cat-file", "blob", oid)
 	if err != nil {
+		if errors.Is(err, errOutputLimit) {
+			return nil, verificationError(op, w.pkgbase, commit, "blob exceeds size limit", nil)
+		}
 		return nil, wrapGitErr(err, CodeRuntimeError, op, w.pkgbase, commit, "git cat-file failed")
 	}
 	if res.ExitCode != 0 {
