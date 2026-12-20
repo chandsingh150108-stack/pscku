@@ -3,7 +3,7 @@
 //
 // Build metadata can be injected at link time with -ldflags, for example:
 //
-//	go build -ldflags "-X pscku/internal/buildinfo.Version=0.1.0 \
+//	go build -ldflags "-X pscku/internal/buildinfo.Version=0.2.0 \
 //	  -X pscku/internal/buildinfo.Commit=abc123 \
 //	  -X pscku/internal/buildinfo.Date=2026-01-02T03:04:05Z"
 //
@@ -26,11 +26,11 @@ const (
 	Unknown = "unknown"
 )
 
-// Link-time injectable metadata. Version defaults to the v0.1 release version;
+// Link-time injectable metadata. Version defaults to the v0.2 release version;
 // Commit, Date, and GoVersion default to values resolved by Info when unset.
 var (
 	// Version is the pscku package version, without a leading "v".
-	Version = "0.1.0"
+	Version = "0.2.0"
 	// Commit is the source revision the binary was built from.
 	Commit = ""
 	// Date is the build timestamp, conventionally UTC RFC 3339.
