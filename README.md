@@ -54,8 +54,9 @@ JSON shapes, and fail-closed behavior.
   policy; pscku performs no password/askpass/GUI prompt handling and has no
   fallback elevator or configurable helper path.
 - **Fail closed.** Strict JSON configuration and source registry parsing, private
-  file permissions, no-symlink checks, offline mutation refusal, and structured
-  errors are used throughout. `--json` keeps stdout to exactly one
+  file permissions, no-symlink checks for registry/keyring/state/helper paths
+  (configuration follows a symlink only after checking its target), offline
+  mutation refusal, and structured errors are used throughout. `--json` keeps stdout to exactly one
   `pscku.output.v1` envelope; diagnostics, warnings, prompts, and mutation child
   output go to stderr.
 - **AUR/build caution.** AUR metadata is advisory only. AUR review, build

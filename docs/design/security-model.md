@@ -1,10 +1,11 @@
 # pscku security model
 
-**Status:** Planning / design contract, dated 2026-12-20. This document specifies
-security requirements for a future implementation. The repository currently has no
-production Go packages, helper binary, or test suite; none of the tests described
-below have been implemented or run. This is not a vulnerability assessment of
-existing code.
+**Status:** Planning / design contract, dated 2026-12-20, with a narrowed v0.1
+implementation now present in Go packages and tests. This document remains the
+security requirements reference; README and release notes define the v0.1
+implemented scope and fail-closed/deferred surfaces. The security test inventory
+below remains a v1 requirements checklist, with the implemented package tests
+and v0.1 independent testing covering the narrowed surface.
 
 **Scope:** End-to-end threat model and security requirements for pscku v1 across
 official repositories, external signed sources, AUR builds/review, archives,
@@ -1128,9 +1129,9 @@ does one of these is a security defect, not a compatibility trade-off.
 
 ## 7. Module responsibility mapping
 
-The names below are logical modules requested for the planning architecture; the
-exact Go package layout is an implementation decision. No production code exists
-for any module yet.
+The names below are logical modules from the planning architecture; the Go
+package layout follows these module names under `internal/` and `cmd/` for the
+v0.1 implementation.
 
 | Module | Security responsibilities | Must not own / assume |
 | --- | --- | --- |

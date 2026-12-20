@@ -1,9 +1,12 @@
 # pscku CLI v1 contract
 
-**Status:** Design contract for implementation. This repository has no pscku binary,
-CLI parser, or tests yet; every command, output, and result below is normative
-proposed behavior, not an observation of current code. Examples use illustrative
-package versions and outputs.
+**Status:** Design contract for implementation, with a narrowed v0.1
+implementation and tests now present in this repository. The v0.1 release
+implements the documented read-only official/AUR surface, official mutations,
+source registry, helper boundary, diagnostics, and repair; surfaces documented
+here that are deferred in v0.1 are listed in `README.md` and release notes.
+Normative v1 behavior remains the target where not narrowed by v0.1. Examples
+use illustrative package versions and outputs.
 
 **Scope:** The command surface, option syntax, input validation, source-selection
 options, helper and prompting rules, output streams, machine-readable JSON

@@ -54,8 +54,8 @@ fails closed for surfaces that are not implemented yet.
   `internal/sourceregistry`, `internal/keyring`, `internal/opsjournal`,
   `internal/paths`):
   - Strict `pscku.config.v1` JSON with includes/profiles, closed enums,
-    ownership/mode/no-symlink admission, CLI/env overrides, and fail-closed
-    errors.
+    ownership/mode admission on the final file target (symlinks are followed and
+    the target is checked), CLI/env overrides, and fail-closed errors.
   - Strict `pscku.sources.v1` registry at `$XDG_CONFIG_HOME/pscku/sources.json`
     with atomic locked writes, `0600`/`0700` permissions, manifest-only sources,
     `pacman-repo` rejection, and source add/list/remove/enable/disable.
@@ -103,32 +103,16 @@ fails closed for surfaces that are not implemented yet.
 
 ### Verification recorded for this release
 
-Observed on 2026-12-20 in this repository with Go
-`go1.27.5-X:nodwarf5 linux/amd64`:
-
-- `PSCKU_VERSION=0.1.0 make release` — exited `0`; `go test -count=1 ./...`
-  passed for all packages, `go vet ./...` passed, `make fmt-check` passed,
-  `scripts/build-release.sh` built `dist/pscku` and `dist/pscku-helper` with
-  version `0.1.0`, and `sha256sum -c SHA256SUMS` reported both files `OK`.
-- `./dist/pscku --version` reported `pscku 0.1.0 (...)` and
-  `./dist/pscku --json --version` returned a success envelope with
-  `"data":{"name":"pscku","version":"0.1.0"}`.
-- CLI smoke checks with isolated config/state/cache environments observed:
-  `source list` returns an empty list (exit 0); `aur review`, `aur build`, and
-  `aur install` fail with `review.required`, `policy.refused`, and
-  `policy.verified_staging_unavailable` (exit 5); offline AUR metadata fails
-  `offline.metadata_unavailable` (exit 3); `--no-input install` fails
-  `policy.unattended_unsupported` (exit 5); `--source external search` fails
-  `source.unavailable` (exit 3); one-byte search term fails
-  `usage.invalid_argument` (exit 2); `--kind pacman-repo` fails
-  `policy.source_unsupported` (exit 5); `source remove --yes` fails
-  `usage.unsupported_flag` (exit 2).
-
-Not exercised in that verification: real package transactions, real
-helper/sudo/elevation execution, real GPG key import, live AUR network queries,
-sandbox/makepkg builds, or the CI race-detector job. See
-[`docs/release/v0.1.0.md`](docs/release/v0.1.0.md) for the full commands and
-scope.
+The following verification was run on the final tagged source tree with
+Go 1.23+ (locally `go1.27.5-X:nodwarf5 linux/amd64`): `make test`,
+`go test -race -count=1 ./...`, `go vet ./...`, `make fmt-check`,
+`PSCKU_VERSION=0.1.0 make release`, and `./dist/pscku --version` /
+`--json --version` all passed, and `sha256sum -c SHA256SUMS` reported both
+binaries `OK`. Independent testing findings were addressed before the release
+(helper TTY gate, dry-run/real plan-digest invariance, host architecture auto
+resolution, pacman group-suffix/UTF-8 parsing, GnuPG 2.4 import status parsing,
+secret redaction, unresolved-state scanning, repair lock/pin protections,
+doctor v1 root checks, and config path validation).
 
 ### Known limitations
 

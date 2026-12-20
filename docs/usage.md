@@ -198,7 +198,9 @@ pscku help [command...]
 - Every option is single-occurrence except repeatable `--fingerprint`,
   `--allowed-origin`, and `--key-file` for `source add`. Repeated or conflicting
   options fail with `usage.conflict` (exit 2); unknown options/commands fail with
-  `usage.unknown_flag`/`usage.unknown_command` (exit 2).
+  `usage.unknown_flag`/`usage.unknown_command` (exit 2). Valid `--help`/`--version`
+  and `version`/`help` responses short-circuit after command resolution and may
+  skip operational duplicate/conflict validation; unknown options still fail.
 - `pscku help` and `pscku --help` print root help; `pscku help <command>`,
   `pscku help <group>`, `pscku help source.add`, `pscku help source add`, and
   `pscku <command> --help` print the requested help. Help/version responses do
@@ -478,8 +480,8 @@ Interactive real mutation path:
 1. Requires interactive stdin and stderr TTYs and no `--no-input`. Non-TTY,
    piped, or `--no-input` invocations fail `policy.unattended_unsupported`
    (exit 5) before config/planner resolution or elevation, even with `--yes`.
-2. Resolves the official plan and prints `pscku <command> plan <digest>` plus
-   planned actions to stderr (never stdout).
+2. Resolves the official plan and prints `<command> plan <digest>` plus planned
+   actions to stderr (never stdout).
 3. Unless `--yes`, prompts on stderr with default **no**:
    `Apply <command> plan <digest>? [y/N]`. Only `y`/`yes` confirms; any other
    answer/EOF cancels with `cancelled` (exit 5).
@@ -627,7 +629,8 @@ pscku source remove <id>
 `aur` commands do not accept `--root` or `--source`. `aur search`/`aur info`
 accept `--config`/`--no-config`/`--profile`/`--offline`; `aur review/build/
 install` accept config/profile flags and, where listed, `--commit`/
-`--allow-network`.
+`--allow-network` (and `--offline` as a general option, though these commands
+fail closed before any repository or network action).
 
 #### aur search
 
