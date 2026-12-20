@@ -518,13 +518,24 @@ var (
 		`\bchmod\b(?:\s+-\S+)*\s+0?[2467][0-7]{3}\b`)
 	reChmodSymbolicSetuid = regexp.MustCompile(
 		`\bchmod\b[^;&|]*\s[ugoa]*[+=][rwxXst]*s[rwxXst]*\b`)
+	// install accepts setuid/setgid modes through short -m (standalone, attached,
+	// or grouped in a short-option cluster such as -Dm4755) and long --mode
+	// (with '=' or whitespace).
 	reInstallSetuid = regexp.MustCompile(
-		`\binstall\b[^;&|]*-m\s*0?[2467][0-7]{3}\b`)
+		`\binstall\b[^;&|]*(?:` +
+			`--mode(?:=|\s+)0?[2467][0-7]{3}\b` +
+			`|\s-[bcCdDpsTvZ]*m\s*0?[2467][0-7]{3}\b` +
+			`)`)
 
 	reChownRoot = regexp.MustCompile(
 		`\bchown\b[^;&|]*\s(?:root|0)(?:[:.][^\s;&|]*)?(?:\s|$)`)
+	// install accepts root ownership through short -o (including clustered
+	// forms) and long --owner (with '=' or whitespace).
 	reInstallRootOwner = regexp.MustCompile(
-		`\binstall\b[^;&|]*(?:-o|--owner)\s+(?:root|0)\b`)
+		`\binstall\b[^;&|]*(?:` +
+			`--owner(?:=|\s+)(?:root|0)\b` +
+			`|\s-[bcCdDpsTvZ]*o\s*(?:root|0)\b` +
+			`)`)
 
 	reRedirect = regexp.MustCompile(
 		`(?:^|[^<>&0-9]|[0-9])(?:>>?|&>>?)\s*("[^"]*"|'[^']*'|[^\s;&|()<>]+)`)
@@ -805,6 +816,9 @@ func outsidePkgdir(raw string) bool {
 	if t == "" {
 		return false
 	}
+	if hasParentDirSegment(t) {
+		return true
+	}
 	switch t {
 	case "/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty":
 		return false
@@ -824,8 +838,18 @@ func outsidePkgdir(raw string) bool {
 	if strings.HasPrefix(t, "$HOME") || strings.HasPrefix(t, "${HOME}") {
 		return true
 	}
-	if t == ".." || strings.HasPrefix(t, "../") || strings.Contains(t, "/../") {
-		return true
+	return false
+}
+
+// hasParentDirSegment reports whether any '/'-separated path segment is
+// exactly "..". It catches parent-directory escapes such as "..", "../x",
+// "foo/..", "$pkgdir/../etc", and "/..", while ignoring names that merely
+// contain dots (for example "foo..bar" or "...").
+func hasParentDirSegment(t string) bool {
+	for _, seg := range strings.Split(t, "/") {
+		if seg == ".." {
+			return true
+		}
 	}
 	return false
 }

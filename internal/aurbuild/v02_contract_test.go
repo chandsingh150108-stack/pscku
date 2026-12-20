@@ -840,6 +840,123 @@ func TestV02ContractAuditPKGBUILDDetectionAndBoundaries(t *testing.T) {
 	})
 }
 
+func TestV02ContractAuditPKGBUILDInstallFlagsAndParentDirEscapes(t *testing.T) {
+	assertRule := func(t *testing.T, src, rule string, want aurbuild.Severity) {
+		t.Helper()
+		findings := aurbuild.AuditPKGBUILD(src)
+		for _, f := range findings {
+			if f.Line == 1 && f.Rule == rule {
+				if f.Severity != want {
+					t.Fatalf("AuditPKGBUILD(%q) rule %q severity = %q, want %q (findings=%+v)", src, rule, f.Severity, want, findings)
+				}
+				if f.Message == "" {
+					t.Fatalf("AuditPKGBUILD(%q) rule %q has empty message", src, rule)
+				}
+				return
+			}
+		}
+		t.Fatalf("AuditPKGBUILD(%q) = %+v, want rule %q on line 1", src, findings, rule)
+	}
+	assertNoFindings := func(t *testing.T, src string) {
+		t.Helper()
+		if findings := aurbuild.AuditPKGBUILD(src); len(findings) != 0 {
+			t.Fatalf("AuditPKGBUILD(%q) produced findings: %+v", src, findings)
+		}
+	}
+
+	t.Run("setuid_install_modes", func(t *testing.T) {
+		for _, src := range []string{
+			`install -m 4755 demo "$pkgdir/usr/bin/demo"`,
+			`install -m4755 demo "$pkgdir/usr/bin/demo"`,
+			`install -Dm4755 demo "$pkgdir/usr/bin/demo"`,
+			`install -Dm 4755 demo "$pkgdir/usr/bin/demo"`,
+			`install -vDm4755 demo "$pkgdir/usr/bin/demo"`,
+			`install --mode=4755 demo "$pkgdir/usr/bin/demo"`,
+			`install --mode 4755 demo "$pkgdir/usr/bin/demo"`,
+			`install --mode=2755 demo "$pkgdir/usr/bin/demo"`,
+			`install -Dm6755 demo "$pkgdir/usr/bin/demo"`,
+		} {
+			t.Run(src, func(t *testing.T) {
+				assertRule(t, src, aurbuild.RuleSetuid, aurbuild.SeverityHigh)
+			})
+		}
+		for _, src := range []string{
+			`install -Dm755 demo "$pkgdir/usr/bin/demo"`,
+			`install -Dm0755 demo "$pkgdir/usr/bin/demo"`,
+			`install -m0755 demo "$pkgdir/usr/bin/demo"`,
+			`install --mode=755 demo "$pkgdir/usr/bin/demo"`,
+			`install --mode 755 demo "$pkgdir/usr/bin/demo"`,
+			`install --mode=0755 demo "$pkgdir/usr/bin/demo"`,
+			`install -m 0644 demo "$pkgdir/usr/bin/demo"`,
+			`install -Dm644 demo "$pkgdir/usr/bin/demo"`,
+		} {
+			t.Run("non_setuid_"+src, func(t *testing.T) {
+				assertNoFindings(t, src)
+			})
+		}
+	})
+
+	t.Run("root_owner_install_modes", func(t *testing.T) {
+		for _, src := range []string{
+			`install --owner=root demo "$pkgdir/usr/bin/demo"`,
+			`install --owner=0 demo "$pkgdir/usr/bin/demo"`,
+			`install --owner=root:root demo "$pkgdir/usr/bin/demo"`,
+			`install --owner root demo "$pkgdir/usr/bin/demo"`,
+			`install --owner 0 demo "$pkgdir/usr/bin/demo"`,
+			`install -o root demo "$pkgdir/usr/bin/demo"`,
+			`install -o 0 demo "$pkgdir/usr/bin/demo"`,
+			`install -o0 demo "$pkgdir/usr/bin/demo"`,
+			`install -Do root demo "$pkgdir/usr/bin/demo"`,
+		} {
+			t.Run(src, func(t *testing.T) {
+				assertRule(t, src, aurbuild.RuleChownRoot, aurbuild.SeverityHigh)
+			})
+		}
+		for _, src := range []string{
+			`install --owner=builder demo "$pkgdir/usr/bin/demo"`,
+			`install --owner=rootless demo "$pkgdir/usr/bin/demo"`,
+			`install --owner=1000 demo "$pkgdir/usr/bin/demo"`,
+			`install -o builder demo "$pkgdir/usr/bin/demo"`,
+			`install -Dm755 demo "$pkgdir/usr/bin/demo"`,
+		} {
+			t.Run("non_root_"+src, func(t *testing.T) {
+				assertNoFindings(t, src)
+			})
+		}
+	})
+
+	t.Run("parent_directory_escapes", func(t *testing.T) {
+		for _, src := range []string{
+			`install -Dm644 demo "$pkgdir/../etc/passwd"`,
+			`echo x > "$pkgdir/../etc/passwd"`,
+			`echo x > "${pkgdir}/../etc/passwd"`,
+			`touch "$pkgdir/usr/bin/.."`,
+			`touch foo/..`,
+			`cp demo foo/..`,
+			`touch ../outside`,
+		} {
+			t.Run(src, func(t *testing.T) {
+				assertRule(t, src, aurbuild.RuleWriteOutsidePkgdir, aurbuild.SeverityMedium)
+			})
+		}
+		for _, src := range []string{
+			`install -Dm644 demo "$pkgdir/usr/bin/demo"`,
+			`install -Dm644 demo "${pkgdir}/usr/bin/demo"`,
+			`echo ok > /dev/null`,
+			`echo ok > /dev/stderr`,
+			`touch "$pkgdir/usr/share/foo..bar"`,
+			`touch foo..bar`,
+			`touch "$pkgdir/usr/share/..."`,
+			`touch "$pkgdir/usr/share/..hidden"`,
+			`mkdir -p "$pkgdir/usr/lib/foo..bar"`,
+		} {
+			t.Run("allowed_"+src, func(t *testing.T) {
+				assertNoFindings(t, src)
+			})
+		}
+	})
+}
+
 type v02ContractFile struct {
 	mode    string
 	content []byte
