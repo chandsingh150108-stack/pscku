@@ -1,6 +1,6 @@
 # External package sources beyond official repositories and AUR
 
-**Status:** Research/design proposal. No external-source implementation or tests exist in this repository yet. CLI names, configuration file paths, and concrete on-disk locations are left to the CLI/state design; this document defines the required behavior and trust model.
+**Status:** Research/design proposal, historically retained below. **v0.2.0 partial implementation:** the repository implements strict signed JSON manifest v1 parsing/catalog adaptation, the `pscku.sources.v1` registry and managed `/usr/bin/gpg` keyring workflow, verified loading (detached signature over exact raw bytes, bounded HTTPS/local-directory transport, `pscku.source.state.v1` state, content-addressed manifest/signature blobs, offline cached replay, and rollback/equivocation rejection), and read-only external `search`/`info` integration. The pacman-repository adapter, package artifact download/caching, dependency/planner metadata, and external artifact installation are **not** implemented; manifest v1 entries are identity-only (`description: null`). See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md) for the implemented v0.2 behavior; this document's remaining proposal text is not a claim of implemented behavior.
 
 ## 1. Scope and terminology
 

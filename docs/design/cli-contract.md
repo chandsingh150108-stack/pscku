@@ -1,12 +1,26 @@
 # pscku CLI v1 contract
 
-**Status:** Design contract for implementation, with a narrowed v0.1
-implementation and tests now present in this repository. The v0.1 release
-implements the documented read-only official/AUR surface, official mutations,
-source registry, helper boundary, diagnostics, and repair; surfaces documented
-here that are deferred in v0.1 are listed in `README.md` and release notes.
-Normative v1 behavior remains the target where not narrowed by v0.1. Examples
-use illustrative package versions and outputs.
+**Status:** Design contract for implementation; **v0.2.0** is the current
+narrowed implementation and test target in this repository. v0.2 implements the
+documented read-only official/AUR surface, official mutations, source
+registry/keyring, verified signed-manifest external metadata (`search`/`info`
+with durable `pscku.source.state.v1` state, content-addressed manifest/signature
+blobs, offline replay, and transport-fallback labels; no artifact
+download/installation), interactive AUR review/approval
+(`pscku.aur.approval.v1`) and fixed `bwrap` sandbox build (no installation),
+helper boundary, diagnostics, and repair. Additive deviations/limitations from
+this v1 contract in v0.2: AUR metadata and Git workspaces have no persistent
+cache (AUR `search`/`info` offline fail `offline.metadata_unavailable`; `aur
+review`/`build` offline fail `source.unavailable`); build logs are not streamed
+(sandbox child stdout/stderr is discarded and temporary output/artifacts are
+cleaned after metadata reporting); the seccomp filter is a fixed deny-list
+compiled only for `amd64`/`arm64`; there is no cgroup CPU/memory/PID enforcement
+(cgroup v2 presence is probed only) and limits use namespaces/tmpfs/a 30-minute
+timeout/artifact caps; external manifests are identity-only (`description:null`)
+and artifacts are never downloaded or installed; `aur install` remains
+fail-closed. Normative v1 behavior remains the target where not narrowed by
+v0.2; `README.md` and `docs/usage.md` define actual v0.2 behavior. Examples use
+illustrative package versions and outputs.
 
 **Scope:** The command surface, option syntax, input validation, source-selection
 options, helper and prompting rules, output streams, machine-readable JSON

@@ -1,8 +1,9 @@
 # Build sandbox design for pscku
 
-**Status:** Research complete (decision-ready)  
+**Status:** Research complete (decision-ready); **v0.2.0 partial implementation** exists in the repository.
 **Research date:** 2026-12-20  
-**Scope:** Isolation and reproducibility for local Arch Linux package builds (`makepkg` on untrusted AUR `PKGBUILD`s and their build/test scripts). Installations, package signing, and host hardening are out of scope. This document is design guidance only; it does not claim that the repository implements it.
+**Implementation status (v0.2.0):** the CLI wires a fixed unprivileged `/usr/bin/bwrap` build backend with an administrator-provisioned `/usr/lib/pscku/buildroot` template (overlay rootfs), namespaces, capability drop, new session/parent-death/no-new-privs, a seccomp classic-BPF **deny-list** compiled only for `amd64`/`arm64` on fd 3, private tmpfs mounts, `--unshare-net` by default, optional per-build `--allow-network` with interactive TTY consent, a 30-minute timeout/process-group kill, and bounded output artifact validation. Not implemented in v0.2: cgroup CPU/memory/PID enforcement (cgroup v2 presence is probed only; limits are namespaces/tmpfs/timeout/artifact caps), build log streaming/retention (child stdout/stderr is discarded and temporary output/artifacts are cleaned after metadata reporting), nspawn/podman backends or fallbacks, signing, and installation. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md) for actual v0.2 command behavior; the research body below is retained historically and is not a claim that every recommendation is implemented.
+**Scope:** Isolation and reproducibility for local Arch Linux package builds (`makepkg` on untrusted AUR `PKGBUILD`s and their build/test scripts). Installations, package signing, and host hardening are out of scope. This document is design guidance only; it does not claim that the repository implements all of it.
 
 **Method:** Official upstream documentation, Arch Linux manual pages, current upstream devtools source, and read-only probes of the local Arch host, all checked on 2026-12-20. No packages were installed, no package transactions were run, and no code or host configuration was changed. Sources and access dates are listed at the end.
 

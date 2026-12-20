@@ -1,8 +1,142 @@
 # Changelog
 
-All notable changes to pscku are recorded here. Release notes with verification
-details for the v0.1.0 line live in
+All notable changes to pscku are recorded here. Release notes for the v0.2.0
+line live in [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) (verification
+results recorded after final testing); v0.1.0 notes remain in
 [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md).
+
+## [0.2.0]
+
+This release adds verified external signed-manifest metadata and AUR
+review/approval plus sandboxed build workflows, while keeping official
+repositories as the only mutation source and keeping AUR/external installation
+fail-closed. Verification results for this line will be recorded in
+[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) after final testing.
+
+### Components
+
+- **Version and build metadata** (`internal/buildinfo`,
+  `scripts/build-release.sh`):
+  - Compiled-in default version bumped to `0.2.0`; the release script fallback
+    is `0.2.0-dev` when no `PSCKU_VERSION` and no matching `git describe` tag is
+    available.
+  - Existing `make build`/`make release` flow and metadata injection remain
+    stdlib-only and Go 1.23 compatible.
+- **External signed-manifest sources** (`internal/external`,
+  `internal/externalsource`, `internal/manifestcatalog`,
+  `internal/httpsfetch`, `internal/sigverify`, `internal/cache`,
+  `internal/app`):
+  - Manifest parser cut over to strict `pscku.manifest.v1` with all-or-nothing
+    validation, bounded limits, safe filenames/URLs, duplicate rejection, and
+    identity-only catalog entries (`description: null`, `identity_only`).
+  - Durable per-source state (`pscku.source.state.v1`) at
+    `<state>/pscku/v1/sources/<id>.json` binding configuration fingerprint,
+    revision, verified fingerprint, and manifest/signature blobs; content-
+    addressed cached manifest/signature blobs under
+    `<cache>/pscku/v1/blobs/sha256/<2-hex>/<62-hex>`; config-mismatch,
+    revision rollback, and same-revision equivocation rejection.
+  - Verified loading service with fixed `/usr/bin/gpg` detached-signature
+    verification using an isolated private keyring copy, bounded SSRF-resistant
+    HTTPS adapter (no redirects, pinned validated addresses, no ambient proxy),
+    contained local-directory transport, offline cached replay, and online
+    manifest-availability transport fallback labeled stale (`offline:false,
+    stale:true`); signature/integrity failures never fall back.
+  - `search`/`info` integration for `--source external` and `--source auto`:
+    explicit errors fail closed; auto search/info surface per-source warnings
+    and failed-source freshness; registry order and `sources.order` are
+    honored; auto info falls through unresolved bare targets and joins external
+    installed state by exact name; `--no-config` disables external (auto omits
+    it, explicit fails `source.unavailable`).
+  - Source lifecycle hardening: persistent per-source lifecycle lock at
+    `<state>/pscku/v1/locks/source-<id>.lock`, cleanup of a newly created
+    keyring on failed registry add, lock-protected removal, and durable
+    source-state/keyring deletion after exact-ID confirmation.
+- **AUR review and approval** (`internal/aurgit`, `internal/aurreview`,
+  `internal/aurbuild`, `internal/opsjournal`, `internal/app`):
+  - Fixed controlled Git retrieval (`/usr/bin/git`, no shell, sanitized
+    environment, no hooks/submodules/credentials, exact full commit
+    verification) into fresh private temporary workspaces; no persistent Git
+    cache.
+  - Bounded validated tree reading/materialization (regular blobs only, modes
+    `100644`/`100755`, safe paths, tree/blob/total limits) and pure `.SRCINFO`
+    parsing.
+  - Durable approval store schema `pscku.aur.approval.v1` at
+    `<state>/pscku/v1/approvals/<approval-key>.json` (`key = sha256(pkgbase +
+    "\0" + commit)`), private 0700/0600/no-symlink checks, persistent sidecar
+    lock, atomic exactly-once publication, and prior-approval scan.
+  - Interactive `aur review`: stdin+stderr TTY gate, review ordering before
+    prompt, complete file list/prior diff/risk highlights/SRCINFO rendering
+    (bounded and control-escaped; JSON presentation on stderr, human on
+    stdout), exact typed `approve` confirmation, prior-diff/unavailable/scan
+    warnings, and no approval written on cancellation/failure.
+- **AUR sandboxed build** (`internal/buildsandbox`, `internal/aurbuild`,
+  `internal/aurgit`, `internal/aurreview`, `internal/app`):
+  - `.SRCINFO` build/check dependency extraction and rootfs matching by exact
+    name or `provides` with version constraints; unmet dependencies fail
+    `build.failed` with per-dependency `planner.build.dependency_unmet`
+    diagnostics and never auto-install.
+  - Fixed `bwrap` preflight: exact `/usr/bin/bwrap`, administrator-provisioned
+    `/usr/lib/pscku/buildroot` with `/usr/bin/makepkg`, `/etc/makepkg.conf`,
+    and pacman local package database; capability probing for user namespaces,
+    seccomp, no-new-privs, die-with-parent, overlayfs, and cgroup v2 metadata.
+  - Build runner compiles a fixed classic-BPF seccomp deny-list filter for
+    `amd64`/`arm64` supplied on fd 3, executes fixed bwrap args/env/cwd with
+    namespaces, capability drop, overlay rootfs, private tmpfs limits,
+    `--unshare-net` by default, stdin/stdout/stderr to `/dev/null`, process
+    group isolation, and 30-minute timeout with SIGKILL cleanup.
+  - Config/key refusals before build (`nspawn`/`podman` unsupported,
+    `aur.build.network=true` refused, `install_after_build=true` unsupported,
+    invalid config errors), approval gate before build workspace/preflight, and
+    per-invocation `--allow-network` requiring interactive stdin+stderr TTY
+    confirmation recorded as an `AUR_BUILD_NETWORK` consent before execution.
+  - Output artifact validation (regular files only, expected makepkg package
+    names/extensions, `.log` handling, per-file/total/count caps, SHA-256/size)
+    and success metadata `{filename, sha256, size}`; temporary workspace/output
+    cleaned up and nothing installed.
+- **Fail-closed gates and maintenance** (`internal/aurmeta`, `internal/app`,
+  `internal/repair`, `internal/doctor`):
+  - `aur install` remains fail-closed `policy.verified_staging_unavailable`
+    with pkgbase + hint details; external artifacts are never downloaded or
+    installed; official repositories remain the only mutation target.
+  - `repair --cache-maintenance` validates and protects
+    `pscku.source.state.v1` `manifest_blob`/`signature_blob` cache references,
+    fails closed on corrupt/insecure source state, maintains canonical
+    `blobs/sha256` layout, quarantines corrupt cache metadata, and recomputes
+    `usage.json`.
+  - Deterministic offline tests with injected fakes were added/updated across
+    external-source, AUR review/build, repair, and CLI contract packages; no
+    real network, git, gpg, bwrap, sudo, or package transactions are required.
+- **Documentation** (`README.md`, `docs/usage.md`, design/research status
+  headers): documents v0.2 external metadata and AUR review/build scope,
+  schemas, paths, failure modes, and explicit limitations, including additive
+  deviations from broader v1 design text.
+
+### Known limitations
+
+- Official repositories only for package mutations; `aur install` and external
+  artifact installation remain unavailable/fail closed.
+- External signed-manifest sources support verified metadata `search`/`info`
+  only: no artifact download/install, no dependency metadata, `description` is
+  `null`, and `pacman-repo` stays rejected.
+- AUR metadata is live and uncached (`aur search`/`info` offline fail
+  `offline.metadata_unavailable`); there is no persistent Git cache, so offline
+  `aur review`/`aur build` fail `source.unavailable`.
+- Sandbox limits are partial: namespaces, capability drop, seccomp deny-list on
+  `amd64`/`arm64` only, private tmpfs, timeout, process-group kill, and artifact
+  caps; there is **no cgroup CPU/memory/PID enforcement** beyond these and
+  cgroup v2 presence is only probed.
+- An administrator-provisioned `/usr/lib/pscku/buildroot` containing
+  `/usr/bin/makepkg`, `/etc/makepkg.conf`, and `/var/lib/pacman/local` package
+  metadata with required build/check dependencies is mandatory; pscku never
+  creates it or auto-installs dependencies.
+- Build logs are not streamed/retained; temporary build output/artifacts are
+  cleaned up and only artifact metadata is reported; builds never install.
+- No unattended official mutations, no `--noconfirm`, no password/askpass/GUI/
+  desktop integration, no configurable helper/elevator path, no rollback, no
+  helper/rootfs installer, and no general cache budget/GC beyond
+  `repair --cache-maintenance`.
+- State/cache locks are advisory `flock` locks assuming a local filesystem;
+  local state/logs are not tamper-proof.
 
 ## [0.1.0] - 2026-12-20
 

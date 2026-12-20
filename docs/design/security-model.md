@@ -1,11 +1,21 @@
 # pscku security model
 
-**Status:** Planning / design contract, dated 2026-12-20, with a narrowed v0.1
-implementation now present in Go packages and tests. This document remains the
-security requirements reference; README and release notes define the v0.1
-implemented scope and fail-closed/deferred surfaces. The security test inventory
-below remains a v1 requirements checklist, with the implemented package tests
-and v0.1 independent testing covering the narrowed surface.
+**Status:** Planning / design contract, dated 2026-12-20, with a narrowed
+**v0.2.0** implementation now present in Go packages and tests. This document
+remains the security requirements reference; `README.md`, `docs/usage.md`, and
+release notes define the v0.2 implemented scope and fail-closed/deferred
+surfaces. The security test inventory below remains a v1 requirements checklist,
+with the implemented package tests covering the narrowed surface. Additive
+v0.2 deviations/limitations to note here: AUR metadata and Git workspaces have
+no persistent cache (offline `aur review`/`build` fail
+`source.unavailable`; offline AUR metadata queries fail
+`offline.metadata_unavailable`); sandbox build logs are not streamed and
+temporary output/artifacts are removed after metadata reporting; the seccomp
+filter is a deny-list compiled only for `amd64`/`arm64`; there is no cgroup
+CPU/memory/PID enforcement beyond namespaces/tmpfs/timeout/artifact caps
+(cgroup v2 presence is only probed); external signed manifests are metadata-only
+(no artifact download/install) and `aur install` remains fail-closed; state and
+cache locks are advisory `flock` locks assuming a local filesystem.
 
 **Scope:** End-to-end threat model and security requirements for pscku v1 across
 official repositories, external signed sources, AUR builds/review, archives,
