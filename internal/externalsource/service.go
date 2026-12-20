@@ -35,10 +35,14 @@ const (
 // reader when nil; Verifier defaults to the fixed gpg verifier; Fetcher
 // defaults to the production HTTPS adapter; Now defaults to time.Now.
 type Options struct {
-	Fetcher        Fetcher
-	Local          LocalReader
-	Verifier       sigverify.GPGVerifier
-	CacheRoot      string
+	Fetcher   Fetcher
+	Local     LocalReader
+	Verifier  sigverify.GPGVerifier
+	CacheRoot string
+	// LocksDir optionally overrides the directory holding persistent
+	// per-source lock files. When empty a "locks" directory next to the
+	// configured source state file is used.
+	LocksDir       string
 	Now            func() time.Time
 	ValidateSource func(ctx context.Context, sourceID, configSHA string) (bool, error)
 }
@@ -50,16 +54,23 @@ type Service struct {
 	local          LocalReader
 	verifier       sigverify.GPGVerifier
 	cacheRoot      string
+	locksDir       string
 	now            func() time.Time
 	validateSource func(ctx context.Context, sourceID, configSHA string) (bool, error)
 }
 
 // New validates Options and returns a Service. CacheRoot must be a clean,
 // absolute, non-root path. It is not created until an online commit or used
-// read-only during offline replay.
+// read-only during offline replay. When LocksDir is non-empty it must also be
+// a clean, absolute, non-root path.
 func New(opts Options) (*Service, error) {
 	if err := validateCleanAbsolutePath("cache root", opts.CacheRoot); err != nil {
 		return nil, errf(CodeIOError, "", "invalid cache root", "", StageResolve, err)
+	}
+	if opts.LocksDir != "" {
+		if err := validateCleanAbsolutePath("locks directory", opts.LocksDir); err != nil {
+			return nil, errf(CodeIOError, "", "invalid locks directory", "", StageResolve, err)
+		}
 	}
 	now := opts.Now
 	if now == nil {
@@ -82,6 +93,7 @@ func New(opts Options) (*Service, error) {
 		local:          local,
 		verifier:       verifier,
 		cacheRoot:      opts.CacheRoot,
+		locksDir:       opts.LocksDir,
 		now:            now,
 		validateSource: opts.ValidateSource,
 	}, nil
@@ -429,7 +441,10 @@ func evaluateRevision(state *State, found bool, revision int64, manifestDigest, 
 }
 
 func (s *Service) commitOnline(ctx context.Context, src Source, configSHA string, now time.Time, manifestBytes, sigBytes []byte, verified *verifiedManifest) (*Snapshot, error) {
-	locksDir := filepath.Join(filepath.Dir(src.StatePath), "locks")
+	locksDir := s.locksDir
+	if locksDir == "" {
+		locksDir = filepath.Join(filepath.Dir(src.StatePath), "locks")
+	}
 	lock, err := AcquireSourceLock(ctx, locksDir, src.ID, sourceLockWaitDuration)
 	if err != nil {
 		return nil, err
@@ -467,6 +482,12 @@ func (s *Service) commitOnline(ctx context.Context, src Source, configSHA string
 		newState.Revision = state.Revision
 		newState.ManifestBlob = state.ManifestBlob
 	}
+
+	cacheLock, err := acquireCacheLock(ctx, s.cacheRoot, src.ID, cacheLockWaitDuration)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cacheLock.Release() }()
 
 	c, err := cache.Open(s.cacheRoot, cache.Config{MaxBlobSize: sourceCacheMaxBlobSize})
 	if err != nil {

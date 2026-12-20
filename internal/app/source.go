@@ -78,13 +78,16 @@ func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []stri
 	if storeFail != nil {
 		return outcome{fail: storeFail}
 	}
+	sourceExists := func() *appFailure {
+		return newFailure(errs.CodeSourceExists, fmt.Sprintf("source %q already exists", id), "choose a different source id or remove the existing entry first", map[string]any{"id": id}, errs.ExitPolicy)
+	}
 	sources, err := store.List()
 	if err != nil {
 		return outcome{fail: mapError(err)}
 	}
 	for _, existing := range sources {
 		if existing.ID == id {
-			return outcome{fail: newFailure(errs.CodeSourceExists, fmt.Sprintf("source %q already exists", id), "choose a different source id or remove the existing entry first", map[string]any{"id": id}, errs.ExitPolicy)}
+			return outcome{fail: sourceExists()}
 		}
 	}
 	if err := inv.p.RequireState(); err != nil {
@@ -94,8 +97,6 @@ func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []stri
 	if kdErr != nil {
 		return outcome{fail: mapError(kdErr)}
 	}
-	_, keyStatErr := os.Lstat(keyDir)
-	keyDirExisted := keyStatErr == nil || !os.IsNotExist(keyStatErr)
 
 	lock, lockErr := externalsource.AcquireSourceLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
 	if lockErr != nil {
@@ -107,14 +108,33 @@ func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []stri
 		}
 	}()
 
+	// Re-read the registry and keyring existence under the per-source
+	// lifecycle lock so concurrent adds serialize and never clean up another
+	// invocation's managed keyring.
+	sources, err = store.List()
+	if err != nil {
+		return outcome{fail: mapError(err)}
+	}
+	for _, existing := range sources {
+		if existing.ID == id {
+			return outcome{fail: sourceExists()}
+		}
+	}
+	_, keyStatErr := os.Lstat(keyDir)
+	keyDirExisted := keyStatErr == nil || !os.IsNotExist(keyStatErr)
+	cleanupCreatedKeyring := func() {
+		if !keyDirExisted {
+			_ = removeOwnedPath(keyDir)
+		}
+	}
+
 	if err := a.ensureSourceTrust(ctx, inv, id, src.Fingerprints); err != nil {
+		cleanupCreatedKeyring()
 		return outcome{fail: mapError(err)}
 	}
 	added, err := store.Add(src)
 	if err != nil {
-		if !keyDirExisted {
-			_ = removeOwnedPath(keyDir)
-		}
+		cleanupCreatedKeyring()
 		return outcome{fail: mapError(err)}
 	}
 	data := sourceData{Source: added}
@@ -161,7 +181,7 @@ func (a *App) cmdSourceList(ctx context.Context, inv *invocation, operands []str
 	}
 }
 
-func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, operands []string, enable bool) outcome {
+func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, operands []string, enable bool) (out outcome) {
 	name := "source disable"
 	if enable {
 		name = "source enable"
@@ -179,6 +199,17 @@ func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, opera
 	store, storeFail := a.sourceStore(inv)
 	if storeFail != nil {
 		return outcome{fail: storeFail}
+	}
+	if inv.p.StateAvailable && inv.p.StateLocksDir != "" {
+		lock, lockErr := externalsource.AcquireSourceLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
+		if lockErr != nil {
+			return outcome{fail: mapError(lockErr)}
+		}
+		defer func() {
+			if relErr := lock.Release(); relErr != nil && out.fail == nil {
+				out = outcome{fail: mapError(relErr)}
+			}
+		}()
 	}
 	var updated sourceregistry.Source
 	var err error

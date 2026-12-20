@@ -161,6 +161,7 @@ func RunMain(ctx context.Context, argv []string) int {
 				Fetcher:        externalsource.NewHTTPSFetcher(httpsfetch.Config{}),
 				Verifier:       sigverify.NewGPGVerifier(),
 				CacheRoot:      p.CacheDir,
+				LocksDir:       p.StateLocksDir,
 				Now:            now,
 				ValidateSource: validate,
 			})
