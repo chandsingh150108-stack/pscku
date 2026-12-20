@@ -21,6 +21,7 @@ func TestResolveScenarios(t *testing.T) {
 		opts          Options
 		wantOrder     []string
 		wantUnchanged []string
+		wantWarnings  []string
 		wantErrKind   string
 		check         func(t *testing.T, plan *Plan, err error)
 	}{
@@ -74,7 +75,7 @@ func TestResolveScenarios(t *testing.T) {
 				{Name: "provider", Version: "1.0", Source: "core", Provides: []string{"virt"}},
 			},
 			opts:        opts,
-			wantErrKind: "missing",
+			wantErrKind: "missing-explicit",
 		},
 		{
 			name:     "literal candidate beats virtual provider",
@@ -85,6 +86,56 @@ func TestResolveScenarios(t *testing.T) {
 			},
 			opts:      opts,
 			wantOrder: []string{"virt"},
+		},
+		{
+			name:     "provider ambiguity is typed error by default",
+			requests: []string{"virt>=1.0"},
+			available: []Package{
+				{Name: "alpha", Version: "1.0", Source: "core", Provides: []string{"virt=2.0"}},
+				{Name: "beta", Version: "2.0", Source: "core", Provides: []string{"virt=2.0"}},
+			},
+			opts:        opts,
+			wantErrKind: "ambiguous",
+			check: func(t *testing.T, plan *Plan, err error) {
+				t.Helper()
+				var ambiguous *ProviderAmbiguityError
+				if !errors.As(err, &ambiguous) {
+					t.Fatalf("error = %T, want *ProviderAmbiguityError", err)
+				}
+				if ambiguous.Code() != "planner.provider.ambiguous" {
+					t.Fatalf("Code() = %q, want planner.provider.ambiguous", ambiguous.Code())
+				}
+				if len(ambiguous.Candidates) != 2 {
+					t.Fatalf("Candidates = %#v, want 2 candidates", ambiguous.Candidates)
+				}
+				if ambiguous.Candidates[0].Name != "beta" || ambiguous.Candidates[1].Name != "alpha" {
+					t.Fatalf("Candidates order = %v, want [beta alpha]", packageNames(ambiguous.Candidates))
+				}
+			},
+		},
+		{
+			name:     "transitive provider ambiguity reports requester and chain",
+			requests: []string{"app"},
+			available: []Package{
+				{Name: "app", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "virt", Constraint: ">=1.0"}}},
+				{Name: "alpha", Version: "1.0", Source: "core", Provides: []string{"virt=2.0"}},
+				{Name: "beta", Version: "1.0", Source: "core", Provides: []string{"virt=2.0"}},
+			},
+			opts:        opts,
+			wantErrKind: "ambiguous",
+			check: func(t *testing.T, plan *Plan, err error) {
+				t.Helper()
+				var ambiguous *ProviderAmbiguityError
+				if !errors.As(err, &ambiguous) {
+					t.Fatalf("error = %T, want *ProviderAmbiguityError", err)
+				}
+				if ambiguous.RequiredBy != "app" || ambiguous.Dependent != "app" {
+					t.Fatalf("ambiguity requester = %q/%q, want app", ambiguous.RequiredBy, ambiguous.Dependent)
+				}
+				if !reflect.DeepEqual(ambiguous.Chain, []string{"app"}) {
+					t.Fatalf("Chain = %v, want [app]", ambiguous.Chain)
+				}
+			},
 		},
 		{
 			name:     "highest version selection",
@@ -214,6 +265,12 @@ func TestResolveScenarios(t *testing.T) {
 			wantErrKind: "conflict-installed",
 		},
 		{
+			name:        "missing explicit request",
+			requests:    []string{"missing"},
+			opts:        opts,
+			wantErrKind: "missing-explicit",
+		},
+		{
 			name:     "missing transitive dependency",
 			requests: []string{"app"},
 			available: []Package{
@@ -281,6 +338,26 @@ func TestResolveScenarios(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:     "self conflict is warning not blocking",
+			requests: []string{"selfconf"},
+			available: []Package{
+				{Name: "selfconf", Version: "1.0", Source: "core", Conflicts: []Dependency{{Name: "selfconf"}}},
+			},
+			opts:         opts,
+			wantOrder:    []string{"selfconf"},
+			wantWarnings: []string{"planner.metadata.self_conflict: selfconf"},
+		},
+		{
+			name:     "self provide is warning not blocking",
+			requests: []string{"selfprov"},
+			available: []Package{
+				{Name: "selfprov", Version: "1.0", Source: "core", Provides: []string{"selfprov=1.0"}},
+			},
+			opts:         opts,
+			wantOrder:    []string{"selfprov"},
+			wantWarnings: []string{"planner.metadata.self_provide: selfprov"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -298,6 +375,9 @@ func TestResolveScenarios(t *testing.T) {
 					t.Fatalf("Resolve() plan = %#v, want nil on error", plan)
 				}
 				assertErrorKind(t, err, tc.wantErrKind)
+				if tc.check != nil {
+					tc.check(t, plan, err)
+				}
 				return
 			}
 			if err != nil {
@@ -314,8 +394,8 @@ func TestResolveScenarios(t *testing.T) {
 			if !reflect.DeepEqual(plan.Unchanged, tc.wantUnchanged) {
 				t.Fatalf("Unchanged = %v, want %v", plan.Unchanged, tc.wantUnchanged)
 			}
-			if len(plan.Warnings) != 0 {
-				t.Fatalf("Warnings = %v, want empty", plan.Warnings)
+			if !reflect.DeepEqual(plan.Warnings, tc.wantWarnings) {
+				t.Fatalf("Warnings = %v, want %v", plan.Warnings, tc.wantWarnings)
 			}
 			if tc.check != nil {
 				tc.check(t, plan, err)
@@ -333,7 +413,6 @@ func TestResolveDeterministicAcrossAvailableOrder(t *testing.T) {
 		{Name: "app", Version: "1.0", Source: "core", Depends: []Dependency{{Name: "lib"}, {Name: "virt", Constraint: ">=1.0"}}},
 		{Name: "lib", Version: "1.0", Source: "core"},
 		{Name: "p1", Version: "1.0", Source: "core", Provides: []string{"virt=2.0"}},
-		{Name: "p2", Version: "2.0", Source: "core", Provides: []string{"virt=2.0"}},
 	}
 	reversed := make([]Package, len(forward))
 	for i := range forward {
@@ -353,10 +432,76 @@ func TestResolveDeterministicAcrossAvailableOrder(t *testing.T) {
 	}
 }
 
+func TestResolveProviderAmbiguityDeterministicAcrossAvailableOrder(t *testing.T) {
+	t.Parallel()
+
+	requests := []string{"app"}
+	opts := Options{
+		Compare:   testCompare,
+		Satisfies: testSatisfies,
+		SourcePriority: func(p Package) int {
+			switch p.Source {
+			case "official":
+				return 2
+			case "extra":
+				return 1
+			default:
+				return 0
+			}
+		},
+	}
+	forward := []Package{
+		{Name: "app", Version: "1.0", Source: "official", Depends: []Dependency{{Name: "virt", Constraint: ">=1.0"}}},
+		{Name: "alpha", Version: "1.0", Source: "official", Provides: []string{"virt=2.0"}},
+		{Name: "beta", Version: "5.0", Source: "extra", Provides: []string{"virt=2.0"}},
+	}
+	reversed := make([]Package, len(forward))
+	for i := range forward {
+		reversed[len(forward)-1-i] = forward[i]
+	}
+
+	firstPlan, firstErr := Resolve(requests, forward, nil, opts)
+	secondPlan, secondErr := Resolve(requests, reversed, nil, opts)
+	if firstPlan != nil || secondPlan != nil {
+		t.Fatalf("plans = %#v/%#v, want nil on ambiguity", firstPlan, secondPlan)
+	}
+	if firstErr == nil || secondErr == nil {
+		t.Fatalf("errors = %v/%v, want typed ambiguity errors", firstErr, secondErr)
+	}
+	var firstAmbiguous, secondAmbiguous *ProviderAmbiguityError
+	if !errors.As(firstErr, &firstAmbiguous) || !errors.As(secondErr, &secondAmbiguous) {
+		t.Fatalf("errors = %T/%T, want *ProviderAmbiguityError", firstErr, secondErr)
+	}
+	if !reflect.DeepEqual(firstAmbiguous.Candidates, secondAmbiguous.Candidates) {
+		t.Fatalf("candidate order depends on available order:\nfirst:  %v\nsecond: %v",
+			packageNames(firstAmbiguous.Candidates), packageNames(secondAmbiguous.Candidates))
+	}
+	if got := packageNames(firstAmbiguous.Candidates); !reflect.DeepEqual(got, []string{"alpha", "beta"}) {
+		t.Fatalf("candidate order = %v, want [alpha beta] by source priority", got)
+	}
+}
+
 func TestResolveInvalidRequest(t *testing.T) {
 	t.Parallel()
 
-	for _, request := range []string{"", "foo bar", ">=1.0", "foo>=", "foo>=1<2"} {
+	for _, request := range []string{
+		"",
+		" ",
+		"foo bar",
+		" foo",
+		"foo ",
+		"-foo",
+		".foo",
+		"-",
+		"/tmp/foo",
+		">=1.0",
+		"foo>=",
+		"foo>=1<2",
+		"foo=1=2",
+		"foo\x00",
+		"foo>=1\x00",
+		"fóó",
+	} {
 		request := request
 		t.Run(request, func(t *testing.T) {
 			plan, err := Resolve([]string{request}, nil, nil, Options{})
@@ -374,6 +519,30 @@ func TestResolveInvalidRequest(t *testing.T) {
 	}
 }
 
+func TestOptionsAndPackageExposeNoPolicyOverrides(t *testing.T) {
+	t.Parallel()
+
+	optionFields := structFieldNames(reflect.TypeOf(Options{}))
+	wantOptionFields := []string{"Compare", "Satisfies", "SourcePriority"}
+	if !reflect.DeepEqual(optionFields, wantOptionFields) {
+		t.Fatalf("Options fields = %v, want %v (no policy-override knobs)", optionFields, wantOptionFields)
+	}
+
+	packageFields := structFieldNames(reflect.TypeOf(Package{}))
+	wantPackageFields := []string{"Name", "Version", "Source", "Provides", "Depends", "Conflicts", "Replaces"}
+	if !reflect.DeepEqual(packageFields, wantPackageFields) {
+		t.Fatalf("Package fields = %v, want %v (no HoldPkg policy applied to install resolution)", packageFields, wantPackageFields)
+	}
+}
+
+func structFieldNames(t reflect.Type) []string {
+	names := make([]string, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		names = append(names, t.Field(i).Name)
+	}
+	return names
+}
+
 func assertErrorKind(t *testing.T, err error, kind string) {
 	t.Helper()
 	switch kind {
@@ -388,6 +557,20 @@ func assertErrorKind(t *testing.T, err error, kind string) {
 		if strings.Contains(missing.Error(), "missing dependency") && missing.RequiredBy == "" {
 			t.Fatalf("transitive missing error has empty RequiredBy: %#v", missing)
 		}
+		if missing.Code() != "planner.dependency.missing" {
+			t.Fatalf("Code() = %q, want planner.dependency.missing", missing.Code())
+		}
+	case "missing-explicit":
+		var missing *MissingDependencyError
+		if !errors.As(err, &missing) {
+			t.Fatalf("error = %T (%v), want *MissingDependencyError", err, err)
+		}
+		if missing.RequiredBy != "" || missing.Dependent != "" {
+			t.Fatalf("explicit missing error has requester: %#v", missing)
+		}
+		if missing.Code() != "planner.package.not_found" {
+			t.Fatalf("Code() = %q, want planner.package.not_found", missing.Code())
+		}
 	case "cycle":
 		var cycle *DependencyCycleError
 		if !errors.As(err, &cycle) {
@@ -398,6 +581,23 @@ func assertErrorKind(t *testing.T, err error, kind string) {
 		}
 		if !strings.Contains(err.Error(), "a -> b -> a") {
 			t.Fatalf("cycle error = %q, want path text", err.Error())
+		}
+		if cycle.Code() != "planner.cycle.runtime" {
+			t.Fatalf("Code() = %q, want planner.cycle.runtime", cycle.Code())
+		}
+	case "ambiguous":
+		var ambiguous *ProviderAmbiguityError
+		if !errors.As(err, &ambiguous) {
+			t.Fatalf("error = %T (%v), want *ProviderAmbiguityError", err, err)
+		}
+		if ambiguous.Name == "" || ambiguous.Dependency.Name == "" {
+			t.Fatalf("ambiguity error has empty dependency details: %#v", ambiguous)
+		}
+		if len(ambiguous.Candidates) < 2 {
+			t.Fatalf("ambiguity error has %d candidates, want at least 2", len(ambiguous.Candidates))
+		}
+		if !strings.Contains(err.Error(), "planner.provider.ambiguous") {
+			t.Fatalf("ambiguity error = %q, want canonical code", err.Error())
 		}
 	case "conflict-inner":
 		var conflict *ConflictError
@@ -410,6 +610,9 @@ func assertErrorKind(t *testing.T, err error, kind string) {
 		if conflict.Package == "" || conflict.Other == "" || conflict.Conflict.Name == "" {
 			t.Fatalf("conflict error missing details: %#v", conflict)
 		}
+		if conflict.Code() != "planner.conflict.inner" {
+			t.Fatalf("Code() = %q, want planner.conflict.inner", conflict.Code())
+		}
 	case "conflict-installed":
 		var conflict *ConflictError
 		if !errors.As(err, &conflict) {
@@ -420,6 +623,9 @@ func assertErrorKind(t *testing.T, err error, kind string) {
 		}
 		if conflict.Other != "b" || conflict.OtherVersion != "1.0" {
 			t.Fatalf("conflict other = %q %q, want b 1.0", conflict.Other, conflict.OtherVersion)
+		}
+		if conflict.Code() != "planner.conflict.outer" {
+			t.Fatalf("Code() = %q, want planner.conflict.outer", conflict.Code())
 		}
 	default:
 		t.Fatalf("unknown error kind %q", kind)

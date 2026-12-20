@@ -1,9 +1,17 @@
-// Package planner implements a deterministic, pure transaction planner.
+// Package planner implements a deterministic, pure, in-memory transaction
+// planner.
 //
-// It resolves package requests and their runtime dependencies against a list
-// of available package candidates and an installed package map. The planner
-// is intentionally independent of a particular package manager: callers inject
-// version comparison and constraint matching through Options.
+// It resolves package requests and their runtime dependencies against a
+// caller-supplied list of available package candidates and an installed package
+// map. The planner is independent of a particular package manager: callers
+// inject version comparison and constraint matching through Options.
+//
+// The planner performs no I/O, network access, cache/state writes, elevation,
+// prompting, or package mutation. Fixed v1 policy applies: provider ambiguity
+// is always reported as a typed error (REQUIRE_EXPLICIT), conflicts are always
+// blocking, and there are no policy-override knobs. HoldPkg is removal-only in
+// the product contract; it is deliberately not part of this install/dependency
+// resolver or its Options.
 package planner
 
 import (
@@ -23,6 +31,9 @@ type Dependency struct {
 // Package is one candidate package from a source. Provides contains entries of
 // the form "name" or "name=version". Depends, Conflicts, and Replaces use the
 // same dependency-style constraint syntax as Dependency.
+//
+// There is intentionally no HoldPkg or policy field: HoldPkg is removal-only
+// and never participates in install/dependency candidate resolution.
 type Package struct {
 	Name      string
 	Version   string
@@ -42,6 +53,9 @@ type Package struct {
 // lexical defaults. SourcePriority returns the priority of a package; larger
 // values are preferred. A nil SourcePriority treats every package as having
 // priority zero.
+//
+// Options intentionally exposes no provider-ambiguity, cycle-policy,
+// conflict-removal, ignore, HoldPkg, or other caller policy-override knobs.
 type Options struct {
 	Compare        func(a, b string) int
 	Satisfies      func(version, constraint string) bool
@@ -50,7 +64,10 @@ type Options struct {
 
 // Plan is the result of a successful resolution. Order is a topological order
 // with dependencies before dependents. Unchanged contains the sorted names of
-// installed packages that already satisfied a request or dependency.
+// installed packages that already satisfied a request or dependency. Warnings
+// contains deterministic, non-blocking diagnostic strings; skipped installed
+// packages are reported in Unchanged rather than Warnings, and blocking
+// conditions are returned as typed errors with a nil plan.
 type Plan struct {
 	Order     []Package
 	Unchanged []string
@@ -85,6 +102,15 @@ func (e *MissingDependencyError) Error() string {
 	return fmt.Sprintf("planner: package not found: %s", dep)
 }
 
+// Code returns the canonical diagnostic code for a missing dependency or
+// missing explicit package.
+func (e *MissingDependencyError) Code() string {
+	if e.RequiredBy == "" && e.Dependent == "" {
+		return "planner.package.not_found"
+	}
+	return "planner.dependency.missing"
+}
+
 // PackageNotFoundError is an alias for a missing explicit request.
 type PackageNotFoundError = MissingDependencyError
 
@@ -95,12 +121,69 @@ type DependencyCycleError struct {
 	Path []string
 }
 
+// Code returns the canonical diagnostic code for a dependency cycle.
+func (e *DependencyCycleError) Code() string {
+	return "planner.cycle.runtime"
+}
+
 // CycleError is an alias for DependencyCycleError.
 type CycleError = DependencyCycleError
 
 // Error implements error.
 func (e *DependencyCycleError) Error() string {
 	return "planner: dependency cycle: " + strings.Join(e.Path, " -> ")
+}
+
+// ProviderAmbiguityError reports that a virtual dependency is satisfied by
+// more than one provider candidate. Under the fixed v1 REQUIRE_EXPLICIT policy
+// the planner never auto-selects among multiple providers; callers must surface
+// the ordered Candidates list for an explicit choice and re-run resolution with
+// a single provider candidate. Candidates are in deterministic preference order
+// independent of the input slice order.
+type ProviderAmbiguityError struct {
+	Dependency Dependency
+	Name       string
+	Constraint string
+	RequiredBy string
+	Dependent  string
+	Chain      []string
+	Candidates []Package
+}
+
+// AmbiguousProviderError is an alias for ProviderAmbiguityError.
+type AmbiguousProviderError = ProviderAmbiguityError
+
+// ProviderAmbiguousError is an alias for ProviderAmbiguityError.
+type ProviderAmbiguousError = ProviderAmbiguityError
+
+// Code returns the canonical diagnostic code for provider ambiguity.
+func (e *ProviderAmbiguityError) Code() string {
+	return "planner.provider.ambiguous"
+}
+
+// Error implements error.
+func (e *ProviderAmbiguityError) Error() string {
+	dep := formatDependency(e.Dependency)
+	if dep == "" {
+		dep = formatDependency(Dependency{Name: e.Name, Constraint: e.Constraint})
+	}
+	requiredBy := e.RequiredBy
+	if requiredBy == "" {
+		requiredBy = e.Dependent
+	}
+	candidates := make([]string, 0, len(e.Candidates))
+	for _, candidate := range e.Candidates {
+		entry := candidate.Name + " " + candidate.Version
+		if candidate.Source != "" {
+			entry += " [" + candidate.Source + "]"
+		}
+		candidates = append(candidates, entry)
+	}
+	candidateList := strings.Join(candidates, ", ")
+	if requiredBy != "" {
+		return fmt.Sprintf("planner: ambiguous provider for %s required by %s: %s (planner.provider.ambiguous)", dep, requiredBy, candidateList)
+	}
+	return fmt.Sprintf("planner: ambiguous provider for %s: %s (planner.provider.ambiguous)", dep, candidateList)
 }
 
 // ConflictError reports a conflict between selected packages or between a
@@ -112,6 +195,14 @@ type ConflictError struct {
 	Other        string
 	OtherVersion string
 	Installed    bool
+}
+
+// Code returns the canonical diagnostic code for inner or outer conflicts.
+func (e *ConflictError) Code() string {
+	if e.Installed {
+		return "planner.conflict.outer"
+	}
+	return "planner.conflict.inner"
 }
 
 // Error implements error.
@@ -130,6 +221,11 @@ func (e *ConflictError) Error() string {
 type InvalidRequestError struct {
 	Request string
 	Reason  string
+}
+
+// Code returns the canonical diagnostic code for invalid requests.
+func (e *InvalidRequestError) Code() string {
+	return "planner.request.invalid"
 }
 
 // Error implements error.
@@ -164,6 +260,7 @@ type resolver struct {
 	selected       map[string]Package
 	prereqs        map[string]map[string]struct{}
 	unchanged      map[string]struct{}
+	warnings       map[string]struct{}
 	installedUsers map[string][]installedUse
 }
 
@@ -171,10 +268,18 @@ type resolver struct {
 //
 // Requests may be package names or names with constraints, for example "app"
 // or "app>=2". Literal package candidates are considered before virtual
-// providers. Among eligible candidates, higher SourcePriority wins, then the
-// highest version according to Options.Compare; remaining ties are broken by
-// source, name, version, and package metadata so the result does not depend on
-// input slice order.
+// providers. Among same-name literal candidates, higher SourcePriority wins,
+// then the highest version according to Options.Compare; remaining ties are
+// broken by source, name, version, and package metadata so the result does not
+// depend on input slice order.
+//
+// Virtual providers are considered only when no satisfying literal candidate
+// exists. A single satisfying provider is selected deterministically; more than
+// one satisfying provider returns *ProviderAmbiguityError with the ordered
+// candidate list (fixed REQUIRE_EXPLICIT policy). Already-installed packages
+// that satisfy a request or dependency are skipped and reported in Plan.Unchanged.
+// Blocking conditions (missing dependencies, conflicts, dependency cycles, and
+// provider ambiguity) return typed errors and a nil plan.
 func Resolve(requests []string, available []Package, installed map[string]string, opts Options) (*Plan, error) {
 	r := &resolver{
 		opts:           opts,
@@ -185,6 +290,7 @@ func Resolve(requests []string, available []Package, installed map[string]string
 		selected:       make(map[string]Package),
 		prereqs:        make(map[string]map[string]struct{}),
 		unchanged:      make(map[string]struct{}),
+		warnings:       make(map[string]struct{}),
 		installedUsers: make(map[string][]installedUse),
 	}
 	if r.compare == nil {
@@ -221,31 +327,34 @@ func Resolve(requests []string, available []Package, installed map[string]string
 	return &Plan{
 		Order:     order,
 		Unchanged: sortedSet(r.unchanged),
+		Warnings:  sortedSet(r.warnings),
 	}, nil
 }
 
 func parseRequest(raw string) (Dependency, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	if raw == "" {
 		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "empty request"}
 	}
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case ' ', '\t', '\r', '\n':
-			return Dependency{}, &InvalidRequestError{Request: raw, Reason: "whitespace is not allowed inside a request"}
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b <= 0x20 || b == 0x7f {
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				return Dependency{}, &InvalidRequestError{Request: raw, Reason: "whitespace is not allowed inside a request"}
+			}
+			return Dependency{}, &InvalidRequestError{Request: raw, Reason: "control characters are not allowed in a request"}
 		}
 	}
 
 	opPos := -1
 	op := ""
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
 		case '<', '>':
 			opPos = i
-			if i+1 < len(s) && s[i+1] == '=' {
-				op = s[i : i+2]
+			if i+1 < len(raw) && raw[i+1] == '=' {
+				op = raw[i : i+2]
 			} else {
-				op = s[i : i+1]
+				op = raw[i : i+1]
 			}
 		case '=':
 			opPos = i
@@ -257,12 +366,17 @@ func parseRequest(raw string) (Dependency, error) {
 	}
 
 	if opPos < 0 {
-		return Dependency{Name: s}, nil
+		name := raw
+		if err := validatePackageName(name); err != nil {
+			return Dependency{}, &InvalidRequestError{Request: raw, Reason: err.Error()}
+		}
+		return Dependency{Name: name}, nil
 	}
-	name := s[:opPos]
-	constraint := s[opPos:]
-	if name == "" {
-		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "missing package name"}
+
+	name := raw[:opPos]
+	constraint := raw[opPos:]
+	if err := validatePackageName(name); err != nil {
+		return Dependency{}, &InvalidRequestError{Request: raw, Reason: err.Error()}
 	}
 	bound := constraint[len(op):]
 	if bound == "" {
@@ -271,7 +385,36 @@ func parseRequest(raw string) (Dependency, error) {
 	if strings.ContainsAny(bound, "<>=") {
 		return Dependency{}, &InvalidRequestError{Request: raw, Reason: "constraint contains multiple operators"}
 	}
+	for i := 0; i < len(bound); i++ {
+		b := bound[i]
+		if b <= 0x20 || b >= 0x7f {
+			return Dependency{}, &InvalidRequestError{Request: raw, Reason: "constraint contains invalid characters"}
+		}
+	}
 	return Dependency{Name: name, Constraint: constraint}, nil
+}
+
+func validatePackageName(name string) error {
+	if name == "" {
+		return fmt.Errorf("missing package name")
+	}
+	if name == "-" {
+		return fmt.Errorf("invalid package name %q", name)
+	}
+	if name[0] == '-' || name[0] == '.' {
+		return fmt.Errorf("package name must not start with '-' or '.'")
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		allowed := (b >= 'a' && b <= 'z') ||
+			(b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') ||
+			b == '@' || b == '.' || b == '_' || b == '+' || b == '-'
+		if !allowed {
+			return fmt.Errorf("invalid package name %q", name)
+		}
+	}
+	return nil
 }
 
 func defaultSatisfiesWithCompare(version, constraint string, cmp func(a, b string) int) bool {
@@ -316,6 +459,13 @@ func (r *resolver) constraintSatisfied(version, constraint string) bool {
 	return r.satisfies(version, constraint)
 }
 
+func (r *resolver) addWarning(warning string) {
+	if warning == "" {
+		return
+	}
+	r.warnings[warning] = struct{}{}
+}
+
 func (r *resolver) resolveRequest(dep Dependency) error {
 	// A package selected earlier may already satisfy this request.
 	if r.findSelectedSatisfier(dep) != "" {
@@ -352,6 +502,7 @@ func (r *resolver) addAndResolve(pkg Package, chain []string) error {
 	// Selecting a package means it is changing, even if an earlier dependency
 	// marked the installed version as unchanged.
 	delete(r.unchanged, pkg.Name)
+	r.recordMetadataWarnings(pkg)
 	// If an earlier dependency used the installed version, record the new edge
 	// against the selected version and verify that it still satisfies the use.
 	for _, use := range r.installedUsers[pkg.Name] {
@@ -371,6 +522,26 @@ func (r *resolver) addAndResolve(pkg Package, chain []string) error {
 		}
 	}
 	return nil
+}
+
+// recordMetadataWarnings records non-blocking metadata diagnostics for the
+// selected package. Self-conflict/self-provide entries are warnings; conflict
+// matching itself still skips the package's own name.
+func (r *resolver) recordMetadataWarnings(pkg Package) {
+	for _, conflict := range pkg.Conflicts {
+		if conflict.Name == pkg.Name {
+			r.addWarning("planner.metadata.self_conflict: " + pkg.Name)
+		}
+	}
+	for _, entry := range pkg.Provides {
+		name := strings.TrimSpace(entry)
+		if idx := strings.IndexByte(name, '='); idx >= 0 {
+			name = name[:idx]
+		}
+		if name == pkg.Name {
+			r.addWarning("planner.metadata.self_provide: " + pkg.Name)
+		}
+	}
 }
 
 func (r *resolver) resolveDependency(dep Dependency, requester string, chain []string) error {
@@ -421,7 +592,8 @@ func (r *resolver) findSelectedSatisfier(dep Dependency) string {
 
 func (r *resolver) choose(dep Dependency, requester string, chain []string) (Package, error) {
 	// Literal candidates take precedence over virtual providers.
-	bestIndex := -1
+	var best Package
+	hasBest := false
 	for i := range r.available {
 		pkg := r.available[i]
 		if pkg.Name != dep.Name {
@@ -430,30 +602,53 @@ func (r *resolver) choose(dep Dependency, requester string, chain []string) (Pac
 		if !r.constraintSatisfied(pkg.Version, dep.Constraint) {
 			continue
 		}
-		if bestIndex < 0 || r.betterCandidate(pkg, i, r.available[bestIndex], bestIndex) {
-			bestIndex = i
+		if !hasBest || r.candidateBetter(pkg, best) {
+			best = pkg
+			hasBest = true
 		}
 	}
-	if bestIndex < 0 {
-		// Provider candidates are scanned only when no literal candidate matched.
-		for i := range r.available {
-			pkg := r.available[i]
-			if pkg.Name == dep.Name {
-				continue
-			}
-			if !r.providesDependency(pkg, dep) {
-				continue
-			}
-			if bestIndex < 0 || r.betterCandidate(pkg, i, r.available[bestIndex], bestIndex) {
-				bestIndex = i
-			}
-		}
-	}
-	if bestIndex < 0 {
-		return Package{}, r.missingDependency(dep, requester, chain)
+	if hasBest {
+		return r.confirmUnselectedSameName(best, dep, requester, chain)
 	}
 
-	chosen := r.available[bestIndex]
+	// Provider candidates are scanned only when no literal candidate matched.
+	providers := make([]Package, 0)
+	for i := range r.available {
+		pkg := r.available[i]
+		if pkg.Name == dep.Name {
+			continue
+		}
+		// A package name already selected at another version is not a valid
+		// provider candidate for this transaction.
+		if _, selected := r.selected[pkg.Name]; selected {
+			continue
+		}
+		if !r.providesDependency(pkg, dep) {
+			continue
+		}
+		providers = append(providers, pkg)
+	}
+	if len(providers) == 0 {
+		return Package{}, r.missingDependency(dep, requester, chain)
+	}
+	sort.SliceStable(providers, func(i, j int) bool {
+		return r.candidateBetter(providers[i], providers[j])
+	})
+	if len(providers) > 1 {
+		return Package{}, &ProviderAmbiguityError{
+			Dependency: dep,
+			Name:       dep.Name,
+			Constraint: dep.Constraint,
+			RequiredBy: requester,
+			Dependent:  requester,
+			Chain:      append([]string(nil), chain...),
+			Candidates: append([]Package(nil), providers...),
+		}
+	}
+	return r.confirmUnselectedSameName(providers[0], dep, requester, chain)
+}
+
+func (r *resolver) confirmUnselectedSameName(chosen Package, dep Dependency, requester string, chain []string) (Package, error) {
 	if existing, ok := r.selected[chosen.Name]; ok {
 		if r.packageSatisfies(existing, dep) {
 			return existing, nil
@@ -481,7 +676,10 @@ func (r *resolver) missingDependency(dep Dependency, requester string, chain []s
 	}
 }
 
-func (r *resolver) betterCandidate(candidate Package, candidateIndex int, current Package, currentIndex int) bool {
+// candidateBetter reports whether candidate should be preferred over current.
+// Remaining keys make ties independent of input order. Empty sources are valid
+// and sort deterministically as the empty string.
+func (r *resolver) candidateBetter(candidate, current Package) bool {
 	candidatePriority := r.sourcePriority(candidate)
 	currentPriority := r.sourcePriority(current)
 	if candidatePriority != currentPriority {
@@ -490,9 +688,6 @@ func (r *resolver) betterCandidate(candidate Package, candidateIndex int, curren
 	if cmp := r.compare(candidate.Version, current.Version); cmp != 0 {
 		return cmp > 0
 	}
-
-	// Remaining keys make ties independent of input order. Empty sources are
-	// valid and sort deterministically as the empty string.
 	if candidate.Source != current.Source {
 		return candidate.Source < current.Source
 	}
@@ -502,10 +697,7 @@ func (r *resolver) betterCandidate(candidate Package, candidateIndex int, curren
 	if candidate.Version != current.Version {
 		return candidate.Version < current.Version
 	}
-	if candidateKey, currentKey := packageTieKey(candidate), packageTieKey(current); candidateKey != currentKey {
-		return candidateKey < currentKey
-	}
-	return candidateIndex < currentIndex
+	return packageTieKey(candidate) < packageTieKey(current)
 }
 
 func (r *resolver) sourcePriority(pkg Package) int {
