@@ -556,7 +556,6 @@ func TestV02ContractURLAdversarial(t *testing.T) {
 		"pkg/a:b@c+d~e",
 		"dir/.hidden/file",
 		"a..b/c..d",
-		"packages/a%20b",
 		"packages/a%252fb",
 		"https://example.com",
 		"https://example.com/",
@@ -658,6 +657,110 @@ func TestV02ContractURLAdversarial(t *testing.T) {
 	for _, rawURL := range parseURLs {
 		rawURL := rawURL
 		t.Run("parse rejects URL "+rawURL, func(t *testing.T) {
+			data := v02ContractPackageJSONMut(t, func(p map[string]any) { p["url"] = rawURL })
+			v02ContractReject(t, data, lim)
+		})
+	}
+}
+
+func TestV02ContractURLPortAndPercentHardening(t *testing.T) {
+	lim := v02ContractLimits()
+
+	validURLs := []string{
+		"https://host",
+		"https://host:443",
+		"https://example.com:1/pkg",
+		"https://example.com:0443/pkg",
+		"https://example.com:65535/pkg",
+		"https://[2001:db8::1]/pkg",
+		"https://[2001:db8::1]:1/pkg",
+		"https://[::1]:65535/pkg",
+		"packages/example-cli-1.0-1-x86_64.pkg.tar.zst",
+		"packages/a%252fb",
+		"packages/a%41b",
+	}
+	for _, rawURL := range validURLs {
+		rawURL := rawURL
+		t.Run("v02Contract valid hardened "+rawURL, func(t *testing.T) {
+			if err := external.ValidatePackageURLReference(rawURL); err != nil {
+				t.Fatalf("ValidatePackageURLReference(%q) error = %v", rawURL, err)
+			}
+			data := v02ContractPackageJSONMut(t, func(p map[string]any) { p["url"] = rawURL })
+			if _, err := external.Parse(data, lim); err != nil {
+				t.Fatalf("Parse() with URL %q error = %v", rawURL, err)
+			}
+		})
+	}
+
+	invalidURLs := []string{
+		// Malformed, multi-colon, empty, zero, and out-of-range ports.
+		"https://example.com:443:444/x",
+		"https://example.com:65536/x",
+		"https://example.com:0/x",
+		"https://example.com:/x",
+		"https://example.com:",
+		"https://example.com:abc/x",
+		"https://example.com:+443/x",
+		"https://example.com:-1/x",
+		"https://example.com:999999999999999999999/x",
+		"https://[2001:db8::1]:/x",
+		"https://[2001:db8::1]:0/x",
+		"https://[2001:db8::1]:65536/x",
+		"https://[2001:db8::1]:443:444/x",
+		"https://[2001:db8::1]:abc/x",
+		"https://[2001:db8::1]443/x",
+		"https://2001:db8::1/x",
+		// Percent-encoded control and whitespace bytes.
+		"https://example.com/%0a",
+		"https://example.com/%0A",
+		"https://example.com/%0d",
+		"https://example.com/%09",
+		"https://example.com/%20",
+		"https://example.com/%7f",
+		"https://example.com/%7F",
+		"https://example.com/a%00b",
+		"https://example.com/a%0ab",
+		"packages/a%20b",
+		"packages/a%09b",
+		"https://exa%20mple.com/x",
+		"https://example.com/%c2%a0",
+		"https://example.com/%c2%85",
+		// Percent-encoded dot segments, separators, and invalid UTF-8.
+		"https://example.com/a%2e/b",
+		"https://example.com/a%2eb",
+		"https://example.com/%2E%2E/x",
+		"https://example.com/a%2fb",
+		"https://example.com/a%2Fb",
+		"https://example.com/a%5cb",
+		"https://example.com/a%5Cb",
+		"packages/%2e%2e/x",
+		"packages/a%2fb",
+		"packages/a%5Cb",
+		"https://example.com/%ff",
+		"https://example.com/%c0%ae%c0%ae/x",
+	}
+	for _, rawURL := range invalidURLs {
+		rawURL := rawURL
+		t.Run("v02Contract invalid hardened "+rawURL, func(t *testing.T) {
+			if err := external.ValidatePackageURLReference(rawURL); err == nil {
+				t.Fatalf("ValidatePackageURLReference(%q) error = nil; want error", rawURL)
+			}
+		})
+	}
+
+	for _, rawURL := range []string{
+		"https://example.com:443:444/x",
+		"https://example.com:65536/x",
+		"https://example.com:/x",
+		"https://[2001:db8::1]:/x",
+		"https://example.com/%0a",
+		"https://example.com/%20",
+		"https://example.com/%7f",
+		"https://example.com/%2e%2e/x",
+		"packages/a%20b",
+	} {
+		rawURL := rawURL
+		t.Run("v02Contract parse rejects hardened "+rawURL, func(t *testing.T) {
 			data := v02ContractPackageJSONMut(t, func(p map[string]any) { p["url"] = rawURL })
 			v02ContractReject(t, data, lim)
 		})

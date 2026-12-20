@@ -327,11 +327,8 @@ func ValidatePackageURLReference(raw string) error {
 	if strings.ContainsAny(raw, "?#") {
 		return errors.New("package URL must not include a query or fragment")
 	}
-	lowerRaw := strings.ToLower(raw)
-	for _, enc := range []string{"%2e", "%2f", "%5c", "%00"} {
-		if strings.Contains(lowerRaw, enc) {
-			return fmt.Errorf("package URL must not contain percent-encoded path component %s", enc)
-		}
+	if err := validatePackageURLPercentEscapes(raw); err != nil {
+		return err
 	}
 
 	u, err := url.Parse(raw)
@@ -359,6 +356,9 @@ func ValidatePackageURLReference(raw string) error {
 		if u.Host == "" || u.Hostname() == "" {
 			return errors.New("absolute package URL must include a host")
 		}
+		if err := validatePackageURLAuthority(raw, colon); err != nil {
+			return err
+		}
 	} else {
 		if strings.HasPrefix(raw, "/") {
 			return errors.New("relative package URL must not start with '/'")
@@ -372,6 +372,115 @@ func ValidatePackageURLReference(raw string) error {
 		if segment == "." || segment == ".." {
 			return errors.New("package URL path must not contain dot segments")
 		}
+	}
+	return nil
+}
+
+func validatePackageURLPercentEscapes(raw string) error {
+	decoded := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '%' {
+			decoded = append(decoded, raw[i])
+			continue
+		}
+		if i+2 >= len(raw) {
+			return errors.New("package URL contains a malformed percent escape")
+		}
+		hi, ok := packageURLHexValue(raw[i+1])
+		if !ok {
+			return errors.New("package URL contains a malformed percent escape")
+		}
+		lo, ok := packageURLHexValue(raw[i+2])
+		if !ok {
+			return errors.New("package URL contains a malformed percent escape")
+		}
+		b := hi<<4 | lo
+		switch {
+		case b <= 0x20 || b == 0x7f:
+			return errors.New("package URL must not contain percent-encoded whitespace or control characters")
+		case b == '.' || b == '/' || b == '\\':
+			return errors.New("package URL must not contain percent-encoded path separators or dot segments")
+		}
+		decoded = append(decoded, b)
+		i += 2
+	}
+	if !utf8.Valid(decoded) {
+		return errors.New("package URL percent-decoded form is not valid UTF-8")
+	}
+	for _, r := range string(decoded) {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("package URL must not contain percent-encoded whitespace or control characters")
+		}
+	}
+	return nil
+}
+
+func packageURLHexValue(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func validatePackageURLAuthority(raw string, schemeColon int) error {
+	authority := raw[schemeColon+3:]
+	if slash := strings.IndexByte(authority, '/'); slash >= 0 {
+		authority = authority[:slash]
+	}
+	if authority == "" {
+		return errors.New("absolute package URL must include a host")
+	}
+	if strings.ContainsRune(authority, '@') {
+		return errors.New("package URL must not include userinfo")
+	}
+	if strings.HasPrefix(authority, "[") {
+		closeIdx := strings.IndexByte(authority, ']')
+		if closeIdx <= 1 {
+			return errors.New("absolute package URL has a malformed IPv6 host")
+		}
+		tail := authority[closeIdx+1:]
+		if tail == "" {
+			return nil
+		}
+		if !strings.HasPrefix(tail, ":") {
+			return errors.New("absolute package URL has a malformed port")
+		}
+		return validatePackageURLPort(tail[1:])
+	}
+	if strings.ContainsAny(authority, "[]") {
+		return errors.New("absolute package URL has a malformed host")
+	}
+	colon := strings.IndexByte(authority, ':')
+	if colon < 0 {
+		return nil
+	}
+	if colon == 0 {
+		return errors.New("absolute package URL must include a host")
+	}
+	if strings.IndexByte(authority[colon+1:], ':') >= 0 {
+		return errors.New("absolute package URL has a malformed port")
+	}
+	return validatePackageURLPort(authority[colon+1:])
+}
+
+func validatePackageURLPort(port string) error {
+	if port == "" {
+		return errors.New("absolute package URL has an empty port")
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return errors.New("absolute package URL has a non-numeric port")
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return errors.New("absolute package URL port must be between 1 and 65535")
 	}
 	return nil
 }
