@@ -27,6 +27,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -43,6 +45,11 @@ const (
 	maxPathBytes      = 4096
 	maxPathDepth      = 256
 	maxComponentBytes = 255
+
+	// maxGzipTrailingBytes bounds the uncompressed tar padding that may follow
+	// the end-of-archive marker while still allowing gzip to verify its CRC and
+	// length trailer. A stream that expands past this without ending is rejected.
+	maxGzipTrailingBytes = 1 << 20
 )
 
 // Extraction errors. Callers should use errors.Is to classify failures.
@@ -209,6 +216,37 @@ func VerifySHA256File(path, expected string) (bool, error) {
 // failure, entries created by this call are removed in reverse order; errors
 // from cleanup are joined with the extraction error.
 func ExtractTar(r io.Reader, dest string, opts Options) error {
+	return extractTar(r, dest, opts, nil)
+}
+
+// ExtractTarGz decompresses r as a gzip stream and safely extracts the tar
+// payload with the same rules as ExtractTar. The gzip stream is drained and its
+// CRC/length trailer verified before the extraction is considered successful.
+func ExtractTarGz(r io.Reader, dest string, opts Options) error {
+	if r == nil {
+		return errors.New("archive: nil gzip reader")
+	}
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return fmt.Errorf("archive: open gzip stream: %w", err)
+	}
+	defer gz.Close()
+	return extractTar(gz, dest, opts, func() error {
+		// tar.Reader stops at the end-of-archive marker without consuming any
+		// remaining gzip trailer or tar padding. Drain a bounded amount so
+		// gzip validates the CRC32 and ISIZE fields and rejects truncation.
+		n, err := io.Copy(io.Discard, io.LimitReader(gz, maxGzipTrailingBytes+1))
+		if err != nil {
+			return fmt.Errorf("archive: verify gzip stream: %w", err)
+		}
+		if n > maxGzipTrailingBytes {
+			return fmt.Errorf("%w: trailing gzip data exceeds %d bytes", ErrLimitExceeded, maxGzipTrailingBytes)
+		}
+		return nil
+	})
+}
+
+func extractTar(r io.Reader, dest string, opts Options, validate func() error) error {
 	if r == nil {
 		return errors.New("archive: nil tar reader")
 	}
@@ -230,27 +268,17 @@ func ExtractTar(r io.Reader, dest string, opts Options) error {
 		preserveExec:  opts.PreserveExecutable,
 		explicit:      make(map[string]struct{}),
 	}
-	if err := e.extract(r); err != nil {
+	err = e.extract(r)
+	if err == nil && validate != nil {
+		err = validate()
+	}
+	if err != nil {
 		if cleanupErr := e.cleanup(); cleanupErr != nil {
 			return errors.Join(err, fmt.Errorf("archive: cleanup failed: %w", cleanupErr))
 		}
 		return err
 	}
 	return nil
-}
-
-// ExtractTarGz decompresses r as a gzip stream and safely extracts the tar
-// payload with the same rules as ExtractTar.
-func ExtractTarGz(r io.Reader, dest string, opts Options) error {
-	if r == nil {
-		return errors.New("archive: nil gzip reader")
-	}
-	gz, err := gzip.NewReader(r)
-	if err != nil {
-		return fmt.Errorf("archive: open gzip stream: %w", err)
-	}
-	defer gz.Close()
-	return ExtractTar(gz, dest, opts)
 }
 
 func openDestination(dest string) (int, error) {
@@ -595,6 +623,17 @@ func validateEntryPath(name string, typeflag byte) ([]string, error) {
 			return nil, pathError(name, "backslash separator")
 		}
 	}
+	if !utf8.ValidString(name) {
+		return nil, pathError(name, "invalid UTF-8")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return nil, pathError(name, "control character")
+		}
+	}
+	if hasEncodedPathSeparator(name) {
+		return nil, pathError(name, "encoded path separator or traversal")
+	}
 
 	if strings.HasPrefix(name, "/") {
 		return nil, pathError(name, "absolute path")
@@ -638,6 +677,30 @@ func validateEntryPath(name string, typeflag byte) ([]string, error) {
 
 func isASCIIAlpha(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// hasEncodedPathSeparator reports whether s contains a percent-encoded dot or
+// slash separator (%2e, %2f, %5c), case-insensitively. Such names are rejected
+// rather than decoded or sanitized.
+func hasEncodedPathSeparator(s string) bool {
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		a := lowerASCII(s[i+1])
+		b := lowerASCII(s[i+2])
+		if (a == '2' && (b == 'e' || b == 'f')) || (a == '5' && b == 'c') {
+			return true
+		}
+	}
+	return false
+}
+
+func lowerASCII(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
 }
 
 func pathError(name, reason string) error {

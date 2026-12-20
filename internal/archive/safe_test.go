@@ -244,6 +244,12 @@ func TestValidateEntryPath(t *testing.T) {
 		{"./file.txt", tar.TypeReg},
 		{"a/./file.txt", tar.TypeReg},
 		{"a//b.txt", tar.TypeReg},
+		{"%2e%2e/escape.txt", tar.TypeReg},
+		{"a/%2fescape.txt", tar.TypeReg},
+		{"a/%5Cescape.txt", tar.TypeReg},
+		{"a/%2E%2E/escape.txt", tar.TypeReg},
+		{"bad\xffname", tar.TypeReg},
+		{"bad\u0085name", tar.TypeReg},
 		{"a/", tar.TypeReg},
 		{"a//", tar.TypeDir},
 		{"dir/.", tar.TypeDir},
@@ -339,6 +345,8 @@ func TestExtractTarRejectsUnsafePaths(t *testing.T) {
 		{"dot-component"},
 		{"backslash-traversal"},
 		{"drive-prefixed"},
+		{"encoded-traversal"},
+		{"encoded-slash"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -370,6 +378,10 @@ func TestExtractTarRejectsUnsafePaths(t *testing.T) {
 				name = "a\\..\\escaped.txt"
 			case "drive-prefixed":
 				name = "C:/drive.txt"
+			case "encoded-traversal":
+				name = "%2e%2e/escaped.txt"
+			case "encoded-slash":
+				name = "a/%2fescaped.txt"
 			}
 
 			archive := buildTar(t, tarFixture{name: name, typ: tar.TypeReg, body: []byte("escape")})
@@ -580,6 +592,44 @@ func TestExtractTarDoesNotOverwriteExistingFiles(t *testing.T) {
 	if got := readFile(t, filepath.Join(dest, "file.txt")); got != "original" {
 		t.Fatalf("existing file changed to %q", got)
 	}
+}
+
+func TestExtractTarGzRejectsCorruptStream(t *testing.T) {
+	payload := buildTar(t, tarFixture{
+		name: "nested/file.txt",
+		typ:  tar.TypeReg,
+		body: []byte("gzip payload"),
+	})
+	good := gzipBytes(t, payload)
+
+	t.Run("bad crc trailer", func(t *testing.T) {
+		corrupt := append([]byte(nil), good...)
+		corrupt[len(corrupt)-5] ^= 0xff
+		dest := filepath.Join(t.TempDir(), "out")
+		if err := ExtractTarGz(bytes.NewReader(corrupt), dest, Options{}); err == nil {
+			t.Fatal("ExtractTarGz accepted a corrupt gzip CRC")
+		}
+		assertEmptyDir(t, dest)
+	})
+
+	t.Run("truncated trailer", func(t *testing.T) {
+		truncated := good[:len(good)-8]
+		dest := filepath.Join(t.TempDir(), "out")
+		if err := ExtractTarGz(bytes.NewReader(truncated), dest, Options{}); err == nil {
+			t.Fatal("ExtractTarGz accepted a truncated gzip trailer")
+		}
+		assertEmptyDir(t, dest)
+	})
+
+	t.Run("truncated tar body removes partial file", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "out")
+		// Keep the tar header and only part of the file payload.
+		truncated := payload[:513]
+		if err := ExtractTar(bytes.NewReader(truncated), dest, Options{}); err == nil {
+			t.Fatal("ExtractTar accepted a truncated tar entry")
+		}
+		assertEmptyDir(t, dest)
+	})
 }
 
 func TestExtractTarCleansUpOnFailure(t *testing.T) {
