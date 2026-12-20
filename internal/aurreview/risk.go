@@ -118,7 +118,7 @@ func HighlightRisks(input RiskInput) []RiskFinding {
 				Message:  "ALPM hook file or hooks/ entry present (can execute commands)",
 			})
 		}
-		if pathHasDirSegment(file.Path, "patches") && strings.HasSuffix(lowerBase, ".diff") {
+		if pathHasDirSegment(file.Path, "patches") && (strings.HasSuffix(lowerBase, ".diff") || strings.HasSuffix(lowerBase, ".patch")) {
 			add(RiskFinding{
 				Code:     RiskCodePatch,
 				Severity: RiskSeverityMedium,
