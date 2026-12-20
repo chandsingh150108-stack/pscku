@@ -239,42 +239,95 @@ func validateRunnerInvocation(inv Invocation) error {
 	if len(inv.Env) == 0 || !equalStrings(inv.Env, expectedEnv) {
 		return invalidRequestError("invocation environment must exactly equal the fixed build environment")
 	}
-	return validateRunnerArgs(inv.Args, inv.NetworkEnabled)
+	return validateRunnerArgs(inv)
 }
 
-func validateRunnerArgs(args []string, networkEnabled bool) error {
+// validateRunnerArgs enforces that the argument vector is exactly the fixed
+// vector produced by SandboxArgs for the invocation's workspace, output,
+// network mode, and makepkg options. Parsing the workspace/output bind pairs
+// and the closed makepkg tail lets validation reconstruct the canonical
+// vector and require token-for-token equality, which rejects malformed fixed
+// flags, altered rootfs/command tokens, extra makepkg flags, and policy tokens
+// disguised as option values.
+func validateRunnerArgs(inv Invocation) error {
+	args := inv.Args
 	if len(args) == 0 {
 		return invalidRequestError("invocation arguments are empty")
 	}
-	seccompCount := 0
-	seccompPos := -1
-	netCount := 0
-	for i, arg := range args {
+	for _, arg := range args {
 		if arg == "" || strings.IndexByte(arg, 0) >= 0 {
 			return invalidRequestError("invocation arguments contain an empty or malformed entry")
 		}
-		switch arg {
-		case "--seccomp":
-			seccompCount++
-			if seccompPos < 0 {
-				seccompPos = i
+	}
+
+	var workspaceDir, outputDir string
+	haveWorkspace, haveOutput := false, false
+	for i := 0; i < len(args); i++ {
+		if args[i] != "--bind" {
+			continue
+		}
+		if i+2 >= len(args) {
+			return invalidRequestError("invocation --bind must be followed by source and destination")
+		}
+		src, dst := args[i+1], args[i+2]
+		switch dst {
+		case SandboxWorkDir:
+			if haveWorkspace {
+				return invalidRequestError("invocation must contain exactly one workspace --bind pair")
 			}
-		case "--unshare-net":
-			netCount++
+			workspaceDir, haveWorkspace = src, true
+		case SandboxOutputDir:
+			if haveOutput {
+				return invalidRequestError("invocation must contain exactly one output --bind pair")
+			}
+			outputDir, haveOutput = src, true
+		default:
+			return invalidRequestError("invocation contains an unexpected --bind destination")
 		}
+		i += 2
 	}
-	if seccompCount != 1 || seccompPos < 0 || seccompPos+1 >= len(args) {
-		return invalidRequestError("invocation must contain exactly one --seccomp followed by 3")
+	if !haveWorkspace || !haveOutput {
+		return invalidRequestError("invocation must bind both workspace and output directories")
 	}
-	if args[seccompPos+1] != strconv.Itoa(SeccompFD) {
-		return invalidRequestError("invocation --seccomp must be followed by the fixed fd 3")
+	if inv.WorkspaceDir != "" && inv.WorkspaceDir != workspaceDir {
+		return invalidRequestError("invocation workspace directory does not match its bind argument")
 	}
-	if networkEnabled {
-		if netCount != 0 {
-			return invalidRequestError("network-enabled invocation must not include --unshare-net")
+	if inv.OutputDir != "" && inv.OutputDir != outputDir {
+		return invalidRequestError("invocation output directory does not match its bind argument")
+	}
+
+	sep := -1
+	for i, arg := range args {
+		if arg != "--" {
+			continue
 		}
-	} else if netCount != 1 {
-		return invalidRequestError("network-disabled invocation must include exactly one --unshare-net")
+		if sep >= 0 {
+			return invalidRequestError("invocation must contain exactly one -- command separator")
+		}
+		sep = i
+	}
+	if sep < 0 || sep+1 >= len(args) {
+		return invalidRequestError("invocation must contain -- followed by the fixed makepkg path")
+	}
+	if args[sep+1] != MakepkgPath {
+		return invalidRequestError("invocation command must be the fixed /usr/bin/makepkg")
+	}
+	var opts MakepkgOptions
+	tail := args[sep+2:]
+	switch {
+	case equalStrings(tail, MakepkgArgs()):
+	case equalStrings(tail, MakepkgArgs(MakepkgOptions{NoCheck: true})):
+		opts.NoCheck = true
+	default:
+		return invalidRequestError("invocation makepkg arguments are outside the fixed allowlist")
+	}
+
+	want, err := SandboxArgs(workspaceDir, outputDir, inv.NetworkEnabled, opts)
+	if err != nil {
+		return invalidRequestError("invocation workspace/output bind directories are invalid")
+	}
+	if !equalStrings(args, want) {
+		return invalidRequestError("invocation arguments do not match the fixed sandbox argument vector")
 	}
 	return nil
 }

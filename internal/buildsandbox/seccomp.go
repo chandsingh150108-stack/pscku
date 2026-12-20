@@ -40,8 +40,9 @@ const (
 // seccompAuditArchAmd64 is AUDIT_ARCH_X86_64 from linux/audit.h.
 const seccompAuditArchAmd64 uint32 = 0xC000003E
 
-// seccompAuditArchArm64 is AUDIT_ARCH_AARCH64 from linux/audit.h.
-const seccompAuditArchArm64 uint32 = 0xC00000B5
+// seccompAuditArchArm64 is AUDIT_ARCH_AARCH64 from linux/audit.h
+// (EM_AARCH64=183=0xB7 | __AUDIT_ARCH_64BIT|__AUDIT_ARCH_LE).
+const seccompAuditArchArm64 uint32 = 0xC00000B7
 
 // The per-architecture syscall deny-list tables are kept in the portable
 // seccomp file because Go constrains files named *_amd64.go / *_arm64.go to
