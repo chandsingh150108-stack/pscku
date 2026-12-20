@@ -137,6 +137,8 @@ for setup steps, audit behavior, and verification.
 - [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md): release notes and observed
   verification commands/results.
 - [`CHANGELOG.md`](CHANGELOG.md): v0.1.0 component, test, and limitation summary.
+- [`docs/testing/v0.1-stress-test-report.md`](docs/testing/v0.1-stress-test-report.md):
+  multi-agent stress-test evidence, including the 30-concurrent-session snapshot.
 - [`docs/design/security-model.md`](docs/design/security-model.md) and
   [`docs/design/cli-contract.md`](docs/design/cli-contract.md): broader design
   contracts and rationale.
