@@ -919,7 +919,7 @@ func TestAcknowledgeFailsClosedOnCorruptJournal(t *testing.T) {
 }
 
 func blobPath(cacheRoot, digest string) string {
-	return filepath.Join(cacheRoot, "blobs", "sha256", digest[:2], digest)
+	return filepath.Join(cacheRoot, "blobs", "sha256", digest[:2], digest[2:])
 }
 
 func cacheUsageExpected(t *testing.T, cacheRoot string) (int64, int64) {
@@ -1147,8 +1147,8 @@ func TestCacheMaintenanceLockingContainmentAndCleanup(t *testing.T) {
 	// Expected removals and preserved items.
 	for _, rel := range []string{
 		"tmp/leftover.tmp", "tmp/sub", "workspaces/ws-unprotected",
-		filepath.ToSlash(filepath.Join("blobs", "sha256", digestO[:2], digestO)),
-		filepath.ToSlash(filepath.Join("blobs", "sha256", digestCorrupt[:2], digestCorrupt)),
+		filepath.ToSlash(filepath.Join("blobs", "sha256", digestO[:2], digestO[2:])),
+		filepath.ToSlash(filepath.Join("blobs", "sha256", digestCorrupt[:2], digestCorrupt[2:])),
 		"entries/corrupt.json", "entries/missing.json", "entries/badref.json",
 	} {
 		if _, err := os.Lstat(filepath.Join(f.cache, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
@@ -1160,9 +1160,9 @@ func TestCacheMaintenanceLockingContainmentAndCleanup(t *testing.T) {
 		t.Fatalf("tmp link still exists (err=%v)", err)
 	}
 	for _, rel := range []string{
-		filepath.ToSlash(filepath.Join("blobs", "sha256", digestP[:2], digestP)),
-		filepath.ToSlash(filepath.Join("blobs", "sha256", digestQ[:2], digestQ)),
-		filepath.ToSlash(filepath.Join("blobs", "sha256", digestE[:2], digestE)),
+		filepath.ToSlash(filepath.Join("blobs", "sha256", digestP[:2], digestP[2:])),
+		filepath.ToSlash(filepath.Join("blobs", "sha256", digestQ[:2], digestQ[2:])),
+		filepath.ToSlash(filepath.Join("blobs", "sha256", digestE[:2], digestE[2:])),
 		"entries/good-p.json", "entries/good-q.json", "entries/good-e.json",
 		"workspaces/ws-protected/keep.txt", "tmp/db.lck",
 		"quarantine/keep-old/reason.json", "quarantine/keep-old/item",

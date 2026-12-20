@@ -23,7 +23,7 @@
 //	.lock                                              (exclusive maintenance flock)
 //	tmp/                                               (transient leftovers)
 //	workspaces/                                        (transient workspaces)
-//	blobs/<dirs>/<sha256-hex>                          (content-addressed blobs)
+//	blobs/sha256/<2-hex>/<62-hex>                      (canonical immutable blobs)
 //	entries/**/*.json                                  (entry metadata)
 //	quarantine/<id>/{reason.json,item}                 (preserved corrupt entries)
 //	usage.json                                         (recomputed derived usage)
@@ -52,6 +52,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"pscku/internal/externalsource"
 )
 
 // Schema identifiers used by pscku-owned repair state records.
@@ -688,6 +690,7 @@ type fileMeta struct {
 	perm    os.FileMode
 	size    int64
 	uid     uint32
+	nlink   uint64
 	dev     uint64
 	ino     uint64
 	modTime time.Time
@@ -708,6 +711,7 @@ func makeMeta(info os.FileInfo) (fileMeta, error) {
 		perm:    info.Mode().Perm(),
 		size:    info.Size(),
 		uid:     st.Uid,
+		nlink:   uint64(st.Nlink),
 		dev:     uint64(st.Dev),
 		ino:     uint64(st.Ino),
 		modTime: info.ModTime(),
@@ -2811,7 +2815,11 @@ func snapshotRefsReadOnly(ctx context.Context, cfg Options) (*cacheRefs, error) 
 	if len(scan.corrupt) > 0 || len(scan.pinCorrupt) > 0 {
 		return nil, errStateCorrupt("durable state contains corrupt files; run repair --quarantine before cache maintenance", nil)
 	}
-	return buildCacheRefs(scan, oc.Now), nil
+	refs := buildCacheRefs(scan, oc.Now)
+	if err := protectSourceStateRefs(ctx, root, refs, oc); err != nil {
+		return nil, err
+	}
+	return refs, nil
 }
 
 func executeCacheMaintenance(ctx context.Context, cfg Options) ([]ActionRecord, *CacheUsage, error) {
@@ -2866,7 +2874,141 @@ func snapshotRefsUnderStateLock(ctx context.Context, cfg Options) (*cacheRefs, e
 	if len(scan.corrupt) > 0 || len(scan.pinCorrupt) > 0 {
 		return nil, errStateCorrupt("durable state contains corrupt files; run repair --quarantine before cache maintenance", nil)
 	}
-	return buildCacheRefs(scan, oc.Now), nil
+	refs := buildCacheRefs(scan, oc.Now)
+	if err := protectSourceStateRefs(ctx, stateRoot, refs, oc); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+// protectSourceStateRefs reads valid pscku.source.state.v1 records under
+// <state>/sources/<id>.json and marks their accepted manifest and signature
+// blobs as cache references. The sources directory is read-only here. Any
+// corrupt, unsupported, or insecure source state fails closed so cache
+// maintenance never deletes a potentially referenced external snapshot blob.
+func protectSourceStateRefs(ctx context.Context, stateRoot *fsDir, refs *cacheRefs, cfg *ObjectsConfig) error {
+	meta, err := lstatEntry(stateRoot, "sources")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errIO("inspect sources directory", err)
+	}
+	if err := checkPrivateSourceDir("sources", meta); err != nil {
+		return err
+	}
+	dir, err := stateRoot.openChildDir("sources", false)
+	if err != nil {
+		return err
+	}
+	defer dir.close()
+	info, err := dir.file.Stat()
+	if err != nil {
+		return errIO("stat sources directory", err)
+	}
+	openedMeta, err := makeMeta(info)
+	if err != nil {
+		return errEnvironmentPermission("inspect sources directory", err)
+	}
+	if err := checkPrivateSourceDir("sources", openedMeta); err != nil {
+		return err
+	}
+
+	lim := &scanLimits{maxEntries: cfg.MaxEntries, maxDepth: cfg.MaxDepth}
+	names, err := dir.listNamesSorted()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := lim.add(ctx); err != nil {
+			return err
+		}
+		rel := "sources/" + name
+		if !strings.HasSuffix(name, ".json") {
+			return errStateCorrupt(fmt.Sprintf("source state entry %q must be named <valid-id>.json", rel), nil)
+		}
+		sourceID := strings.TrimSuffix(name, ".json")
+		if !externalsource.ValidSourceID(sourceID) {
+			return errStateCorrupt(fmt.Sprintf("source state entry %q has an invalid source id", rel), nil)
+		}
+		m, err := lstatEntry(dir, name)
+		if err != nil {
+			return errIO("inspect source state entry "+rel, err)
+		}
+		if err := checkPrivateSourceFile(rel, m); err != nil {
+			return err
+		}
+		if m.size < 0 || m.size > externalsource.MaxStateBytes {
+			return errStateCorrupt(fmt.Sprintf("source state %q exceeds maximum size", rel), nil)
+		}
+		f, fm, err := dir.openRegularRead(name)
+		if err != nil {
+			if IsCode(err, CodeEnvironmentPermission) {
+				return err
+			}
+			return errIO("open source state "+rel, err)
+		}
+		if err := checkPrivateSourceFile(rel, fm); err != nil {
+			_ = f.Close()
+			return err
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, externalsource.MaxStateBytes+1))
+		cerr := f.Close()
+		if rerr != nil {
+			return errIO("read source state "+rel, rerr)
+		}
+		if cerr != nil {
+			return errIO("close source state "+rel, cerr)
+		}
+		if len(data) > externalsource.MaxStateBytes {
+			return errStateCorrupt(fmt.Sprintf("source state %q exceeds maximum size", rel), nil)
+		}
+		st, derr := externalsource.DecodeState(data)
+		if derr != nil {
+			return errStateCorrupt(fmt.Sprintf("source state %q is corrupt or unsupported", rel), derr)
+		}
+		if verr := externalsource.ValidateState(st, sourceID); verr != nil {
+			return errStateCorrupt(fmt.Sprintf("source state %q does not match its filename source id", rel), verr)
+		}
+		refs.digests[st.ManifestBlob] = true
+		refs.digests[st.SignatureBlob] = true
+	}
+	return nil
+}
+
+func checkPrivateSourceDir(rel string, m fileMeta) error {
+	if m.symlink() {
+		return errEnvironmentPermission(fmt.Sprintf("source state directory %q is a symlink", rel), nil)
+	}
+	if !m.dir() {
+		return errEnvironmentPermission(fmt.Sprintf("source state path %q is not a directory", rel), nil)
+	}
+	if m.uid != uint32(os.Geteuid()) {
+		return errEnvironmentPermission(fmt.Sprintf("source state directory %q is owned by uid %d, want %d", rel, m.uid, os.Geteuid()), nil)
+	}
+	if m.perm != 0o700 || m.mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errEnvironmentPermission(fmt.Sprintf("source state directory %q has mode %04o, want 0700", rel, m.perm), nil)
+	}
+	return nil
+}
+
+func checkPrivateSourceFile(rel string, m fileMeta) error {
+	if m.symlink() {
+		return errEnvironmentPermission(fmt.Sprintf("source state file %q is a symlink", rel), nil)
+	}
+	if !m.regular() {
+		return errEnvironmentPermission(fmt.Sprintf("source state entry %q is not a regular file", rel), nil)
+	}
+	if m.uid != uint32(os.Geteuid()) {
+		return errEnvironmentPermission(fmt.Sprintf("source state file %q is owned by uid %d, want %d", rel, m.uid, os.Geteuid()), nil)
+	}
+	if m.nlink != 1 {
+		return errEnvironmentPermission(fmt.Sprintf("source state file %q has %d links, want 1", rel, m.nlink), nil)
+	}
+	if m.perm != 0o600 || m.mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errEnvironmentPermission(fmt.Sprintf("source state file %q has mode %04o, want 0600", rel, m.perm), nil)
+	}
+	return nil
 }
 
 type blobInfo struct {
@@ -3282,17 +3424,136 @@ func (cr *cacheRun) processBlobs() ([]blobInfo, map[string]bool, error) {
 	}
 	defer dir.close()
 	var blobs []blobInfo
-	if err := cr.walkBlobs(dir, "blobs", 0, &blobs, corruptDigests); err != nil {
+	names, err := dir.listNamesSorted()
+	if err != nil {
 		return nil, nil, err
+	}
+	for _, name := range names {
+		if err := cr.lim.add(cr.ctx); err != nil {
+			return nil, nil, err
+		}
+		rel := "blobs/" + name
+		m, err := lstatEntry(dir, name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, nil, errIO("inspect blob entry "+rel, err)
+		}
+		if err := checkCacheKnownEntryMode(rel, m); err != nil {
+			return nil, nil, err
+		}
+		if protectedBasename(name) {
+			continue
+		}
+		if m.symlink() {
+			if err := cr.quarantineCacheItem(dir, name, rel, "symlink", "symlink in blob store", 0, ""); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		if name != "sha256" {
+			sha := ""
+			if m.regular() {
+				sha = hashFileStream(cr.ctx, dir, name, m.size)
+			}
+			if err := cr.quarantineCacheItem(dir, name, rel, "invalid_name", "blob store entry is not the canonical sha256 directory", m.size, sha); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		if !m.dir() {
+			sha := ""
+			if m.regular() {
+				sha = hashFileStream(cr.ctx, dir, name, m.size)
+			}
+			if err := cr.quarantineCacheItem(dir, name, rel, "unexpected_type", "blobs/sha256 is not a directory", m.size, sha); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		shaDir, err := dir.openChildDir(name, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		err = cr.scanSha256Dir(shaDir, "blobs/sha256", &blobs, corruptDigests)
+		shaDir.close()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	sort.Slice(blobs, func(i, j int) bool { return blobs[i].Rel < blobs[j].Rel })
 	return blobs, corruptDigests, nil
 }
 
-func (cr *cacheRun) walkBlobs(dir *fsDir, relPrefix string, depth int, blobs *[]blobInfo, corruptDigests map[string]bool) error {
-	if depth > cr.oc.MaxDepth {
-		return errIO("blob scan exceeded maximum depth", nil)
+// scanSha256Dir walks the canonical blobs/sha256/<2-lowercase-hex> shard
+// directories. Non-canonical entries are quarantined rather than followed.
+func (cr *cacheRun) scanSha256Dir(dir *fsDir, relPrefix string, blobs *[]blobInfo, corruptDigests map[string]bool) error {
+	names, err := dir.listNamesSorted()
+	if err != nil {
+		return err
 	}
+	for _, name := range names {
+		if err := cr.lim.add(cr.ctx); err != nil {
+			return err
+		}
+		rel := relPrefix + "/" + name
+		m, err := lstatEntry(dir, name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return errIO("inspect blob shard "+rel, err)
+		}
+		if err := checkCacheKnownEntryMode(rel, m); err != nil {
+			return err
+		}
+		if protectedBasename(name) {
+			continue
+		}
+		if m.symlink() {
+			if err := cr.quarantineCacheItem(dir, name, rel, "symlink", "symlink in blob store", 0, ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if !validLowerHex(name, 2) {
+			sha := ""
+			if m.regular() {
+				sha = hashFileStream(cr.ctx, dir, name, m.size)
+			}
+			if err := cr.quarantineCacheItem(dir, name, rel, "invalid_name", "blob shard name is not two lowercase hex characters", m.size, sha); err != nil {
+				return err
+			}
+			continue
+		}
+		if !m.dir() {
+			sha := ""
+			if m.regular() {
+				sha = hashFileStream(cr.ctx, dir, name, m.size)
+			}
+			if err := cr.quarantineCacheItem(dir, name, rel, "unexpected_type", "blob shard is not a directory", m.size, sha); err != nil {
+				return err
+			}
+			continue
+		}
+		prefixDir, err := dir.openChildDir(name, false)
+		if err != nil {
+			return err
+		}
+		err = cr.scanBlobPrefixDir(prefixDir, rel, name, blobs, corruptDigests)
+		prefixDir.close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scanBlobPrefixDir validates blob files named <62-lowercase-hex> below one
+// two-character shard directory. The full digest is prefix+basename and must
+// equal the SHA-256 of the blob contents.
+func (cr *cacheRun) scanBlobPrefixDir(dir *fsDir, relPrefix, prefix string, blobs *[]blobInfo, corruptDigests map[string]bool) error {
 	names, err := dir.listNamesSorted()
 	if err != nil {
 		return err
@@ -3322,13 +3583,7 @@ func (cr *cacheRun) walkBlobs(dir *fsDir, relPrefix string, depth int, blobs *[]
 			continue
 		}
 		if m.dir() {
-			sub, err := dir.openChildDir(name, false)
-			if err != nil {
-				return err
-			}
-			err = cr.walkBlobs(sub, rel, depth+1, blobs, corruptDigests)
-			sub.close()
-			if err != nil {
+			if err := cr.quarantineCacheItem(dir, name, rel, "unexpected_type", "unexpected directory in blob shard", 0, ""); err != nil {
 				return err
 			}
 			continue
@@ -3339,25 +3594,26 @@ func (cr *cacheRun) walkBlobs(dir *fsDir, relPrefix string, depth int, blobs *[]
 			}
 			continue
 		}
-		if !validLowerHex(name, 64) {
+		if !validLowerHex(name, 62) {
 			sha := hashFileStream(cr.ctx, dir, name, m.size)
-			if err := cr.quarantineCacheItem(dir, name, rel, "invalid_name", "blob basename is not a lowercase sha256 hex digest", m.size, sha); err != nil {
+			if err := cr.quarantineCacheItem(dir, name, rel, "invalid_name", "blob basename is not the canonical 62 lowercase hex suffix", m.size, sha); err != nil {
 				return err
 			}
 			continue
 		}
+		full := prefix + name
 		actual, readErr := hashFileAt(cr.ctx, dir, name)
 		if readErr != nil {
 			return readErr
 		}
-		if actual != name {
-			corruptDigests[name] = true
-			if err := cr.quarantineCacheItem(dir, name, rel, "digest_mismatch", "blob content does not match its digest name", m.size, actual); err != nil {
+		if actual != full {
+			corruptDigests[full] = true
+			if err := cr.quarantineCacheItem(dir, name, rel, "digest_mismatch", "blob content does not match its digest path", m.size, actual); err != nil {
 				return err
 			}
 			continue
 		}
-		*blobs = append(*blobs, blobInfo{Rel: rel, Digest: name, Size: m.size, Mod: m.modTime})
+		*blobs = append(*blobs, blobInfo{Rel: rel, Digest: full, Size: m.size, Mod: m.modTime})
 	}
 	return nil
 }
