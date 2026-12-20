@@ -778,10 +778,10 @@ func TestLocationAndOriginValidation(t *testing.T) {
 		"https://example.invalid/manifest.json",
 		"https://example.invalid:8443/a/b/manifest.json",
 		"https://[2001:db8::1]/manifest.json",
-		"https://example.invalid",
-		"/",
+		"https://[2001:db8::1]:8443/m.json",
+		"https://Example.COM:443/dir/manifest.json",
+		"https://127.0.0.1/manifest.json",
 		"/srv/packages",
-		"/srv/packages/",
 		"/srv/packages with space",
 	}
 	for _, loc := range validLocations {
@@ -800,6 +800,14 @@ func TestLocationAndOriginValidation(t *testing.T) {
 		"file:///srv/manifest.json",
 		"HTTPS://example.invalid/manifest.json",
 		"https://user:secret@example.invalid/manifest.json",
+		"https://example.invalid",
+		"https://example.invalid/",
+		"https://example.invalid/manifest.json/",
+		"https://example.invalid//manifest.json",
+		"https://example.invalid/a//b.json",
+		"https://example.invalid/./manifest.json",
+		"https://example.invalid/a/./b.json",
+		"https://example.invalid/a/%00b.json",
 		"https://example.invalid/manifest.json?x=1",
 		"https://example.invalid/manifest.json#frag",
 		`https://example.invalid\manifest.json`,
@@ -807,12 +815,15 @@ func TestLocationAndOriginValidation(t *testing.T) {
 		"https://example.invalid/../manifest.json",
 		"https://example.invalid/%2e%2e/manifest.json",
 		"https://example.invalid/%2Fmanifest.json",
+		"https://example.invalid/%5Cmanifest.json",
 		"https:///manifest.json",
 		"https://example.invalid:0/manifest.json",
 		"https://example.invalid:65536/manifest.json",
 		"https://example.invalid:/manifest.json",
 		"https://-bad.example.invalid/manifest.json",
 		"https://foo..bar/manifest.json",
+		"/",
+		"/srv/packages/",
 		"//host/path",
 		"//srv/packages",
 		"/srv//packages",
@@ -870,6 +881,36 @@ func TestLocationAndOriginValidation(t *testing.T) {
 		if err := ValidateSource(src); err == nil {
 			t.Errorf("origin %q should be invalid", origin)
 		}
+	}
+}
+
+func TestLocationLengthBoundaries(t *testing.T) {
+	remotePrefix := "https://example.invalid/"
+	remoteMax := remotePrefix + strings.Repeat("a", 2048-len(remotePrefix))
+	if len(remoteMax) != 2048 {
+		t.Fatalf("remote boundary fixture length = %d, want 2048", len(remoteMax))
+	}
+	src := testSource("example")
+	src.Location = remoteMax
+	if err := ValidateSource(src); err != nil {
+		t.Fatalf("2048-byte remote location should be valid: %v", err)
+	}
+	src.Location = remoteMax + "a"
+	if err := ValidateSource(src); err == nil {
+		t.Fatal("2049-byte remote location should be invalid")
+	}
+
+	localMax := "/" + strings.Repeat("a", 4096-1)
+	if len(localMax) != 4096 {
+		t.Fatalf("local boundary fixture length = %d, want 4096", len(localMax))
+	}
+	src.Location = localMax
+	if err := ValidateSource(src); err != nil {
+		t.Fatalf("4096-byte local location should be valid: %v", err)
+	}
+	src.Location = localMax + "a"
+	if err := ValidateSource(src); err == nil {
+		t.Fatal("4097-byte local location should be invalid")
 	}
 }
 

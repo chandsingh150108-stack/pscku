@@ -40,6 +40,8 @@ var standardMakepkgExtensions = []string{
 	".pkg.tar.zst",
 	".pkg.tar.lrz",
 	".pkg.tar.lzo",
+	".pkg.tar.lz4",
+	".pkg.tar.lz",
 	".pkg.tar.Z",
 }
 

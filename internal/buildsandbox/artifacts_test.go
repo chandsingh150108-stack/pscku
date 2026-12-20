@@ -49,7 +49,7 @@ func TestDefaultArtifactPolicy(t *testing.T) {
 	if policy.PackageNames[0] != "foo" {
 		t.Errorf("PackageNames aliased input: %#v", policy.PackageNames)
 	}
-	for _, ext := range []string{".pkg.tar", ".pkg.tar.gz", ".pkg.tar.bz2", ".pkg.tar.xz", ".pkg.tar.zst", ".pkg.tar.lrz", ".pkg.tar.lzo", ".pkg.tar.Z"} {
+	for _, ext := range []string{".pkg.tar", ".pkg.tar.gz", ".pkg.tar.bz2", ".pkg.tar.xz", ".pkg.tar.zst", ".pkg.tar.lrz", ".pkg.tar.lzo", ".pkg.tar.lz4", ".pkg.tar.lz", ".pkg.tar.Z"} {
 		found := false
 		for _, got := range policy.Extensions {
 			if got == ext {
@@ -138,6 +138,25 @@ func TestCollectArtifactsHashesSizesAndSorts(t *testing.T) {
 		}
 		if a.Size != int64(len(content)) {
 			t.Errorf("artifact %q Size = %d, want %d", name, a.Size, len(content))
+		}
+	}
+}
+
+func TestCollectArtifactsAcceptsLz4AndLzExtensions(t *testing.T) {
+	dir := t.TempDir()
+	writeArtifact(t, dir, "foo-1-1-x86_64.pkg.tar.lz4", "lz4")
+	writeArtifact(t, dir, "foo-2-1-x86_64.pkg.tar.lz", "lz")
+	got, err := CollectArtifacts(dir, DefaultArtifactPolicy([]string{"foo"}))
+	if err != nil {
+		t.Fatalf("CollectArtifacts() error = %v", err)
+	}
+	want := []string{"foo-1-1-x86_64.pkg.tar.lz4", "foo-2-1-x86_64.pkg.tar.lz"}
+	if len(got) != len(want) {
+		t.Fatalf("CollectArtifacts() len = %d, want %d: %+v", len(got), len(want), got)
+	}
+	for i, name := range want {
+		if got[i].Filename != name {
+			t.Errorf("artifact[%d].Filename = %q, want %q", i, got[i].Filename, name)
 		}
 	}
 }

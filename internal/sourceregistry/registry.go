@@ -33,6 +33,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -50,6 +51,13 @@ const KindManifest = "manifest"
 
 // MaxRegistryBytes bounds the complete registry document and its read buffer.
 const MaxRegistryBytes = 4 << 20
+
+// Location length limits mirror the external loader: remote manifest URLs are
+// bounded at 2048 bytes and all locations at MaxPathBytes (4096 bytes).
+const (
+	maxRemoteLocationBytes = 2048
+	maxLocalLocationBytes  = 4096
+)
 
 // Documented limit defaults and bounds from cli-contract.md §3.8.
 const (
@@ -797,6 +805,9 @@ func validateLocation(loc string) error {
 	if loc == "" {
 		return errors.New("location must not be empty")
 	}
+	if len(loc) > maxLocalLocationBytes {
+		return errors.New("location exceeds maximum length")
+	}
 	for i := 0; i < len(loc); i++ {
 		b := loc[i]
 		if b < 0x20 || b == 0x7f {
@@ -815,63 +826,90 @@ func validateLocation(loc string) error {
 	return errors.New("location must be an absolute https URL or absolute local directory path")
 }
 
-// validateLocalLocation validates an absolute directory path without NUL or
-// control bytes (checked by the caller), backslashes, "."/".." segments, or
-// empty internal components. A single trailing slash and "/" are tolerated.
+// validateLocalLocation mirrors the external loader's clean absolute non-root
+// directory grammar: no backslashes, controls, trailing slash, empty segments,
+// or "."/".." segments. Spaces within local directory names remain allowed.
 func validateLocalLocation(loc string) error {
 	if len(loc) == 0 || loc[0] != '/' {
 		return errors.New("local location must be an absolute path")
 	}
 	if loc == "/" {
-		return nil
+		return errors.New("local location must not be the filesystem root")
 	}
-	parts := strings.Split(loc, "/")
-	for i, part := range parts {
-		if part == "" {
-			if i == 0 || (i == len(parts)-1 && len(loc) > 1) {
-				continue
-			}
-			return errors.New("local location contains an empty path component")
-		}
-		if part == "." || part == ".." {
-			return errors.New("local location must not contain traversal path segments")
+	if strings.ContainsRune(loc, '\\') {
+		return errors.New("local location must not contain backslashes")
+	}
+	if path.Clean(loc) != loc {
+		return errors.New("local location must be a clean absolute directory path")
+	}
+	trimmed := strings.TrimPrefix(loc, "/")
+	if trimmed == "" {
+		return errors.New("local location must not be the filesystem root")
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("local location must not contain empty, '.' or '..' components")
 		}
 	}
 	return nil
 }
 
 func validateHTTPSLocation(raw string) error {
-	if strings.ContainsAny(raw, " \t\r\n") {
-		return errors.New("location must not contain whitespace")
+	if len(raw) > maxRemoteLocationBytes {
+		return errors.New("remote location exceeds maximum URL length")
 	}
 	if strings.ContainsAny(raw, "?#") {
 		return errors.New("location must not contain a query or fragment")
 	}
 	lower := strings.ToLower(raw)
-	for _, enc := range []string{"%2e", "%2f", "%5c"} {
+	for _, enc := range []string{"%2e", "%2f", "%5c", "%00"} {
 		if strings.Contains(lower, enc) {
 			return errors.New("location must not contain encoded path separators or dot segments")
 		}
 	}
-	u, err := url.Parse(raw)
+	rest := strings.TrimPrefix(raw, "https://")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return errors.New("remote manifest URL must include a host and file path")
+	}
+	authority := rest[:slash]
+	rawPath := rest[slash:]
+	if strings.ContainsRune(authority, '@') {
+		return errors.New("location must not contain credentials")
+	}
+	u, err := url.Parse("https://" + authority)
 	if err != nil {
 		return errors.New("location is not a valid URL")
 	}
-	if u.Scheme != "https" || u.Opaque != "" {
+	if u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawFragment != "" {
 		return errors.New("location must be an absolute https URL")
 	}
-	if u.User != nil {
-		return errors.New("location must not contain credentials")
-	}
-	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
-		return errors.New("location must not contain a query or fragment")
+	if u.Host != authority {
+		return errors.New("location has unexpected URL authority")
 	}
 	if err := validateHostPort(u, false); err != nil {
 		return err
 	}
-	for _, seg := range strings.Split(u.Path, "/") {
-		if seg == "." || seg == ".." {
-			return errors.New("location must not contain traversal path segments")
+	if err := validateRemoteLocationPath(rawPath); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateRemoteLocationPath requires a non-root absolute file path with no
+// trailing slash, empty segments, or dot segments.
+func validateRemoteLocationPath(rawPath string) error {
+	if rawPath == "" || rawPath[0] != '/' {
+		return errors.New("remote manifest URL path must be absolute")
+	}
+	if rawPath == "/" || strings.HasSuffix(rawPath, "/") {
+		return errors.New("remote manifest URL path must name a file")
+	}
+	for _, seg := range strings.Split(rawPath[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("remote manifest URL path must not contain empty or dot path segments")
 		}
 	}
 	return nil
@@ -962,6 +1000,9 @@ func validateHostPort(u *url.URL, requireLowercase bool) error {
 func validatePort(port string) error {
 	if port == "" {
 		return errors.New("empty host port")
+	}
+	if len(port) > 5 {
+		return errors.New("host port is out of range")
 	}
 	for i := 0; i < len(port); i++ {
 		if port[i] < '0' || port[i] > '9' {
