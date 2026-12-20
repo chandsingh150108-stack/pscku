@@ -25,3 +25,24 @@ func TestRegressionExpiredPinWithLivePIDStillProtectsCache(t *testing.T) {
 		t.Fatal("expired pin with live PID did not protect its workspace")
 	}
 }
+
+func TestRegressionUnknownOperationPinNotReleased(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	ps := &pinState{Pin: Pin{Schema: PinSchema, OperationID: "missing-op", Digest: "abc"}, Expires: &future}
+	refs := &cacheRefs{
+		digests:       map[string]bool{},
+		workspaces:    map[string]bool{},
+		pendingOpIDs:  map[string]bool{},
+		resolvedOpIDs: map[string]bool{},
+	}
+	if shouldReleasePin(ps, refs, time.Now()) {
+		t.Fatal("pin for missing/unknown operation was marked releasable")
+	}
+	past := time.Now().Add(-time.Hour)
+	ps.Expires = &past
+	scan := &stateScan{pins: []*pinState{ps}}
+	refs = buildCacheRefs(scan, time.Now())
+	if !refs.digests["abc"] {
+		t.Fatal("expired pin for unknown operation did not keep cache reference")
+	}
+}

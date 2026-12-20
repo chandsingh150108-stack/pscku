@@ -19,3 +19,11 @@ func TestRegressionEnsurePrivateDirRejectsWritableIntermediate(t *testing.T) {
 		t.Fatal("group/world-writable intermediate directory was accepted")
 	}
 }
+
+func TestRegressionValidateConfigPathRejectsURISchemes(t *testing.T) {
+	for _, bad := range []string{"file:relative.json", "a:b.json", "https://example.invalid/c.json"} {
+		if err := ValidateConfigPath(bad); err == nil {
+			t.Fatalf("URI-like config path %q accepted", bad)
+		}
+	}
+}

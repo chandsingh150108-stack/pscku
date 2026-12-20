@@ -646,7 +646,28 @@ func usableAbsolutePath(v string) bool {
 }
 
 func validExplicitConfigPath(v string) bool {
-	return v != "-" && usableAbsolutePath(v) || (v != "-" && v != "" && len(v) <= maxConfigPathBytes && !filepath.IsAbs(v) && !strings.Contains(v, "://") && !containsControlRune(v))
+	if v == "-" {
+		return false
+	}
+	if usableAbsolutePath(v) {
+		return !uriLikeConfigPath(v)
+	}
+	if v == "" || len(v) > maxConfigPathBytes || filepath.IsAbs(v) || containsControlRune(v) {
+		return false
+	}
+	return !uriLikeConfigPath(v)
+}
+
+func uriLikeConfigPath(v string) bool {
+	if strings.Contains(v, "://") {
+		return true
+	}
+	colon := strings.IndexByte(v, ':')
+	if colon < 0 {
+		return false
+	}
+	slash := strings.IndexByte(v, '/')
+	return slash < 0 || colon < slash
 }
 
 func containsControlRune(v string) bool {

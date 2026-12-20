@@ -7,15 +7,28 @@ import (
 
 func TestRegressionJSONQuotedSecretsRedacted(t *testing.T) {
 	const canary = "CANARY_LOG_JSON_7731"
-	if out := Sanitize(`{"password":"` + canary + `"}`); strings.Contains(out, canary) {
-		t.Fatalf("Sanitize leaked canary: %q", out)
+	for _, in := range []string{
+		`{"password":"` + canary + `"}`,
+		`{"access_token":"` + canary + `"}`,
+		`{"private_key":"` + canary + `"}`,
+		`{"access_key":"` + canary + `"}`,
+		`{"session_id":"` + canary + `"}`,
+		`{"authorization":"` + canary + `"}`,
+		`{"cookie":"` + canary + `"}`,
+	} {
+		if out := Sanitize(in); strings.Contains(out, canary) {
+			t.Fatalf("Sanitize leaked canary for %q: %q", in, out)
+		}
 	}
 	diag := Diagnostic{
 		Severity: "error",
 		Code:     "runtime.error",
 		Stage:    "resolve",
 		Message:  `{"password":"` + canary + `"}`,
-		Details:  map[string]any{"note": `{"password":"` + canary + `"}`},
+		Details: map[string]any{
+			"access_key": canary, "askpass": canary, "pwd": canary, "pass": canary,
+			"note": `{"password":"` + canary + `"}`,
+		},
 	}
 	out, err := RenderDiagnostic(diag)
 	if err != nil {

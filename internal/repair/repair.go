@@ -2714,10 +2714,12 @@ func buildCacheRefs(scan *stateScan, now time.Time) *cacheRefs {
 	for _, ps := range scan.pins {
 		if ps.Expires != nil && !now.Before(*ps.Expires) {
 			// Expired pin/lease still protects bytes if its operation remains
-			// pending or its referenced child process is still alive.
+			// pending or is missing/unknown, or its referenced child PID is
+			// still alive. Only an operation proven terminal may release it.
 			pendingOp := ps.Pin.OperationID != "" && refs.pendingOpIDs[ps.Pin.OperationID]
+			unknownOp := ps.Pin.OperationID != "" && !refs.pendingOpIDs[ps.Pin.OperationID] && !refs.resolvedOpIDs[ps.Pin.OperationID]
 			livePID := ps.Pin.PID > 0 && processAlive(ps.Pin.PID)
-			if !pendingOp && !livePID {
+			if !pendingOp && !unknownOp && !livePID {
 				continue
 			}
 		}
@@ -2736,8 +2738,14 @@ func buildCacheRefs(scan *stateScan, now time.Time) *cacheRefs {
 
 func shouldReleasePin(ps *pinState, refs *cacheRefs, now time.Time) bool {
 	p := ps.Pin
-	if p.OperationID != "" && refs.pendingOpIDs[p.OperationID] {
-		return false
+	if p.OperationID != "" {
+		if refs.pendingOpIDs[p.OperationID] {
+			return false
+		}
+		if !refs.resolvedOpIDs[p.OperationID] {
+			// Missing/unknown operation record: retain the pin fail-closed.
+			return false
+		}
 	}
 	if p.Digest != "" && refs.digests[p.Digest] {
 		return false
@@ -2749,7 +2757,7 @@ func shouldReleasePin(ps *pinState, refs *cacheRefs, now time.Time) bool {
 		return false
 	}
 	expired := ps.Expires != nil && !now.Before(*ps.Expires)
-	opDone := p.OperationID != "" && !refs.pendingOpIDs[p.OperationID]
+	opDone := p.OperationID != "" && refs.resolvedOpIDs[p.OperationID]
 	pidDead := p.PID > 0 && !processAlive(p.PID)
 	return expired || opDone || pidDead
 }

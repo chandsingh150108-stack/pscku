@@ -320,6 +320,7 @@ var secretExact = map[string]bool{
 	"privatekey":         true,
 	"proxyauthorization": true,
 	"pwd":                true,
+	"askpass":            true,
 	"secret":             true,
 	"session":            true,
 	"sessionid":          true,
@@ -344,6 +345,7 @@ var secretWordSet = map[string]bool{
 	"secret":     true,
 	"signature":  true,
 	"token":      true,
+	"askpass":    true,
 }
 
 var secretCompoundSuffixes = []string{
@@ -362,6 +364,7 @@ var secretCompoundSuffixes = []string{
 	"signature",
 	"authorization",
 	"sessionid",
+	"askpass",
 }
 
 func secretComponentSuffix(c string) bool {

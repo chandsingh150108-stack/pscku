@@ -706,9 +706,10 @@ func sensitiveJSONKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
 	k = strings.ReplaceAll(k, "-", "_")
 	for _, frag := range []string{
-		"password", "passwd", "passphrase", "secret", "token", "api_key",
-		"apikey", "access_key", "private_key", "privatekey", "credential",
-		"authorization", "cookie", "askpass", "client_secret", "session_id",
+		"password", "passwd", "passphrase", "pwd", "pass", "secret", "token",
+		"api_key", "apikey", "access_key", "private_key", "privatekey",
+		"credential", "authorization", "cookie", "askpass", "client_secret",
+		"session_id", "access_token", "refresh_token", "auth_token",
 	} {
 		if strings.Contains(k, frag) {
 			return true
@@ -755,12 +756,12 @@ func Redact(s string) string {
 
 var (
 	privateKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
-	jsonKVPattern     = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|session[_-]?id)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
-	flagSpacePattern  = regexp.MustCompile(`(?i)(--?(?:password|passwd|passphrase|token|secret|api-key|apikey|askpass)(?:=|\s+))("[^"]*"|'[^']*'|[^\s,;]+)`)
+	jsonKVPattern     = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|pwd|pass|secret|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|askpass|session[_-]?id|authorization|cookie)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
+	flagSpacePattern  = regexp.MustCompile(`(?i)(--?(?:password|passwd|passphrase|pwd|token|secret|api-key|apikey|askpass)(?:=|\s+))("[^"]*"|'[^']*'|[^\s,;]+)`)
 	authHeaderPattern = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)(\s*[:=]\s*)[^\r\n]+`)
 	urlTokenPattern   = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]+`)
 	authSchemePattern = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]{6,}`)
-	kvPattern         = regexp.MustCompile(`(?i)(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|session[_-]?id)\b(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;]+)`)
+	kvPattern         = regexp.MustCompile(`(?i)(password|passwd|passphrase|pwd|pass|secret|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|askpass|session[_-]?id|authorization|cookie)\b(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;]+)`)
 )
 
 func redactURLToken(token string) string {

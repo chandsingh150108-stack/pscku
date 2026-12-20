@@ -888,8 +888,8 @@ var (
 	urlUserinfoRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s]*@`)
 	authHeaderRE  = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie)\b(\s*[:=]\s*)([^\r\n]+)`)
 	bearerRE      = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
-	credentialRE  = regexp.MustCompile(`(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|credential|credentials|askpass)\b(\s*[=:]\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s,;)}\]]+)`)
-	jsonCredRE    = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|credentials|askpass)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
+	credentialRE  = regexp.MustCompile(`(?i)\b(password|passwd|passphrase|pwd|pass|secret|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|askpass|session[_-]?id|authorization|cookie)\b(\s*[=:]\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s,;)}\]]+)`)
+	jsonCredRE    = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|pwd|pass|secret|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|askpass|session[_-]?id|authorization|cookie)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
 	privateKeyRE  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
 	flagCredRE    = regexp.MustCompile(`(?i)(--?(?:password|passwd|passphrase|token|secret|api-key|askpass)(?:\s+|=))("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s,;)}\]]+)`)
 	argvDumpRE    = regexp.MustCompile(`(?i)\b(argv|args)\s*[:=]\s*\[[^\]]*\]`)
@@ -1038,9 +1038,10 @@ func isSensitiveKey(key string) bool {
 		return true
 	}
 	for _, frag := range []string{
-		"password", "passwd", "passphrase", "secret", "token", "credential",
-		"authorization", "cookie", "askpass", "api_key", "apikey", "private_key",
-		"privatekey", "argv", "environ", "cmdline",
+		"password", "passwd", "passphrase", "pwd", "pass", "secret", "token",
+		"access_token", "refresh_token", "auth_token", "credential",
+		"authorization", "cookie", "askpass", "api_key", "apikey", "access_key",
+		"private_key", "privatekey", "session_id", "argv", "environ", "cmdline",
 	} {
 		if strings.Contains(k, frag) {
 			return true

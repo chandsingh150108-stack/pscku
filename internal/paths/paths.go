@@ -357,10 +357,22 @@ func ValidateConfigPath(path string) error {
 	if hasControl(path) {
 		return fmt.Errorf("%w: config path contains control characters", ErrPathInvalid)
 	}
-	if strings.Contains(path, "://") {
+	if uriLikeConfigPath(path) {
 		return fmt.Errorf("%w: URIs are not config paths", ErrPathInvalid)
 	}
 	return nil
+}
+
+func uriLikeConfigPath(v string) bool {
+	if strings.Contains(v, "://") {
+		return true
+	}
+	colon := strings.IndexByte(v, ':')
+	if colon < 0 {
+		return false
+	}
+	slash := strings.IndexByte(v, '/')
+	return slash < 0 || colon < slash
 }
 
 // ResolveExplicitConfig resolves an explicit config path. Absolute paths are

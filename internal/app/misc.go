@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"pscku/internal/doctor"
 	"pscku/internal/errs"
@@ -87,6 +88,9 @@ func scanUnresolvedState(p paths.Paths) ([]unresolvedInfo, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return nil, fmt.Errorf("ops state directory is unsafe")
 	}
+	if err := checkStateDirInfo(opsDir, info); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(opsDir)
 	if err != nil {
 		return nil, err
@@ -109,6 +113,9 @@ func scanUnresolvedState(p paths.Paths) ([]unresolvedInfo, error) {
 		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
 			return nil, fmt.Errorf("operation entry is not a private directory")
 		}
+		if err := checkStateDirInfo(opDir, dInfo); err != nil {
+			return nil, err
+		}
 		cpPath := filepath.Join(opDir, "checkpoint.json")
 		cpInfo, lerr := os.Lstat(cpPath)
 		if lerr != nil {
@@ -119,6 +126,9 @@ func scanUnresolvedState(p paths.Paths) ([]unresolvedInfo, error) {
 		}
 		if cpInfo.Mode()&os.ModeSymlink != 0 || !cpInfo.Mode().IsRegular() {
 			return nil, fmt.Errorf("operation checkpoint is unsafe")
+		}
+		if err := checkStateFileInfo(cpPath, cpInfo); err != nil {
+			return nil, err
 		}
 		if cpInfo.Size() > 1<<20 {
 			return nil, fmt.Errorf("operation checkpoint exceeds size limit")
@@ -140,6 +150,9 @@ func scanUnresolvedState(p paths.Paths) ([]unresolvedInfo, error) {
 		if cp.Schema != "pscku.operation.checkpoint.v1" {
 			return nil, fmt.Errorf("operation checkpoint has unexpected schema %q", cp.Schema)
 		}
+		if cp.Unresolved != nil && cp.State != "" {
+			return nil, fmt.Errorf("operation checkpoint mixes state and unresolved fields")
+		}
 		if cp.Unresolved != nil {
 			// Repair checkpoint format: authoritative unresolved flag.
 			if *cp.Unresolved {
@@ -152,18 +165,40 @@ func scanUnresolvedState(p paths.Paths) ([]unresolvedInfo, error) {
 			continue
 		}
 		switch cp.State {
-		case "partial", "unknown_needs_review":
+		case "partial", "unknown_needs_review", "intent", "submitting":
 			cls := cp.Classification
 			if cls == "" {
 				cls = cp.State
 			}
 			out = append(out, unresolvedInfo{ID: name, Classification: cls})
-		case "intent", "submitting", "succeeded_verified", "no_change_verified", "acknowledged", "resolved":
+		case "succeeded_verified", "no_change_verified", "acknowledged", "resolved":
 		default:
 			return nil, fmt.Errorf("operation checkpoint has missing or invalid state %q", cp.State)
 		}
 	}
 	return out, nil
+}
+
+func checkStateDirInfo(path string, info os.FileInfo) error {
+	if info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("state directory %q has unsafe mode %04o", path, info.Mode().Perm())
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("state directory %q has unexpected owner", path)
+	}
+	return nil
+}
+
+func checkStateFileInfo(path string, info os.FileInfo) error {
+	if info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("state file %q has unsafe mode %04o", path, info.Mode().Perm())
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
+		return fmt.Errorf("state file %q has unexpected owner or link count", path)
+	}
+	return nil
 }
 
 func (a *App) readUnresolvedOperations(inv *invocation) ([]plannerbridge.UnresolvedOperation, *appFailure) {

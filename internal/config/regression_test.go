@@ -29,7 +29,7 @@ func TestRegressionInvalidXDGAndExplicitPaths(t *testing.T) {
 	}); !ok || got != "/home/tester/.config/pscku/config.json" {
 		t.Fatalf("overlong XDG did not fall back to HOME: %q ok=%v", got, ok)
 	}
-	for _, bad := range []string{"-", "/tmp/bad\nconfig", "https://example.invalid/config", long} {
+	for _, bad := range []string{"-", "/tmp/bad\nconfig", "https://example.invalid/config", "file:relative.json", "a:b.json", long} {
 		if validExplicitConfigPath(bad) {
 			t.Fatalf("explicit config path %q accepted", bad)
 		}

@@ -10,4 +10,10 @@ func TestRegressionFlagSpaceSecretRedacted(t *testing.T) {
 	if out := SanitizeText("--password " + canary); strings.Contains(out, canary) {
 		t.Fatalf("flag-space secret leaked: %q", out)
 	}
+	if !IsSecretKey("askpass") {
+		t.Fatal("askpass key not classified as secret")
+	}
+	if out := SanitizeText(`{"access_token":"` + canary + `"}`); strings.Contains(out, canary) {
+		t.Fatalf("JSON access_token leaked: %q", out)
+	}
 }

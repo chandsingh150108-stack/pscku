@@ -447,8 +447,10 @@ pscku --dry-run upgrade
 
 - `--dry-run` is read-only: it does not prompt, elevate, write cache/state, or
   mutate the package system. It still fails on invalid input, unresolved
-  choices, stale/missing metadata, held/blocked policy errors, or a digest
-  mismatch.
+  choices, held/blocked policy errors, or a digest mismatch. Official
+  sync-database staleness/missing-metadata gating is not fully wired into the
+  v0.1 CLI: freshness labels may show unknown/stale metadata, so a dry-run is
+  not proof that local sync databases are fresh (see release notes).
 - `--plan-digest` on dry-run compares the supplied digest to the newly computed
   plan digest; mismatch fails `plan.stale` (exit 5).
 - JSON `data` shape:

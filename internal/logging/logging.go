@@ -1667,8 +1667,10 @@ func isSecretDetailKey(k string) bool {
 	}
 	for _, pat := range []string{
 		"password", "passwd", "passphrase", "secret", "token", "authorization",
-		"cookie", "credential", "api_key", "apikey", "private_key", "privatekey",
-		"session", "signature", "userinfo", "askpass", "sudo", "bearer", "auth",
+		"cookie", "credential", "api_key", "apikey", "access_key", "private_key",
+		"privatekey", "session", "signature", "userinfo", "askpass", "sudo",
+		"bearer", "auth", "pwd", "pass", "access_token", "refresh_token",
+		"auth_token",
 	} {
 		if strings.Contains(norm, pat) {
 			return true
@@ -1706,8 +1708,8 @@ var (
 	authHeaderRe   = regexp.MustCompile(`(?im)\b(?:proxy-)?authorization\s*:\s*[^\r\n]*`)
 	cookieHeaderRe = regexp.MustCompile(`(?im)\b(?:set-)?cookie\s*:\s*[^\r\n]*`)
 
-	keyValueSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase|secret|token|access_token|refresh_token|api_key|apikey|api-key|client_secret|session_id|auth_token|signature|sig)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
-	jsonSecretRe     = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|credential|credentials|askpass)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
+	keyValueSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|passphrase|secret|token|access_token|refresh_token|auth_token|api_key|apikey|api-key|access_key|private_key|client_secret|session_id|auth_token|signature|sig|askpass|authorization|cookie)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
+	jsonSecretRe     = regexp.MustCompile(`(?i)("(?:password|passwd|passphrase|pwd|pass|secret|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|credentials|askpass|session[_-]?id|authorization|cookie)"\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,}\s]+)`)
 	keySpaceSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase|secret|token|access_token|refresh_token|api_key|apikey|api-key|client_secret|session_id|auth_token|signature)\b\s+(?:is\s+)?(?:"[^"]*"|'[^']*'|[A-Za-z0-9._~+/=-]{6,})`)
 	queryParamRe     = regexp.MustCompile(`(?i)([?&](?:token|key|sig|signature|password|passwd|secret|code|auth|access_token|x-amz-[a-z0-9-]+)=)[^&\s#]+`)
 
