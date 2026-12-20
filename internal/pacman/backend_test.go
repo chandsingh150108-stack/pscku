@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// Compile-time check that ExecRunner implements Runner. Tests never call it
-// with a real command.
+// Compile-time check that ExecRunner implements Runner. Tests use fake
+// implementations only and never invoke ExecRunner or any real process.
 var _ Runner = ExecRunner{}
 
 type fakeCall struct {
@@ -71,7 +71,8 @@ func (f *fakeRunner) callCount() int {
 	return len(f.calls)
 }
 
-// fakeElevator simulates a privilege boundary and records its invocations.
+// fakeElevator simulates the fixed privilege boundary and records its
+// invocations. It never touches a real system elevator.
 type fakeElevator struct {
 	mu    sync.Mutex
 	calls []fakeCall
@@ -87,7 +88,9 @@ func (e *fakeElevator) Run(ctx context.Context, runner Runner, name string, args
 	if override != nil {
 		return override(ctx, runner, name, args)
 	}
-	sudoArgs := make([]string, 0, len(args)+2)
+	// Simulate an admin-configured fixed system elevator launching only the
+	// fixed helper path (never direct pacman).
+	sudoArgs := make([]string, 0, len(args)+3)
 	sudoArgs = append(sudoArgs, "--", name)
 	sudoArgs = append(sudoArgs, args...)
 	return runner.Run(ctx, "sudo", sudoArgs...)
@@ -97,6 +100,44 @@ func (e *fakeElevator) callCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return len(e.calls)
+}
+
+func (e *fakeElevator) recordedCalls() []fakeCall {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]fakeCall, len(e.calls))
+	for i, c := range e.calls {
+		out[i] = fakeCall{name: c.name, args: append([]string(nil), c.args...)}
+	}
+	return out
+}
+
+func assertNoForbiddenArgs(t *testing.T, argv []string) {
+	t.Helper()
+	forbidden := map[string]bool{
+		"--noconfirm": true,
+		"-U":          true,
+		"--root":      true,
+		"--dbpath":    true,
+		"--config":    true,
+		"--hookdir":   true,
+		"--gpgdir":    true,
+		"--cachedir":  true,
+		"--logfile":   true,
+		"--nodeps":    true,
+		"--overwrite": true,
+		"-Sy":         true,
+	}
+	for _, arg := range argv {
+		if forbidden[arg] {
+			t.Errorf("argv %#v contains forbidden flag %q", argv, arg)
+		}
+		for _, prefix := range []string{"--root=", "--dbpath=", "--config=", "--hookdir=", "--gpgdir=", "--cachedir=", "--logfile=", "--noconfirm="} {
+			if strings.HasPrefix(arg, prefix) {
+				t.Errorf("argv %#v contains forbidden flag %q", argv, arg)
+			}
+		}
+	}
 }
 
 func TestValidatePackageName(t *testing.T) {
@@ -110,9 +151,10 @@ func TestValidatePackageName(t *testing.T) {
 		"foo.bar_baz+1-2",
 		"0ad",
 		"@scope",
-		".hidden",
 		"_under",
 		"+plus",
+		"a",
+		strings.Repeat("a", maxPackageNameLen),
 	}
 	for _, name := range valid {
 		if err := ValidatePackageName(name); err != nil {
@@ -130,19 +172,29 @@ func TestValidatePackageName(t *testing.T) {
 		"-",
 		".",
 		"..",
+		".hidden",
 		"foo bar",
 		"foo\tbar",
 		"foo\nbar",
+		"foo\rbar",
 		"foo/bar",
 		"foo\\bar",
+		"../etc/passwd",
+		"/etc/passwd",
+		"https://evil.example/pkg",
+		"file:///tmp/pkg.pkg.tar.zst",
 		"Foo",
 		"FOO",
 		"foo;rm",
 		"foo$bar",
 		"foo\x00bar",
+		"foo\x1bbar",
 		"caf\u00e9",
 		"foo:bar",
 		"foo=bar",
+		"foo>=1",
+		"foo*",
+		strings.Repeat("a", maxPackageNameLen+1),
 	}
 	for _, name := range invalid {
 		err := ValidatePackageName(name)
@@ -160,16 +212,43 @@ func TestValidatePackageName(t *testing.T) {
 }
 
 func TestBuildSearchArgs(t *testing.T) {
-	args, err := BuildSearchArgs("^python$")
+	args, err := BuildSearchArgs("python")
 	if err != nil {
 		t.Fatalf("BuildSearchArgs valid: %v", err)
 	}
-	want := []string{"-Ss", "--", "^python$"}
+	want := []string{"-Ss", "--color", "never", "--", "python"}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("BuildSearchArgs = %#v, want %#v", args, want)
 	}
 
-	for _, query := range []string{"", "-Syu", "--noconfirm", "foo bar", "foo\tbar", "foo\nbar", "foo/bar", "foo\\bar", " foo"} {
+	// User ERE syntax is escaped so it matches literally.
+	args, err = BuildSearchArgs("^python$")
+	if err != nil {
+		t.Fatalf("BuildSearchArgs metachar: %v", err)
+	}
+	want = []string{"-Ss", "--color", "never", "--", `\^python\$`}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("BuildSearchArgs metachar = %#v, want %#v", args, want)
+	}
+	args, err = BuildSearchArgs("foo.bar+(baz)?[0-9]|a{2}")
+	if err != nil {
+		t.Fatalf("BuildSearchArgs metachar2: %v", err)
+	}
+	want = []string{"-Ss", "--color", "never", "--", `foo\.bar\+\(baz\)\?\[0-9\]\|a\{2\}`}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("BuildSearchArgs metachar2 = %#v, want %#v", args, want)
+	}
+	// Literal punctuation that is not ERE syntax is preserved.
+	args, err = BuildSearchArgs("foo;bar")
+	if err != nil {
+		t.Fatalf("BuildSearchArgs semicolon: %v", err)
+	}
+	if got := args[len(args)-1]; got != "foo;bar" {
+		t.Fatalf("escaped semicolon term = %q, want literal foo;bar", got)
+	}
+	assertNoForbiddenArgs(t, args)
+
+	for _, query := range []string{"", "-Syu", "--noconfirm", ".", "..", ".hidden", "foo bar", "foo\tbar", "foo\nbar", "foo/bar", "foo\\bar", " foo", strings.Repeat("a", maxSearchTermLen+1), "\xff"} {
 		args, err := BuildSearchArgs(query)
 		if err == nil {
 			t.Errorf("BuildSearchArgs(%q) = %#v, want error", query, args)
@@ -184,17 +263,46 @@ func TestBuildSearchArgs(t *testing.T) {
 	}
 }
 
+func TestBuildSearchTermsArgs(t *testing.T) {
+	args, err := BuildSearchTermsArgs([]string{"python", "pip"})
+	if err != nil {
+		t.Fatalf("BuildSearchTermsArgs: %v", err)
+	}
+	want := []string{"-Ss", "--color", "never", "--", "python", "pip"}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("BuildSearchTermsArgs = %#v, want %#v", args, want)
+	}
+
+	terms := make([]string, maxSearchTerms)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("term%d", i)
+	}
+	if _, err := BuildSearchTermsArgs(terms); err != nil {
+		t.Fatalf("BuildSearchTermsArgs max terms: %v", err)
+	}
+	if args, err := BuildSearchTermsArgs(append(terms, "extra")); !errors.Is(err, ErrInvalidArgument) || args != nil {
+		t.Errorf("BuildSearchTermsArgs too many = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
+	}
+	if args, err := BuildSearchTermsArgs(nil); !errors.Is(err, ErrInvalidArgument) || args != nil {
+		t.Errorf("BuildSearchTermsArgs nil = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
+	}
+	if args, err := BuildSearchTermsArgs([]string{"ok", "-bad"}); !errors.Is(err, ErrInvalidArgument) || args != nil {
+		t.Errorf("BuildSearchTermsArgs injection = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
+	}
+}
+
 func TestBuildInfoArgs(t *testing.T) {
 	args, err := BuildInfoArgs("linux")
 	if err != nil {
 		t.Fatalf("BuildInfoArgs valid: %v", err)
 	}
-	want := []string{"-Si", "--", "linux"}
+	want := []string{"-Si", "--color", "never", "--", "linux"}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("BuildInfoArgs = %#v, want %#v", args, want)
 	}
+	assertNoForbiddenArgs(t, args)
 
-	for _, pkg := range []string{"", "-Syu", "--noconfirm", "foo bar", "foo/bar", "Foo"} {
+	for _, pkg := range []string{"", "-Syu", "--noconfirm", ".", "..", ".hidden", "foo bar", "foo/bar", "foo\\bar", "Foo", "file:///tmp/a.pkg.tar.zst"} {
 		args, err := BuildInfoArgs(pkg)
 		if err == nil {
 			t.Errorf("BuildInfoArgs(%q) = %#v, want error", pkg, args)
@@ -210,10 +318,10 @@ func TestBuildInfoArgs(t *testing.T) {
 }
 
 func TestBuildInstalledAndUpgradeableArgs(t *testing.T) {
-	if got, want := BuildInstalledArgs(), []string{"-Q"}; !reflect.DeepEqual(got, want) {
+	if got, want := BuildInstalledArgs(), []string{"-Q", "--color", "never"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("BuildInstalledArgs() = %#v, want %#v", got, want)
 	}
-	if got, want := BuildUpgradeableArgs(), []string{"-Qu"}; !reflect.DeepEqual(got, want) {
+	if got, want := BuildUpgradeableArgs(), []string{"-Qu", "--color", "never"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("BuildUpgradeableArgs() = %#v, want %#v", got, want)
 	}
 }
@@ -226,28 +334,16 @@ func TestBuildInstallArgs(t *testing.T) {
 		want []string
 	}{
 		{
-			name: "default",
+			name: "canonical interactive",
 			pkgs: []string{"bash", "coreutils"},
 			opts: TransactionOptions{},
-			want: []string{"-S", "--", "bash", "coreutils"},
-		},
-		{
-			name: "yes",
-			pkgs: []string{"bash"},
-			opts: TransactionOptions{Yes: true},
-			want: []string{"-S", "--noconfirm", "--", "bash"},
+			want: []string{"-S", "--needed", "--color", "never", "--", "bash", "coreutils"},
 		},
 		{
 			name: "dry run",
 			pkgs: []string{"bash"},
 			opts: TransactionOptions{DryRun: true},
-			want: []string{"-S", "--print", "--", "bash"},
-		},
-		{
-			name: "yes and dry run",
-			pkgs: []string{"bash", "zsh"},
-			opts: TransactionOptions{Yes: true, DryRun: true},
-			want: []string{"-S", "--noconfirm", "--print", "--", "bash", "zsh"},
+			want: []string{"-S", "--needed", "--color", "never", "--print", "--", "bash"},
 		},
 	}
 	for _, tt := range tests {
@@ -259,6 +355,7 @@ func TestBuildInstallArgs(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("BuildInstallArgs = %#v, want %#v", got, tt.want)
 			}
+			assertNoForbiddenArgs(t, got)
 		})
 	}
 
@@ -268,14 +365,23 @@ func TestBuildInstallArgs(t *testing.T) {
 	if args, err := BuildInstallArgs([]string{}, TransactionOptions{}); !errors.Is(err, ErrInvalidArgument) || args != nil {
 		t.Errorf("BuildInstallArgs(empty) = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
 	}
-	if args, err := BuildInstallArgs([]string{"bash", "--noconfirm"}, TransactionOptions{}); !errors.Is(err, ErrInvalidPackageName) || args != nil {
-		t.Errorf("BuildInstallArgs(option injection) = (%#v, %v), want (nil, ErrInvalidPackageName)", args, err)
+	malicious := []string{
+		"--noconfirm", "-Syu", "--root=/tmp", "--dbpath=/tmp", "-U",
+		"../etc/passwd", "/etc/passwd", "https://evil.example/a.pkg.tar.zst",
+		"file:///tmp/a.pkg.tar.zst", "foo bar", "foo\nbar", ".hidden", "-", "foo/bar",
 	}
-	if args, err := BuildInstallArgs([]string{"bash", "foo bar"}, TransactionOptions{}); !errors.Is(err, ErrInvalidPackageName) || args != nil {
-		t.Errorf("BuildInstallArgs(whitespace) = (%#v, %v), want (nil, ErrInvalidPackageName)", args, err)
+	for _, bad := range malicious {
+		args, err := BuildInstallArgs([]string{"bash", bad}, TransactionOptions{})
+		if !errors.Is(err, ErrInvalidPackageName) || args != nil {
+			t.Errorf("BuildInstallArgs(bad %q) = (%#v, %v), want (nil, ErrInvalidPackageName)", bad, args, err)
+		}
 	}
-	if args, err := BuildInstallArgs([]string{"bash", "../etc/passwd"}, TransactionOptions{}); !errors.Is(err, ErrInvalidPackageName) || args != nil {
-		t.Errorf("BuildInstallArgs(path) = (%#v, %v), want (nil, ErrInvalidPackageName)", args, err)
+	tooMany := make([]string, maxPackageTargets+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("p%d", i)
+	}
+	if args, err := BuildInstallArgs(tooMany, TransactionOptions{}); !errors.Is(err, ErrInvalidArgument) || args != nil {
+		t.Errorf("BuildInstallArgs(too many) = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
 	}
 }
 
@@ -287,28 +393,16 @@ func TestBuildRemoveArgs(t *testing.T) {
 		want []string
 	}{
 		{
-			name: "default",
+			name: "canonical interactive",
 			pkgs: []string{"bash"},
 			opts: TransactionOptions{},
-			want: []string{"-R", "--", "bash"},
-		},
-		{
-			name: "yes",
-			pkgs: []string{"bash", "zsh"},
-			opts: TransactionOptions{Yes: true},
-			want: []string{"-R", "--noconfirm", "--", "bash", "zsh"},
+			want: []string{"-R", "--color", "never", "--", "bash"},
 		},
 		{
 			name: "dry run",
-			pkgs: []string{"bash"},
+			pkgs: []string{"bash", "zsh"},
 			opts: TransactionOptions{DryRun: true},
-			want: []string{"-R", "--print", "--", "bash"},
-		},
-		{
-			name: "yes and dry run",
-			pkgs: []string{"bash"},
-			opts: TransactionOptions{Yes: true, DryRun: true},
-			want: []string{"-R", "--noconfirm", "--print", "--", "bash"},
+			want: []string{"-R", "--color", "never", "--print", "--", "bash", "zsh"},
 		},
 	}
 	for _, tt := range tests {
@@ -320,35 +414,151 @@ func TestBuildRemoveArgs(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("BuildRemoveArgs = %#v, want %#v", got, tt.want)
 			}
+			assertNoForbiddenArgs(t, got)
 		})
 	}
 
 	if args, err := BuildRemoveArgs(nil, TransactionOptions{}); !errors.Is(err, ErrInvalidArgument) || args != nil {
 		t.Errorf("BuildRemoveArgs(nil) = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
 	}
-	if args, err := BuildRemoveArgs([]string{"-Rns"}, TransactionOptions{}); !errors.Is(err, ErrInvalidPackageName) || args != nil {
-		t.Errorf("BuildRemoveArgs(option injection) = (%#v, %v), want (nil, ErrInvalidPackageName)", args, err)
+	for _, bad := range []string{"-Rns", "--noconfirm", "--recursive", "--nosave", "-R", "../etc", "pkg/name"} {
+		if args, err := BuildRemoveArgs([]string{bad}, TransactionOptions{}); !errors.Is(err, ErrInvalidPackageName) || args != nil {
+			t.Errorf("BuildRemoveArgs(bad %q) = (%#v, %v), want (nil, ErrInvalidPackageName)", bad, args, err)
+		}
 	}
 }
 
 func TestBuildUpgradeArgs(t *testing.T) {
+	got, err := BuildUpgradeArgs(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BuildUpgradeArgs: %v", err)
+	}
+	want := []string{"-Syu", "--color", "never"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("BuildUpgradeArgs() = %#v, want %#v", got, want)
+	}
+	assertNoForbiddenArgs(t, got)
+
+	// Dry-run never refreshes sync databases (-Sy is forbidden).
+	got, err = BuildUpgradeArgs(TransactionOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("BuildUpgradeArgs dry run: %v", err)
+	}
+	want = []string{"-Su", "--color", "never", "--print"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("BuildUpgradeArgs(dry) = %#v, want %#v", got, want)
+	}
+	assertNoForbiddenArgs(t, got)
+	for _, arg := range got {
+		if arg == "-Sy" || strings.HasPrefix(arg, "-Syu") || strings.HasPrefix(arg, "-Syup") {
+			t.Errorf("dry-run upgrade argv %#v must not refresh sync databases", got)
+		}
+	}
+}
+
+func TestHelperRequestClosedGrammar(t *testing.T) {
 	tests := []struct {
-		opts TransactionOptions
-		want []string
+		name     string
+		action   HelperAction
+		operands []string
+		wantArgs []string
+		wantPac  []string
 	}{
-		{TransactionOptions{}, []string{"-Syu"}},
-		{TransactionOptions{Yes: true}, []string{"-Syu", "--noconfirm"}},
-		{TransactionOptions{DryRun: true}, []string{"-Syu", "--print"}},
-		{TransactionOptions{Yes: true, DryRun: true}, []string{"-Syu", "--noconfirm", "--print"}},
+		{
+			name:     "install",
+			action:   HelperActionInstall,
+			operands: []string{"bash", "coreutils"},
+			wantArgs: []string{"install", "bash", "coreutils"},
+			wantPac:  []string{"-S", "--needed", "--color", "never", "--", "bash", "coreutils"},
+		},
+		{
+			name:     "remove",
+			action:   HelperActionRemove,
+			operands: []string{"bash"},
+			wantArgs: []string{"remove", "bash"},
+			wantPac:  []string{"-R", "--color", "never", "--", "bash"},
+		},
+		{
+			name:     "full-upgrade",
+			action:   HelperActionFullUpgrade,
+			wantArgs: []string{"full-upgrade"},
+			wantPac:  []string{"-Syu", "--color", "never"},
+		},
 	}
 	for _, tt := range tests {
-		got, err := BuildUpgradeArgs(tt.opts)
-		if err != nil {
-			t.Fatalf("BuildUpgradeArgs(%+v): %v", tt.opts, err)
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := BuildHelperRequest(tt.action, tt.operands...)
+			if err != nil {
+				t.Fatalf("BuildHelperRequest: %v", err)
+			}
+			if got := req.Args(); !reflect.DeepEqual(got, tt.wantArgs) {
+				t.Errorf("Args() = %#v, want %#v", got, tt.wantArgs)
+			}
+			gotPac, err := req.PacmanArgs()
+			if err != nil {
+				t.Fatalf("PacmanArgs: %v", err)
+			}
+			if !reflect.DeepEqual(gotPac, tt.wantPac) {
+				t.Errorf("PacmanArgs() = %#v, want %#v", gotPac, tt.wantPac)
+			}
+			assertNoForbiddenArgs(t, gotPac)
+			assertNoForbiddenArgs(t, req.Args())
+		})
+	}
+
+	// Unknown action and full-upgrade operands are rejected.
+	if req, err := BuildHelperRequest("upgrade", "bash"); !errors.Is(err, ErrInvalidArgument) || req.Action != "" || req.Operands != nil {
+		t.Errorf("BuildHelperRequest unknown = (%#v, %v), want zero + ErrInvalidArgument", req, err)
+	}
+	if req, err := BuildHelperRequest(HelperActionFullUpgrade, "bash"); !errors.Is(err, ErrInvalidArgument) || req.Action != "" {
+		t.Errorf("BuildHelperRequest full-upgrade operand = (%#v, %v), want zero + ErrInvalidArgument", req, err)
+	}
+	if req, err := BuildHelperRequest(HelperActionInstall); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("BuildHelperRequest install no operands = (%#v, %v), want ErrInvalidArgument", req, err)
+	}
+	if req, err := BuildHelperRequest(HelperActionRemove); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("BuildHelperRequest remove no operands = (%#v, %v), want ErrInvalidArgument", req, err)
+	}
+
+	// Injection and override attempts are rejected for helper operands.
+	malicious := []string{
+		"--noconfirm", "-U", "--root=/tmp", "--root", "/tmp", "--dbpath=/tmp",
+		"--config=/tmp/pacman.conf", "--hookdir=/tmp", "--gpgdir=/tmp",
+		"--cachedir=/tmp", "--logfile=/tmp/log", "https://evil.example/pkg",
+		"file:///tmp/pkg.pkg.tar.zst", "../pkg", "foo/bar", "foo bar",
+		"foo\nbar", ".hidden", "-", "foo\x00bar", "foo;bar",
+	}
+	for _, action := range []HelperAction{HelperActionInstall, HelperActionRemove} {
+		for _, bad := range malicious {
+			if req, err := BuildHelperRequest(action, bad); !errors.Is(err, ErrInvalidPackageName) || req.Action != "" {
+				t.Errorf("BuildHelperRequest(%s, %q) = (%#v, %v), want ErrInvalidPackageName", action, bad, req, err)
+			}
 		}
-		if !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("BuildUpgradeArgs(%+v) = %#v, want %#v", tt.opts, got, tt.want)
-		}
+	}
+
+	// Operands are copied; caller mutation cannot alter a validated request.
+	pkgs := []string{"bash"}
+	req, err := BuildHelperRequest(HelperActionInstall, pkgs...)
+	if err != nil {
+		t.Fatalf("BuildHelperRequest: %v", err)
+	}
+	pkgs[0] = "--noconfirm"
+	if got := req.Args(); !reflect.DeepEqual(got, []string{"install", "bash"}) {
+		t.Errorf("request mutated through input slice: %#v", got)
+	}
+
+	// A manually constructed invalid request cannot bypass validation.
+	manual := HelperRequest{Action: HelperActionInstall, Operands: []string{"--noconfirm"}}
+	if args, err := manual.PacmanArgs(); !errors.Is(err, ErrInvalidPackageName) || args != nil {
+		t.Errorf("manual request PacmanArgs = (%#v, %v), want (nil, ErrInvalidPackageName)", args, err)
+	}
+	manualUpgrade := HelperRequest{Action: HelperActionFullUpgrade, Operands: []string{"bash"}}
+	if args, err := manualUpgrade.PacmanArgs(); !errors.Is(err, ErrInvalidArgument) || args != nil {
+		t.Errorf("manual full-upgrade PacmanArgs = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
+	}
+	manualUnknown := HelperRequest{Action: "exec"}
+	if args, err := manualUnknown.PacmanArgs(); !errors.Is(err, ErrInvalidArgument) || args != nil {
+		t.Errorf("manual unknown action PacmanArgs = (%#v, %v), want (nil, ErrInvalidArgument)", args, err)
 	}
 }
 
@@ -365,6 +575,11 @@ func TestParseInstalled(t *testing.T) {
 		t.Fatalf("ParseInstalled = %#v, want %#v", got, want)
 	}
 
+	line, err := ParseInstalledLine("bash 5.2.026-2\n")
+	if err != nil || line != (InstalledPackage{Name: "bash", Version: "5.2.026-2"}) {
+		t.Fatalf("ParseInstalledLine = (%#v, %v)", line, err)
+	}
+
 	empty, err := ParseInstalled("")
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("ParseInstalled(empty) = (%#v, %v), want empty", empty, err)
@@ -375,8 +590,10 @@ func TestParseInstalled(t *testing.T) {
 		"bash 5.2 extra\n",
 		"-bad 1.0\n",
 		"Bad 1.0\n",
+		".hidden 1.0\n",
 		"bash\x001.0\n",
 		"bash 1.0\nbroken\n",
+		"bash 1.0\x07\n",
 	}
 	for _, output := range invalid {
 		got, err := ParseInstalled(output)
@@ -391,16 +608,26 @@ func TestParseInstalled(t *testing.T) {
 }
 
 func TestParseUpgradeable(t *testing.T) {
-	got, err := ParseUpgradeable("linux 6.10.1-1 -> 6.10.2-1\nfoo-bar 1.0-1 -> 1.0-2\n\n")
+	got, err := ParseUpgradeable("linux 6.10.1-1 -> 6.10.2-1\nfoo-bar 1.0-1 -> 1.0-2\nheld 1.0-1 -> 2.0-1 [ignored]\n\n")
 	if err != nil {
 		t.Fatalf("ParseUpgradeable: %v", err)
 	}
 	want := []UpgradeablePackage{
 		{Name: "linux", OldVersion: "6.10.1-1", NewVersion: "6.10.2-1"},
 		{Name: "foo-bar", OldVersion: "1.0-1", NewVersion: "1.0-2"},
+		{Name: "held", OldVersion: "1.0-1", NewVersion: "2.0-1", Ignored: true},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseUpgradeable = %#v, want %#v", got, want)
+	}
+
+	// [ignored] is a non-blocking warning flag, not an error.
+	line, err := ParseUpgradeableLine("held 1.0-1 -> 2.0-1 [ignored]")
+	if err != nil {
+		t.Fatalf("ParseUpgradeableLine ignored: %v", err)
+	}
+	if !line.Ignored {
+		t.Errorf("ParseUpgradeableLine ignored = %+v, want Ignored=true", line)
 	}
 
 	empty, err := ParseUpgradeable("")
@@ -412,9 +639,13 @@ func TestParseUpgradeable(t *testing.T) {
 		"linux 6.10.1-1\n",
 		"linux 6.10.1-1 => 6.10.2-1\n",
 		"linux 6.10.1-1 -> 6.10.2-1 extra\n",
+		"linux 1 -> 2 [ignored] extra\n",
+		"linux 1 -> 2 [other]\n",
 		"-bad 1 -> 2\n",
 		"Bad 1 -> 2\n",
+		".hidden 1 -> 2\n",
 		"linux 1 -> 2\nbroken\n",
+		"linux 1 -> 2\x00\n",
 	}
 	for _, output := range invalid {
 		got, err := ParseUpgradeable(output)
@@ -439,9 +670,10 @@ func TestBackendReadOperations(t *testing.T) {
 	ctx := context.Background()
 	runner := &fakeRunner{}
 	runner.enqueue(Result{Stdout: "extra/linux 6.10-1\n"}, nil)
+	runner.enqueue(Result{Stdout: "extra/python 3.12-1\n"}, nil)
 	runner.enqueue(Result{Stdout: "Name            : linux\nVersion         : 6.10-1\n"}, nil)
 	runner.enqueue(Result{Stdout: "bash 5.2-2\ncoreutils 9.5-1\n"}, nil)
-	runner.enqueue(Result{Stdout: "linux 6.10-1 -> 6.10-2\n"}, nil)
+	runner.enqueue(Result{Stdout: "linux 6.10-1 -> 6.10-2\nheld 1.0-1 -> 2.0-1 [ignored]\n"}, nil)
 
 	b, err := New(runner, nil)
 	if err != nil {
@@ -454,6 +686,14 @@ func TestBackendReadOperations(t *testing.T) {
 	}
 	if searchOut != "extra/linux 6.10-1\n" {
 		t.Errorf("Search stdout = %q", searchOut)
+	}
+
+	termsOut, err := b.SearchTerms(ctx, []string{"python", "pip"})
+	if err != nil {
+		t.Fatalf("SearchTerms: %v", err)
+	}
+	if termsOut != "extra/python 3.12-1\n" {
+		t.Errorf("SearchTerms stdout = %q", termsOut)
 	}
 
 	infoOut, err := b.Info(ctx, "linux")
@@ -482,6 +722,7 @@ func TestBackendReadOperations(t *testing.T) {
 	}
 	wantUpgradeable := []UpgradeablePackage{
 		{Name: "linux", OldVersion: "6.10-1", NewVersion: "6.10-2"},
+		{Name: "held", OldVersion: "1.0-1", NewVersion: "2.0-1", Ignored: true},
 	}
 	if !reflect.DeepEqual(upgradeable, wantUpgradeable) {
 		t.Errorf("Upgradeable = %#v, want %#v", upgradeable, wantUpgradeable)
@@ -489,10 +730,11 @@ func TestBackendReadOperations(t *testing.T) {
 
 	calls := runner.recordedCalls()
 	wantCalls := []fakeCall{
-		{name: "pacman", args: []string{"-Ss", "--", "^linux$"}},
-		{name: "pacman", args: []string{"-Si", "--", "linux"}},
-		{name: "pacman", args: []string{"-Q"}},
-		{name: "pacman", args: []string{"-Qu"}},
+		{name: "pacman", args: []string{"-Ss", "--color", "never", "--", `\^linux\$`}},
+		{name: "pacman", args: []string{"-Ss", "--color", "never", "--", "python", "pip"}},
+		{name: "pacman", args: []string{"-Si", "--color", "never", "--", "linux"}},
+		{name: "pacman", args: []string{"-Q", "--color", "never"}},
+		{name: "pacman", args: []string{"-Qu", "--color", "never"}},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Errorf("calls = %#v, want %#v", calls, wantCalls)
@@ -511,13 +753,16 @@ func TestBackendInvalidArgumentsDoNotInvokeRunner(t *testing.T) {
 	if _, err := b.Search(ctx, "--noconfirm"); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("Search invalid error = %v, want ErrInvalidArgument", err)
 	}
+	if _, err := b.SearchTerms(ctx, []string{"ok", "-bad"}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("SearchTerms invalid error = %v, want ErrInvalidArgument", err)
+	}
 	if _, err := b.Info(ctx, "-yu"); !errors.Is(err, ErrInvalidPackageName) {
 		t.Errorf("Info invalid error = %v, want ErrInvalidPackageName", err)
 	}
 	if _, err := b.Install(ctx, nil, TransactionOptions{}); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("Install empty error = %v, want ErrInvalidArgument", err)
 	}
-	if _, err := b.Install(ctx, []string{"bash", "-y"}, TransactionOptions{Yes: true}); !errors.Is(err, ErrInvalidPackageName) {
+	if _, err := b.Install(ctx, []string{"bash", "--noconfirm"}, TransactionOptions{}); !errors.Is(err, ErrInvalidPackageName) {
 		t.Errorf("Install injection error = %v, want ErrInvalidPackageName", err)
 	}
 	if _, err := b.Remove(ctx, []string{"../etc"}, TransactionOptions{}); !errors.Is(err, ErrInvalidPackageName) {
@@ -548,9 +793,8 @@ func TestBackendTransactionsRequireElevator(t *testing.T) {
 		call func() (Result, error)
 	}{
 		{"install", func() (Result, error) { return b.Install(ctx, []string{"bash"}, TransactionOptions{}) }},
-		{"install yes", func() (Result, error) { return b.Install(ctx, []string{"bash"}, TransactionOptions{Yes: true}) }},
 		{"remove", func() (Result, error) { return b.Remove(ctx, []string{"bash"}, TransactionOptions{}) }},
-		{"upgrade", func() (Result, error) { return b.Upgrade(ctx, TransactionOptions{Yes: true}) }},
+		{"upgrade", func() (Result, error) { return b.Upgrade(ctx, TransactionOptions{}) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -579,7 +823,7 @@ func TestBackendDryRunUsesRunnerWithoutElevator(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	if res, err := b.Install(ctx, []string{"bash"}, TransactionOptions{DryRun: true, Yes: true}); err != nil || res.Stdout != "dry run output\n" {
+	if res, err := b.Install(ctx, []string{"bash"}, TransactionOptions{DryRun: true}); err != nil || res.Stdout != "dry run output\n" {
 		t.Fatalf("Install dry run = (%#v, %v)", res, err)
 	}
 	if res, err := b.Remove(ctx, []string{"bash"}, TransactionOptions{DryRun: true}); err != nil || res.Stdout != "dry run output\n" {
@@ -591,16 +835,19 @@ func TestBackendDryRunUsesRunnerWithoutElevator(t *testing.T) {
 
 	calls := runner.recordedCalls()
 	wantCalls := []fakeCall{
-		{name: "pacman", args: []string{"-S", "--noconfirm", "--print", "--", "bash"}},
-		{name: "pacman", args: []string{"-R", "--print", "--", "bash"}},
-		{name: "pacman", args: []string{"-Syu", "--print"}},
+		{name: "pacman", args: []string{"-S", "--needed", "--color", "never", "--print", "--", "bash"}},
+		{name: "pacman", args: []string{"-R", "--color", "never", "--print", "--", "bash"}},
+		{name: "pacman", args: []string{"-Su", "--color", "never", "--print"}},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Errorf("calls = %#v, want %#v", calls, wantCalls)
 	}
+	for _, c := range calls {
+		assertNoForbiddenArgs(t, c.args)
+	}
 }
 
-func TestBackendElevatedTransactions(t *testing.T) {
+func TestBackendElevatedTransactionsUseClosedHelperOnly(t *testing.T) {
 	ctx := context.Background()
 	runner := &fakeRunner{}
 	runner.enqueue(Result{Stdout: "installed"}, nil)
@@ -612,7 +859,7 @@ func TestBackendElevatedTransactions(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	res, err := b.Install(ctx, []string{"bash"}, TransactionOptions{Yes: true})
+	res, err := b.Install(ctx, []string{"bash"}, TransactionOptions{})
 	if err != nil || res.Stdout != "installed" {
 		t.Fatalf("Install = (%#v, %v)", res, err)
 	}
@@ -620,7 +867,7 @@ func TestBackendElevatedTransactions(t *testing.T) {
 	if err != nil || res.Stdout != "removed" {
 		t.Fatalf("Remove = (%#v, %v)", res, err)
 	}
-	res, err = b.Upgrade(ctx, TransactionOptions{Yes: true})
+	res, err = b.Upgrade(ctx, TransactionOptions{})
 	if err != nil || res.Stdout != "upgraded" {
 		t.Fatalf("Upgrade = (%#v, %v)", res, err)
 	}
@@ -628,56 +875,53 @@ func TestBackendElevatedTransactions(t *testing.T) {
 	if got := elevator.callCount(); got != 3 {
 		t.Errorf("elevator calls = %d, want 3", got)
 	}
+	elevCalls := elevator.recordedCalls()
+	wantElev := []fakeCall{
+		{name: HelperPath, args: []string{"install", "bash"}},
+		{name: HelperPath, args: []string{"remove", "bash", "zsh"}},
+		{name: HelperPath, args: []string{"full-upgrade"}},
+	}
+	if !reflect.DeepEqual(elevCalls, wantElev) {
+		t.Errorf("elevator calls = %#v, want %#v", elevCalls, wantElev)
+	}
+
 	calls := runner.recordedCalls()
 	wantCalls := []fakeCall{
-		{name: "sudo", args: []string{"--", "pacman", "-S", "--noconfirm", "--", "bash"}},
-		{name: "sudo", args: []string{"--", "pacman", "-R", "--", "bash", "zsh"}},
-		{name: "sudo", args: []string{"--", "pacman", "-Syu", "--noconfirm"}},
+		{name: "sudo", args: []string{"--", HelperPath, "install", "bash"}},
+		{name: "sudo", args: []string{"--", HelperPath, "remove", "bash", "zsh"}},
+		{name: "sudo", args: []string{"--", HelperPath, "full-upgrade"}},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Errorf("calls = %#v, want %#v", calls, wantCalls)
+	}
+	for _, c := range calls {
+		assertNoForbiddenArgs(t, c.args)
+		// Never direct "sudo pacman".
+		if len(c.args) >= 2 && c.args[1] == "pacman" {
+			t.Errorf("runner called direct pacman elevation: %#v", c)
+		}
 	}
 }
 
-func TestSudoElevatorAndElevatorFunc(t *testing.T) {
+func TestElevatorFunc(t *testing.T) {
 	ctx := context.Background()
 	runner := &fakeRunner{}
 	runner.enqueue(Result{Stdout: "ok"}, nil)
-	runner.enqueue(Result{Stdout: "ok"}, nil)
-	runner.enqueue(Result{Stdout: "ok"}, nil)
-
-	res, err := (SudoElevator{}).Run(ctx, runner, "pacman", "-Q")
-	if err != nil || res.Stdout != "ok" {
-		t.Fatalf("SudoElevator default = (%#v, %v)", res, err)
-	}
-	if _, err := (SudoElevator{Binary: "doas"}).Run(ctx, runner, "pacman", "-Qu"); err != nil {
-		t.Fatalf("SudoElevator custom binary: %v", err)
-	}
 	funcElev := ElevatorFunc(func(_ context.Context, r Runner, name string, args ...string) (Result, error) {
 		return r.Run(ctx, name, append([]string{"custom"}, args...)...)
 	})
-	if _, err := funcElev.Run(ctx, runner, "pacman", "-Q"); err != nil {
+	if _, err := funcElev.Run(ctx, runner, HelperPath, "install", "bash"); err != nil {
 		t.Fatalf("ElevatorFunc: %v", err)
 	}
-
 	calls := runner.recordedCalls()
 	wantCalls := []fakeCall{
-		{name: "sudo", args: []string{"--", "pacman", "-Q"}},
-		{name: "doas", args: []string{"--", "pacman", "-Qu"}},
-		{name: "pacman", args: []string{"custom", "-Q"}},
+		{name: HelperPath, args: []string{"custom", "install", "bash"}},
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Errorf("calls = %#v, want %#v", calls, wantCalls)
 	}
-
-	if _, err := (SudoElevator{}).Run(ctx, nil, "pacman"); !errors.Is(err, ErrInvalidArgument) {
-		t.Errorf("SudoElevator nil runner error = %v, want ErrInvalidArgument", err)
-	}
-	if _, err := (SudoElevator{}).Run(ctx, runner, ""); !errors.Is(err, ErrInvalidArgument) {
-		t.Errorf("SudoElevator empty name error = %v, want ErrInvalidArgument", err)
-	}
 	var nilFunc ElevatorFunc
-	if _, err := nilFunc.Run(ctx, runner, "pacman"); !errors.Is(err, ErrInvalidArgument) {
+	if _, err := nilFunc.Run(ctx, runner, HelperPath); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("nil ElevatorFunc error = %v, want ErrInvalidArgument", err)
 	}
 }
@@ -709,7 +953,7 @@ func TestBackendCommandFailurePropagation(t *testing.T) {
 		if cmdErr.Command != "pacman" || cmdErr.ExitCode != 1 {
 			t.Errorf("CommandError = %+v", cmdErr)
 		}
-		if !reflect.DeepEqual(cmdErr.Args, []string{"-Si", "--", "nope"}) {
+		if !reflect.DeepEqual(cmdErr.Args, []string{"-Si", "--color", "never", "--", "nope"}) {
 			t.Errorf("CommandError.Args = %#v", cmdErr.Args)
 		}
 		if !strings.Contains(cmdErr.Stderr, "target not found") {
@@ -742,7 +986,7 @@ func TestBackendCommandFailurePropagation(t *testing.T) {
 		if !errors.As(err, &cmdErr) || cmdErr.Err != sentinel {
 			t.Errorf("CommandError = %+v", cmdErr)
 		}
-		if !reflect.DeepEqual(cmdErr.Args, []string{"-Q"}) {
+		if !reflect.DeepEqual(cmdErr.Args, []string{"-Q", "--color", "never"}) {
 			t.Errorf("CommandError.Args = %#v", cmdErr.Args)
 		}
 	})
@@ -755,7 +999,7 @@ func TestBackendCommandFailurePropagation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		_, err = b.Install(ctx, []string{"bash"}, TransactionOptions{Yes: true})
+		_, err = b.Install(ctx, []string{"bash"}, TransactionOptions{})
 		if !errors.Is(err, ErrCommandFailed) {
 			t.Fatalf("Install error = %v, want ErrCommandFailed", err)
 		}
@@ -763,11 +1007,30 @@ func TestBackendCommandFailurePropagation(t *testing.T) {
 		if !errors.As(err, &cmdErr) {
 			t.Fatalf("errors.As(*CommandError) = false for %v", err)
 		}
-		if cmdErr.Command != "pacman" || cmdErr.ExitCode != 1 {
+		if cmdErr.Command != HelperPath || cmdErr.ExitCode != 1 {
 			t.Errorf("CommandError = %+v", cmdErr)
 		}
-		if !reflect.DeepEqual(cmdErr.Args, []string{"-S", "--noconfirm", "--", "bash"}) {
+		if !reflect.DeepEqual(cmdErr.Args, []string{"install", "bash"}) {
 			t.Errorf("CommandError.Args = %#v", cmdErr.Args)
+		}
+	})
+
+	t.Run("transaction elevation error", func(t *testing.T) {
+		sentinel := errors.New("elevation cancelled")
+		runner := &fakeRunner{}
+		elevator := &fakeElevator{override: func(context.Context, Runner, string, []string) (Result, error) {
+			return Result{}, sentinel
+		}}
+		b, err := New(runner, elevator)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = b.Upgrade(ctx, TransactionOptions{})
+		if !errors.Is(err, ErrCommandFailed) || !errors.Is(err, sentinel) {
+			t.Fatalf("Upgrade error = %v, want ErrCommandFailed wrapping sentinel", err)
+		}
+		if got := runner.callCount(); got != 0 {
+			t.Errorf("runner calls = %d, want 0 for elevator failure", got)
 		}
 	})
 }
@@ -813,7 +1076,7 @@ func TestBackendConcurrentReadsUseRunnerSafely(t *testing.T) {
 				errs <- err
 				return
 			}
-			want := "-Ss -- " + query + "\n"
+			want := "-Ss --color never -- " + query + "\n"
 			if out != want {
 				errs <- fmt.Errorf("Search(%q) = %q, want %q", query, out, want)
 			}
@@ -829,13 +1092,10 @@ func TestBackendConcurrentReadsUseRunnerSafely(t *testing.T) {
 	}
 }
 
-func TestExecRunnerRejectsBadInputsWithoutExecuting(t *testing.T) {
-	// These guards return before os/exec is invoked; no process is started.
-	var _ = context.Background
-	if _, err := (ExecRunner{}).Run(nil, "pacman"); !errors.Is(err, ErrInvalidArgument) {
-		t.Errorf("ExecRunner nil context error = %v, want ErrInvalidArgument", err)
-	}
-	if _, err := (ExecRunner{}).Run(context.Background(), ""); !errors.Is(err, ErrInvalidArgument) {
-		t.Errorf("ExecRunner empty name error = %v, want ErrInvalidArgument", err)
+func TestWithCLocale(t *testing.T) {
+	got := withCLocale([]string{"PATH=/usr/bin", "LC_ALL=en_US.UTF-8", "LANG=de_DE.UTF-8", "HOME=/home/u"})
+	want := []string{"PATH=/usr/bin", "HOME=/home/u", "LC_ALL=C", "LANG=C"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("withCLocale = %#v, want %#v", got, want)
 	}
 }

@@ -1,9 +1,10 @@
 // Package pacman provides a small, safe backend around the system pacman CLI.
 //
-// All command execution goes through an injectable Runner so the package can be
-// tested without touching the host system or running privileged commands.
-// Transactional operations (install, remove, upgrade) require an Elevator (for
-// example sudo) unless they are dry-runs using pacman's --print mode.
+// Read-only operations and dry-run/print previews run unprivileged through an
+// injectable Runner. Real package mutations never run pacman directly: they are
+// expressed as closed helper actions (install, remove, full-upgrade) passed to
+// an optional Elevator/root boundary. Tests supply fake implementations and
+// never execute pacman, sudo, or a package transaction.
 package pacman
 
 import (
@@ -11,13 +12,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
-const pacmanBinary = "pacman"
+const (
+	pacmanBinary = "pacman"
+
+	// HelperPath is the fixed root-owned, non-setuid v1 helper path. The
+	// unprivileged backend never launches pacman across the privilege boundary;
+	// it passes a closed helper action to the Elevator instead.
+	HelperPath = "/usr/lib/pscku/pscku-helper"
+
+	maxPackageTargets   = 256
+	maxPackageNameLen   = 255
+	maxSearchTerms      = 16
+	maxSearchTermLen    = 256
+	maxTotalOperandSize = 64 * 1024
+)
 
 // Sentinel errors returned (possibly wrapped) by this package.
 var (
@@ -51,8 +67,8 @@ type Runner interface {
 	Run(ctx context.Context, name string, args ...string) (Result, error)
 }
 
-// CommandError describes a failed runner/elevator invocation. It matches both
-// ErrCommandFailed and any underlying error passed to Err.
+// CommandError describes a failed runner or elevator invocation. It matches
+// both ErrCommandFailed and any underlying error passed to Err.
 type CommandError struct {
 	Command  string
 	Args     []string
@@ -99,10 +115,11 @@ func (e *CommandError) Is(target error) bool {
 }
 
 // ExecRunner executes commands directly via os/exec. It is the production
-// runner and is intentionally never used by the package tests.
+// runner and is intentionally never invoked with a real command by tests.
 type ExecRunner struct{}
 
 // Run starts the named command with the provided argument vector (no shell).
+// It pins LC_ALL/LANG to C for stable pacman output parsing.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) (Result, error) {
 	if ctx == nil {
 		return Result{}, fmt.Errorf("%w: nil context", ErrInvalidArgument)
@@ -112,6 +129,7 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) (Result,
 	}
 
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = withCLocale(os.Environ())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -131,9 +149,28 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) (Result,
 	return res, nil
 }
 
-// Elevator executes a command across a privilege boundary (for example via
-// sudo). Implementations must pass arguments as a vector and must not invoke
-// a shell.
+func withCLocale(environ []string) []string {
+	out := make([]string, 0, len(environ)+2)
+	for _, entry := range environ {
+		key := entry
+		if i := strings.IndexByte(entry, '='); i >= 0 {
+			key = entry[:i]
+		}
+		if key == "LC_ALL" || key == "LANG" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "LC_ALL=C", "LANG=C")
+	return out
+}
+
+// Elevator is the root boundary for real package mutations. The backend only
+// calls it with the fixed HelperPath and a validated closed helper request
+// (action followed by operands); it never asks an elevator to run pacman with
+// caller-controlled flags. Implementations launch the fixed system helper via
+// administrator-configured elevation and must not invoke a shell or fall back to
+// direct pacman elevation.
 type Elevator interface {
 	Run(ctx context.Context, runner Runner, name string, args ...string) (Result, error)
 }
@@ -149,45 +186,23 @@ func (f ElevatorFunc) Run(ctx context.Context, runner Runner, name string, args 
 	return f(ctx, runner, name, args...)
 }
 
-// SudoElevator runs commands through sudo. Binary defaults to "sudo" when
-// empty. The "--" terminator prevents command/option confusion.
-type SudoElevator struct {
-	Binary string
-}
-
-// Run executes runner.Run with the sudo binary, a "--" option terminator, the
-// target command, and its arguments.
-func (e SudoElevator) Run(ctx context.Context, runner Runner, name string, args ...string) (Result, error) {
-	if runner == nil {
-		return Result{}, fmt.Errorf("%w: elevator requires a runner", ErrInvalidArgument)
-	}
-	if name == "" {
-		return Result{}, fmt.Errorf("%w: empty command name", ErrInvalidArgument)
-	}
-	binary := e.Binary
-	if binary == "" {
-		binary = "sudo"
-	}
-	sudoArgs := make([]string, 0, len(args)+2)
-	sudoArgs = append(sudoArgs, "--", name)
-	sudoArgs = append(sudoArgs, args...)
-	return runner.Run(ctx, binary, sudoArgs...)
-}
-
-var packageNameRE = regexp.MustCompile(`^[a-z0-9@._+][a-z0-9@._+-]*$`)
+var packageNameRE = regexp.MustCompile(`^[a-z0-9@._+-]+$`)
 
 // ValidatePackageName checks that name is a safe Arch package name: lowercase
-// ASCII letters/digits plus '@', '.', '_', '+', '-', not empty, not starting
-// with '-', no whitespace/control characters, and no path separators.
+// ASCII letters/digits plus '@', '.', '_', '+', '-'; not empty; not starting
+// with '-' or '.'; no whitespace/control characters; and no path separators.
 func ValidatePackageName(name string) error {
 	if name == "" {
 		return fmt.Errorf("%w: empty name", ErrInvalidPackageName)
 	}
+	if len(name) > maxPackageNameLen {
+		return fmt.Errorf("%w: name exceeds %d bytes", ErrInvalidPackageName, maxPackageNameLen)
+	}
 	if strings.HasPrefix(name, "-") {
 		return fmt.Errorf("%w: %q starts with '-'", ErrInvalidPackageName, name)
 	}
-	if name == "." || name == ".." {
-		return fmt.Errorf("%w: %q is not a valid name", ErrInvalidPackageName, name)
+	if strings.HasPrefix(name, ".") {
+		return fmt.Errorf("%w: %q starts with '.'", ErrInvalidPackageName, name)
 	}
 	if strings.ContainsAny(name, `/\`) {
 		return fmt.Errorf("%w: %q contains a path separator", ErrInvalidPackageName, name)
@@ -212,16 +227,25 @@ func validateSearchQuery(query string) error {
 	if query == "" {
 		return fmt.Errorf("%w: empty search query", ErrInvalidArgument)
 	}
+	if len(query) > maxSearchTermLen {
+		return fmt.Errorf("%w: search query exceeds %d bytes", ErrInvalidArgument, maxSearchTermLen)
+	}
+	if !utf8.ValidString(query) {
+		return fmt.Errorf("%w: search query is not valid UTF-8", ErrInvalidArgument)
+	}
 	if strings.HasPrefix(query, "-") {
-		return fmt.Errorf("%w: search query %q starts with '-'", ErrInvalidArgument, query)
+		return fmt.Errorf("%w: search query starts with '-'", ErrInvalidArgument)
+	}
+	if strings.HasPrefix(query, ".") {
+		return fmt.Errorf("%w: search query starts with '.'", ErrInvalidArgument)
 	}
 	if strings.ContainsAny(query, `/\`) {
-		return fmt.Errorf("%w: search query %q contains a path separator", ErrInvalidArgument, query)
+		return fmt.Errorf("%w: search query contains a path separator", ErrInvalidArgument)
 	}
 	if strings.ContainsFunc(query, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r)
 	}) {
-		return fmt.Errorf("%w: search query %q contains whitespace or control characters", ErrInvalidArgument, query)
+		return fmt.Errorf("%w: search query contains whitespace or control characters", ErrInvalidArgument)
 	}
 	return nil
 }
@@ -230,40 +254,73 @@ func validatePackageList(pkgs []string) error {
 	if len(pkgs) == 0 {
 		return fmt.Errorf("%w: at least one package is required", ErrInvalidArgument)
 	}
+	if len(pkgs) > maxPackageTargets {
+		return fmt.Errorf("%w: too many package targets (max %d)", ErrInvalidArgument, maxPackageTargets)
+	}
+	total := 0
 	for _, pkg := range pkgs {
 		if err := ValidatePackageName(pkg); err != nil {
 			return err
+		}
+		total += len(pkg)
+		if total > maxTotalOperandSize {
+			return fmt.Errorf("%w: total package operand size exceeds %d bytes", ErrInvalidArgument, maxTotalOperandSize)
 		}
 	}
 	return nil
 }
 
-// TransactionOptions controls install, remove, and upgrade argument building
-// and execution.
+// escapeSearchTerm escapes POSIX ERE metacharacters so a search term is matched
+// literally by pacman -Ss. User regex/ERE syntax is never exposed.
+func escapeSearchTerm(term string) string {
+	var b strings.Builder
+	b.Grow(len(term) + 8)
+	for i := 0; i < len(term); i++ {
+		switch term[i] {
+		case '\\', '.', '^', '$', '[', ']', '*', '+', '?', '(', ')', '|', '{', '}':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(term[i])
+	}
+	return b.String()
+}
+
+// TransactionOptions controls dry-run/print behavior for install, remove, and
+// upgrade. Real mutations are interactive and preserve pacman prompts; there is
+// deliberately no caller-controlled option that maps to pacman's unattended
+// confirmation flag.
 type TransactionOptions struct {
-	// Yes adds --noconfirm. It is omitted when false.
-	Yes bool
-	// DryRun adds --print and executes without an Elevator.
+	// DryRun uses pacman --print and executes through the unprivileged Runner.
 	DryRun bool
 }
 
-func transactionFlags(opts TransactionOptions) []string {
-	flags := make([]string, 0, 2)
-	if opts.Yes {
-		flags = append(flags, "--noconfirm")
-	}
-	if opts.DryRun {
-		flags = append(flags, "--print")
-	}
-	return flags
+// BuildSearchArgs builds safe arguments for `pacman -Ss` from one literal
+// search term. The term is ERE-escaped so user regex syntax is never
+// interpreted.
+func BuildSearchArgs(query string) ([]string, error) {
+	return BuildSearchTermsArgs([]string{query})
 }
 
-// BuildSearchArgs builds safe arguments for `pacman -Ss`.
-func BuildSearchArgs(query string) ([]string, error) {
-	if err := validateSearchQuery(query); err != nil {
-		return nil, err
+// BuildSearchTermsArgs builds safe arguments for `pacman -Ss` from one to
+// sixteen literal search terms, all of which pacman ANDs together. Each term
+// is validated independently, ERE-escaped, and passed as a separate argv
+// element after `--`.
+func BuildSearchTermsArgs(terms []string) ([]string, error) {
+	if len(terms) == 0 {
+		return nil, fmt.Errorf("%w: at least one search term is required", ErrInvalidArgument)
 	}
-	return []string{"-Ss", "--", query}, nil
+	if len(terms) > maxSearchTerms {
+		return nil, fmt.Errorf("%w: too many search terms (max %d)", ErrInvalidArgument, maxSearchTerms)
+	}
+	args := make([]string, 0, 5+len(terms))
+	args = append(args, "-Ss", "--color", "never", "--")
+	for _, term := range terms {
+		if err := validateSearchQuery(term); err != nil {
+			return nil, err
+		}
+		args = append(args, escapeSearchTerm(term))
+	}
+	return args, nil
 }
 
 // BuildInfoArgs builds safe arguments for `pacman -Si`.
@@ -271,53 +328,122 @@ func BuildInfoArgs(pkg string) ([]string, error) {
 	if err := ValidatePackageName(pkg); err != nil {
 		return nil, err
 	}
-	return []string{"-Si", "--", pkg}, nil
+	return []string{"-Si", "--color", "never", "--", pkg}, nil
 }
 
 // BuildInstalledArgs builds arguments for `pacman -Q`.
 func BuildInstalledArgs() []string {
-	return []string{"-Q"}
+	return []string{"-Q", "--color", "never"}
 }
 
 // BuildUpgradeableArgs builds arguments for `pacman -Qu`.
 func BuildUpgradeableArgs() []string {
-	return []string{"-Qu"}
+	return []string{"-Qu", "--color", "never"}
 }
 
-// BuildInstallArgs builds safe arguments for `pacman -S`. Targets are placed
-// after "--" and every package name is validated.
+// BuildInstallArgs builds safe arguments for `pacman -S`. The canonical
+// interactive form is `pacman -S --needed --color never -- <pkgs>`; DryRun adds
+// `--print`. Every target is validated and placed after `--`.
 func BuildInstallArgs(pkgs []string, opts TransactionOptions) ([]string, error) {
 	if err := validatePackageList(pkgs); err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, 3+len(pkgs))
-	args = append(args, "-S")
-	args = append(args, transactionFlags(opts)...)
+	args := make([]string, 0, 6+len(pkgs))
+	args = append(args, "-S", "--needed", "--color", "never")
+	if opts.DryRun {
+		args = append(args, "--print")
+	}
 	args = append(args, "--")
 	args = append(args, pkgs...)
 	return args, nil
 }
 
-// BuildRemoveArgs builds safe arguments for `pacman -R`.
+// BuildRemoveArgs builds safe arguments for `pacman -R`. The canonical
+// interactive form is `pacman -R --color never -- <pkgs>`; DryRun adds
+// `--print`. Recursive and no-save variants are not part of v1.
 func BuildRemoveArgs(pkgs []string, opts TransactionOptions) ([]string, error) {
 	if err := validatePackageList(pkgs); err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, 3+len(pkgs))
-	args = append(args, "-R")
-	args = append(args, transactionFlags(opts)...)
+	args := make([]string, 0, 5+len(pkgs))
+	args = append(args, "-R", "--color", "never")
+	if opts.DryRun {
+		args = append(args, "--print")
+	}
 	args = append(args, "--")
 	args = append(args, pkgs...)
 	return args, nil
 }
 
-// BuildUpgradeArgs builds safe arguments for a full system upgrade
-// (`pacman -Syu`).
+// BuildUpgradeArgs builds safe arguments for a full system upgrade.
+// The canonical interactive form is `pacman -Syu --color never`. DryRun uses
+// existing cached sync databases without refreshing them (`-Su --print`); it
+// never emits standalone `-Sy` or refresh flags.
 func BuildUpgradeArgs(opts TransactionOptions) ([]string, error) {
-	args := make([]string, 0, 3)
-	args = append(args, "-Syu")
-	args = append(args, transactionFlags(opts)...)
-	return args, nil
+	if opts.DryRun {
+		return []string{"-Su", "--color", "never", "--print"}, nil
+	}
+	return []string{"-Syu", "--color", "never"}, nil
+}
+
+// HelperAction is the closed v1 helper request action set.
+type HelperAction string
+
+const (
+	// HelperActionInstall maps to `pacman -S --needed --color never -- <targets>`.
+	HelperActionInstall HelperAction = "install"
+	// HelperActionRemove maps to `pacman -R --color never -- <names>`.
+	HelperActionRemove HelperAction = "remove"
+	// HelperActionFullUpgrade maps to `pacman -Syu --color never` with no operands.
+	HelperActionFullUpgrade HelperAction = "full-upgrade"
+)
+
+// HelperRequest is a closed, validated request passed across the elevation
+// boundary to the fixed helper. Operands are exact package targets/names, never
+// raw flags, paths, URLs, or override options.
+type HelperRequest struct {
+	Action   HelperAction
+	Operands []string
+}
+
+// BuildHelperRequest validates action and operands against the closed helper
+// grammar and returns a copy owned by the request.
+func BuildHelperRequest(action HelperAction, operands ...string) (HelperRequest, error) {
+	req := HelperRequest{
+		Action:   action,
+		Operands: cloneStrings(operands),
+	}
+	if _, err := req.PacmanArgs(); err != nil {
+		return HelperRequest{}, err
+	}
+	return req, nil
+}
+
+// Args returns the helper command vector: the action followed by its operands.
+func (r HelperRequest) Args() []string {
+	args := make([]string, 0, 1+len(r.Operands))
+	args = append(args, string(r.Action))
+	args = append(args, r.Operands...)
+	return args
+}
+
+// PacmanArgs maps a validated helper request to the fixed canonical pacman
+// invocation used by the root helper. It revalidates the request so a manually
+// constructed value cannot bypass the closed grammar.
+func (r HelperRequest) PacmanArgs() ([]string, error) {
+	switch r.Action {
+	case HelperActionInstall:
+		return BuildInstallArgs(r.Operands, TransactionOptions{})
+	case HelperActionRemove:
+		return BuildRemoveArgs(r.Operands, TransactionOptions{})
+	case HelperActionFullUpgrade:
+		if len(r.Operands) != 0 {
+			return nil, fmt.Errorf("%w: full-upgrade takes no operands", ErrInvalidArgument)
+		}
+		return BuildUpgradeArgs(TransactionOptions{})
+	default:
+		return nil, fmt.Errorf("%w: unknown helper action %q", ErrInvalidArgument, string(r.Action))
+	}
 }
 
 // InstalledPackage is a package reported by `pacman -Q`.
@@ -326,11 +452,14 @@ type InstalledPackage struct {
 	Version string
 }
 
-// UpgradeablePackage is a package reported by `pacman -Qu`.
+// UpgradeablePackage is a package reported by `pacman -Qu`. Ignored reflects
+// pacman's trailing "[ignored]" marker (IgnorePkg or repository lacking Upgrade
+// usage).
 type UpgradeablePackage struct {
 	Name       string
 	OldVersion string
 	NewVersion string
+	Ignored    bool
 }
 
 // ParseInstalledLine parses a single `name version` line.
@@ -352,15 +481,26 @@ func ParseInstalledLine(line string) (InstalledPackage, error) {
 	return InstalledPackage{Name: fields[0], Version: fields[1]}, nil
 }
 
-// ParseUpgradeableLine parses a single `name old -> new` line.
+// ParseUpgradeableLine parses a single `name old -> new` line, accepting
+// pacman's optional trailing `[ignored]` marker.
 func ParseUpgradeableLine(line string) (UpgradeablePackage, error) {
 	line = strings.TrimSpace(line)
 	if strings.ContainsFunc(line, unicode.IsControl) {
 		return UpgradeablePackage{}, fmt.Errorf("%w: control character in line", ErrInvalidOutput)
 	}
 	fields := strings.Fields(line)
-	if len(fields) != 4 || fields[2] != "->" {
+	if len(fields) != 4 && len(fields) != 5 {
 		return UpgradeablePackage{}, fmt.Errorf("%w: expected \"name old -> new\", got %q", ErrInvalidOutput, line)
+	}
+	if fields[2] != "->" {
+		return UpgradeablePackage{}, fmt.Errorf("%w: expected \"name old -> new\", got %q", ErrInvalidOutput, line)
+	}
+	ignored := false
+	if len(fields) == 5 {
+		if fields[4] != "[ignored]" {
+			return UpgradeablePackage{}, fmt.Errorf("%w: unexpected suffix %q", ErrInvalidOutput, fields[4])
+		}
+		ignored = true
 	}
 	if err := ValidatePackageName(fields[0]); err != nil {
 		return UpgradeablePackage{}, fmt.Errorf("%w: %v", ErrInvalidOutput, err)
@@ -372,6 +512,7 @@ func ParseUpgradeableLine(line string) (UpgradeablePackage, error) {
 		Name:       fields[0],
 		OldVersion: fields[1],
 		NewVersion: fields[3],
+		Ignored:    ignored,
 	}, nil
 }
 
@@ -409,7 +550,8 @@ func ParseUpgradeable(output string) ([]UpgradeablePackage, error) {
 	return packages, nil
 }
 
-// Backend is a safe wrapper around the system pacman CLI.
+// Backend is a safe wrapper around the system pacman CLI and the elevation
+// boundary for official repository mutations.
 type Backend struct {
 	runner   Runner
 	elevator Elevator
@@ -425,12 +567,12 @@ func New(runner Runner, elevator Elevator) (*Backend, error) {
 	return &Backend{runner: runner, elevator: elevator}, nil
 }
 
-func cloneArgs(args []string) []string {
-	if args == nil {
+func cloneStrings(in []string) []string {
+	if in == nil {
 		return nil
 	}
-	out := make([]string, len(args))
-	copy(out, args)
+	out := make([]string, len(in))
+	copy(out, in)
 	return out
 }
 
@@ -444,7 +586,7 @@ func wrapCommandResult(res Result, err error, name string, args []string) (Resul
 	}
 	return res, &CommandError{
 		Command:  name,
-		Args:     cloneArgs(args),
+		Args:     cloneStrings(args),
 		ExitCode: res.ExitCode,
 		Stderr:   res.Stderr,
 		Err:      err,
@@ -456,9 +598,20 @@ func (b *Backend) run(ctx context.Context, name string, args ...string) (Result,
 	return wrapCommandResult(res, err, name, args)
 }
 
-// Search runs `pacman -Ss <query>` and returns stdout.
+// Search runs `pacman -Ss --color never -- <query>` with literal matching and
+// returns stdout.
 func (b *Backend) Search(ctx context.Context, query string) (string, error) {
-	args, err := BuildSearchArgs(query)
+	return b.search(ctx, []string{query})
+}
+
+// SearchTerms runs `pacman -Ss --color never -- <term>...` with literal AND
+// matching and returns stdout.
+func (b *Backend) SearchTerms(ctx context.Context, terms []string) (string, error) {
+	return b.search(ctx, terms)
+}
+
+func (b *Backend) search(ctx context.Context, terms []string) (string, error) {
+	args, err := BuildSearchTermsArgs(terms)
 	if err != nil {
 		return "", err
 	}
@@ -469,7 +622,7 @@ func (b *Backend) Search(ctx context.Context, query string) (string, error) {
 	return res.Stdout, nil
 }
 
-// Info runs `pacman -Si <pkg>` and returns stdout.
+// Info runs `pacman -Si --color never -- <pkg>` and returns stdout.
 func (b *Backend) Info(ctx context.Context, pkg string) (string, error) {
 	args, err := BuildInfoArgs(pkg)
 	if err != nil {
@@ -482,7 +635,7 @@ func (b *Backend) Info(ctx context.Context, pkg string) (string, error) {
 	return res.Stdout, nil
 }
 
-// Installed runs `pacman -Q` and parses the installed package list.
+// Installed runs `pacman -Q --color never` and parses the installed list.
 func (b *Backend) Installed(ctx context.Context) ([]InstalledPackage, error) {
 	res, err := b.run(ctx, pacmanBinary, BuildInstalledArgs()...)
 	if err != nil {
@@ -491,7 +644,7 @@ func (b *Backend) Installed(ctx context.Context) ([]InstalledPackage, error) {
 	return ParseInstalled(res.Stdout)
 }
 
-// Upgradeable runs `pacman -Qu` and parses the upgradeable package list.
+// Upgradeable runs `pacman -Qu --color never` and parses the upgradeable list.
 func (b *Backend) Upgradeable(ctx context.Context) ([]UpgradeablePackage, error) {
 	res, err := b.run(ctx, pacmanBinary, BuildUpgradeableArgs()...)
 	if err != nil {
@@ -500,44 +653,69 @@ func (b *Backend) Upgradeable(ctx context.Context) ([]UpgradeablePackage, error)
 	return ParseUpgradeable(res.Stdout)
 }
 
-func (b *Backend) runTransaction(ctx context.Context, opts TransactionOptions, args []string) (Result, error) {
-	if opts.DryRun {
-		return b.run(ctx, pacmanBinary, args...)
-	}
+func (b *Backend) runElevated(ctx context.Context, req HelperRequest) (Result, error) {
 	if b.elevator == nil {
-		return Result{}, fmt.Errorf("%w: %s", ErrElevatorRequired, strings.Join(append([]string{pacmanBinary}, args...), " "))
+		return Result{}, fmt.Errorf("%w: helper action %q", ErrElevatorRequired, req.Action)
 	}
-	res, err := b.elevator.Run(ctx, b.runner, pacmanBinary, args...)
-	return wrapCommandResult(res, err, pacmanBinary, args)
+	helperArgs := req.Args()
+	res, err := b.elevator.Run(ctx, b.runner, HelperPath, helperArgs...)
+	return wrapCommandResult(res, err, HelperPath, helperArgs)
 }
 
-// Install installs the given packages. A non-dry-run call requires an
-// Elevator; a dry-run call uses --print and runs without elevation.
+// Install installs the given official package targets. A real (non-dry-run)
+// call requires an Elevator/root boundary and maps to the closed helper action
+// `install`; a dry-run call uses `pacman -S --needed --color never --print` via
+// the unprivileged Runner and never elevates.
 func (b *Backend) Install(ctx context.Context, pkgs []string, opts TransactionOptions) (Result, error) {
 	args, err := BuildInstallArgs(pkgs, opts)
 	if err != nil {
 		return Result{}, err
 	}
-	return b.runTransaction(ctx, opts, args)
+	if opts.DryRun {
+		return b.run(ctx, pacmanBinary, args...)
+	}
+	req, err := BuildHelperRequest(HelperActionInstall, pkgs...)
+	if err != nil {
+		return Result{}, err
+	}
+	return b.runElevated(ctx, req)
 }
 
-// Remove removes the given packages. A non-dry-run call requires an Elevator;
-// a dry-run call uses --print and runs without elevation.
+// Remove removes exact installed package names. A real (non-dry-run) call
+// requires an Elevator/root boundary and maps to the closed helper action
+// `remove`; a dry-run call uses `pacman -R --color never --print` via the
+// unprivileged Runner and never elevates. Recursive/no-save variants are not
+// part of v1.
 func (b *Backend) Remove(ctx context.Context, pkgs []string, opts TransactionOptions) (Result, error) {
 	args, err := BuildRemoveArgs(pkgs, opts)
 	if err != nil {
 		return Result{}, err
 	}
-	return b.runTransaction(ctx, opts, args)
+	if opts.DryRun {
+		return b.run(ctx, pacmanBinary, args...)
+	}
+	req, err := BuildHelperRequest(HelperActionRemove, pkgs...)
+	if err != nil {
+		return Result{}, err
+	}
+	return b.runElevated(ctx, req)
 }
 
-// Upgrade performs a full system upgrade (`pacman -Syu`). A non-dry-run call
-// requires an Elevator; a dry-run call uses --print and runs without
-// elevation.
+// Upgrade performs a full system upgrade. A real (non-dry-run) call requires an
+// Elevator/root boundary and maps to the closed helper action `full-upgrade`;
+// a dry-run call uses existing cached sync databases without refreshing via
+// `pacman -Su --color never --print` and never elevates.
 func (b *Backend) Upgrade(ctx context.Context, opts TransactionOptions) (Result, error) {
 	args, err := BuildUpgradeArgs(opts)
 	if err != nil {
 		return Result{}, err
 	}
-	return b.runTransaction(ctx, opts, args)
+	if opts.DryRun {
+		return b.run(ctx, pacmanBinary, args...)
+	}
+	req, err := BuildHelperRequest(HelperActionFullUpgrade)
+	if err != nil {
+		return Result{}, err
+	}
+	return b.runElevated(ctx, req)
 }
