@@ -20,8 +20,11 @@ import (
 	hf "pscku/internal/httpsfetch"
 )
 
-// Compile-time compatibility with the baseline external manifest loader.
-var _ external.Fetcher = (*hf.Fetcher)(nil)
+// Compile-time check of the Fetch/FetchTo methods used with v1 manifest payloads.
+var _ interface {
+	Fetch(context.Context, string) ([]byte, error)
+	FetchTo(context.Context, string, io.Writer) (int64, error)
+} = (*hf.Fetcher)(nil)
 
 type fakeResolver struct {
 	mu    sync.Mutex
@@ -188,9 +191,10 @@ func TestFetchValidHTTPS(t *testing.T) {
 	}
 }
 
-func TestFetcherWithExternalLoad(t *testing.T) {
-	const manifest = `{"schema_version":1,"name":"demo","description":"d","packages":[]}`
+func TestFetcherWithManifestV1Payload(t *testing.T) {
+	const manifest = `{"schema":"pscku.manifest.v1","name":"demo","revision":1,"generated_at":"2026-12-20T00:00:00Z","packages":[]}`
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, manifest)
 	}))
@@ -203,12 +207,38 @@ func TestFetcherWithExternalLoad(t *testing.T) {
 		DialContext: rec.DialContext,
 		HTTPClient:  srv.Client(),
 	})
-	m, err := external.Load(context.Background(), "https://example.com/manifest.json", f)
+
+	got, err := f.Fetch(context.Background(), "https://example.com/manifest.json")
 	if err != nil {
-		t.Fatalf("external.Load: %v", err)
+		t.Fatalf("Fetch: %v", err)
 	}
-	if m.Name != "demo" {
-		t.Fatalf("manifest name = %q, want demo", m.Name)
+	if string(got) != manifest {
+		t.Fatalf("Fetch body = %q, want manifest payload", got)
+	}
+	limits := external.Limits{
+		ManifestBytes:   1 << 20,
+		SignatureBytes:  1 << 20,
+		MaxPackages:     100,
+		MaxPackageBytes: 1 << 20,
+	}
+	m, err := external.Parse(got, limits)
+	if err != nil {
+		t.Fatalf("external.Parse(Fetch body): %v", err)
+	}
+	if m.Schema != external.SchemaV1 || m.Name != "demo" || m.Revision != 1 {
+		t.Fatalf("parsed manifest = %+v, want schema=%q name=demo revision=1", m, external.SchemaV1)
+	}
+
+	var streamed bytes.Buffer
+	n, err := f.FetchTo(context.Background(), "https://example.com/manifest.json", &streamed)
+	if err != nil {
+		t.Fatalf("FetchTo: %v", err)
+	}
+	if n != int64(len(manifest)) || streamed.String() != manifest {
+		t.Fatalf("FetchTo wrote %d bytes %q, want %d-byte manifest", n, streamed.String(), len(manifest))
+	}
+	if _, err := external.Parse(streamed.Bytes(), limits); err != nil {
+		t.Fatalf("external.Parse(FetchTo body): %v", err)
 	}
 }
 
