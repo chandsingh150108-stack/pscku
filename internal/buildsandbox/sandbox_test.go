@@ -54,11 +54,23 @@ func newValidFakeHost() *fakeHost {
 	f.files["/sys/fs/cgroup/cgroup.controllers"] = []byte("cpuset cpu io memory pids\n")
 
 	dbDir := RootfsTemplatePath + RootfsPackageDBPath
-	f.dirs[dbDir] = []string{"ALPM_DB_VERSION", "base-devel-1-1", "checktool-2-1", "gcc-15-1"}
-	f.files[dbDir+"/base-devel-1-1/desc"] = []byte("%NAME%\nbase-devel\n\n%VERSION%\n1-1\n")
-	f.files[dbDir+"/checktool-2-1/desc"] = []byte("%NAME%\nchecktool\n\n%VERSION%\n2-1\n")
-	f.files[dbDir+"/gcc-15-1/desc"] = []byte("%NAME%\ngcc\n\n%VERSION%\n15-1\n")
+	f.dirs[dbDir] = []string{
+		"ALPM_DB_VERSION",
+		"base-devel-1-1",
+		"checktool-2-1",
+		"gcc-15-1",
+		"provider-1-1",
+	}
+	f.addPackageDesc(dbDir+"/base-devel-1-1/desc", "%NAME%\nbase-devel\n\n%VERSION%\n1-1\n")
+	f.addPackageDesc(dbDir+"/checktool-2-1/desc", "%NAME%\nchecktool\n\n%VERSION%\n2-1\n")
+	f.addPackageDesc(dbDir+"/gcc-15-1/desc", "%NAME%\ngcc\n\n%VERSION%\n15-1\n")
+	f.addPackageDesc(dbDir+"/provider-1-1/desc", "%NAME%\nprovider\n\n%VERSION%\n1-1\n\n%PROVIDES%\nvirtual-dep\nvirtual-versioned=2.5\n")
 	return f
+}
+
+func (f *fakeHost) addPackageDesc(path, desc string) {
+	f.files[path] = []byte(desc)
+	f.lstat[path] = FileMeta{Mode: 0o644, Size: int64(len(desc))}
 }
 
 func (f *fakeHost) Host() Host {
@@ -808,13 +820,16 @@ func TestPreflightRootfsDependencies(t *testing.T) {
 		}
 	})
 
-	t.Run("missing package db", func(t *testing.T) {
+	t.Run("missing package db fails closed", func(t *testing.T) {
 		f := newValidFakeHost()
 		delete(f.dirs, RootfsTemplatePath+RootfsPackageDBPath)
 		req := validRequest()
 		req.BuildDeps = []string{"gcc"}
 		_, err := Preflight(f.Host(), req)
-		requireTypedError(t, err, ErrDependencyUnmet, "build.failed", "planner.build.dependency_unmet", 1)
+		typed := requireTypedError(t, err, ErrSandboxUnavailable, "sandbox.unavailable", "build.sandbox_unavailable", 3)
+		if typed.Details["reason"] != "rootfs_metadata_invalid" {
+			t.Errorf("Details[reason] = %q, want rootfs_metadata_invalid", typed.Details["reason"])
+		}
 	})
 
 	t.Run("invalid dependency name", func(t *testing.T) {
@@ -1332,4 +1347,254 @@ func hasSeq(args []string, seq ...string) bool {
 		}
 	}
 	return false
+}
+
+func TestPreflightRequirementsAndProvides(t *testing.T) {
+	t.Run("explicit requirements are authoritative", func(t *testing.T) {
+		f := newValidFakeHost()
+		req := validRequest()
+		req.BuildDeps = []string{"missing-legacy-dep"}
+		req.Requirements = []Requirement{
+			{Name: "gcc", Constraint: ">=13", Kind: "build", DeclaringPackage: testPkgbase},
+		}
+		if _, err := Preflight(f.Host(), req); err != nil {
+			t.Fatalf("Preflight() error = %v", err)
+		}
+	})
+
+	t.Run("provides satisfy requirements", func(t *testing.T) {
+		f := newValidFakeHost()
+		req := validRequest()
+		req.Requirements = []Requirement{
+			{Name: "virtual-dep", Kind: "build", DeclaringPackage: testPkgbase},
+			{Name: "virtual-versioned", Constraint: ">=2", Kind: "check", DeclaringPackage: testPkgbase},
+		}
+		if _, err := Preflight(f.Host(), req); err != nil {
+			t.Fatalf("Preflight() error = %v", err)
+		}
+	})
+
+	t.Run("legacy version constraint is enforced", func(t *testing.T) {
+		f := newValidFakeHost()
+		req := validRequest()
+		req.BuildDeps = []string{"gcc>=20"}
+		req.Pkgbase = testPkgbase
+		_, err := Preflight(f.Host(), req)
+		typed := requireTypedError(t, err, ErrDependencyUnmet, "build.failed", "planner.build.dependency_unmet", 1)
+		if len(typed.Unmet) != 1 {
+			t.Fatalf("Unmet = %+v, want one issue", typed.Unmet)
+		}
+		issue := typed.Unmet[0]
+		if issue.Name != "gcc" || issue.Constraint != ">=20" || issue.Kind != "build" || issue.DeclaringPackage != testPkgbase || issue.Reason != "version_unmet" {
+			t.Errorf("Unmet[0] = %+v", issue)
+		}
+		if typed.Details["dependency"] != "gcc" || typed.Details["dependency_kind"] != "build" || typed.Details["pkgbase"] != testPkgbase {
+			t.Errorf("legacy details = %+v", typed.Details)
+		}
+	})
+
+	t.Run("unversioned provide cannot satisfy versioned dependency", func(t *testing.T) {
+		f := newValidFakeHost()
+		req := validRequest()
+		req.Requirements = []Requirement{
+			{Name: "virtual-dep", Constraint: ">=1", Kind: "build", DeclaringPackage: testPkgbase},
+		}
+		_, err := Preflight(f.Host(), req)
+		typed := requireTypedError(t, err, ErrDependencyUnmet, "build.failed", "planner.build.dependency_unmet", 1)
+		if len(typed.Unmet) != 1 || typed.Unmet[0].Reason != "version_unmet" {
+			t.Fatalf("Unmet = %+v, want version_unmet", typed.Unmet)
+		}
+	})
+
+	t.Run("invalid constraint reports invalid_version", func(t *testing.T) {
+		f := newValidFakeHost()
+		req := validRequest()
+		req.Requirements = []Requirement{
+			{Name: "gcc", Constraint: ">>1", Kind: "build", DeclaringPackage: testPkgbase},
+		}
+		_, err := Preflight(f.Host(), req)
+		typed := requireTypedError(t, err, ErrDependencyUnmet, "build.failed", "planner.build.dependency_unmet", 1)
+		if len(typed.Unmet) != 1 || typed.Unmet[0].Reason != "invalid_version" {
+			t.Fatalf("Unmet = %+v, want invalid_version", typed.Unmet)
+		}
+	})
+
+	t.Run("multiple unmet with declaring packages", func(t *testing.T) {
+		f := newValidFakeHost()
+		req := validRequest()
+		req.Pkgbase = testPkgbase
+		req.Requirements = []Requirement{
+			{Name: "gcc", Constraint: ">=20", Kind: "build", DeclaringPackage: testPkgbase},
+			{Name: "missing-check", Kind: "check", DeclaringPackage: testPkgbase},
+			{Name: "bare-versioned", Kind: "build", DeclaringPackage: testPkgbase},
+		}
+		_, err := Preflight(f.Host(), req)
+		typed := requireTypedError(t, err, ErrDependencyUnmet, "build.failed", "planner.build.dependency_unmet", 1)
+		if len(typed.Unmet) != 3 {
+			t.Fatalf("Unmet len = %d, want 3: %+v", len(typed.Unmet), typed.Unmet)
+		}
+		if typed.Unmet[0].Name != "bare-versioned" || typed.Unmet[1].Name != "gcc" || typed.Unmet[2].Name != "missing-check" {
+			t.Errorf("Unmet order = %+v", typed.Unmet)
+		}
+		if !strings.Contains(typed.Message, "3 unmet") || !strings.Contains(typed.Message, "2 build") || !strings.Contains(typed.Message, "1 check") {
+			t.Errorf("Message missing counts: %q", typed.Message)
+		}
+		if typed.Details["dependency"] != "bare-versioned" || typed.Details["dependency_kind"] != "build" || typed.Details["pkgbase"] != testPkgbase {
+			t.Errorf("Details = %+v", typed.Details)
+		}
+		issues := DependencyIssues(err)
+		if !reflect.DeepEqual(issues, typed.Unmet) {
+			t.Errorf("DependencyIssues() = %+v, want %+v", issues, typed.Unmet)
+		}
+	})
+}
+
+func TestPreflightMalformedRootfsMetadataFailsClosed(t *testing.T) {
+	dbDir := RootfsTemplatePath + RootfsPackageDBPath
+	cases := []struct {
+		name   string
+		mutate func(*fakeHost)
+	}{
+		{
+			name: "missing version",
+			mutate: func(f *fakeHost) {
+				f.addPackageDesc(dbDir+"/gcc-15-1/desc", "%NAME%\ngcc\n")
+			},
+		},
+		{
+			name: "missing name",
+			mutate: func(f *fakeHost) {
+				f.addPackageDesc(dbDir+"/gcc-15-1/desc", "%VERSION%\n15-1\n")
+			},
+		},
+		{
+			name: "invalid name",
+			mutate: func(f *fakeHost) {
+				f.addPackageDesc(dbDir+"/gcc-15-1/desc", "%NAME%\n../evil\n\n%VERSION%\n15-1\n")
+			},
+		},
+		{
+			name: "malformed provides",
+			mutate: func(f *fakeHost) {
+				f.addPackageDesc(dbDir+"/gcc-15-1/desc", "%NAME%\ngcc\n\n%VERSION%\n15-1\n\n%PROVIDES%\nbad name\n")
+			},
+		},
+		{
+			name: "desc symlink",
+			mutate: func(f *fakeHost) {
+				f.lstat[dbDir+"/gcc-15-1/desc"] = FileMeta{IsSymlink: true, Mode: fs.ModeSymlink | 0o644, Size: 10}
+			},
+		},
+		{
+			name: "desc directory",
+			mutate: func(f *fakeHost) {
+				f.lstat[dbDir+"/gcc-15-1/desc"] = FileMeta{IsDir: true, Mode: fs.ModeDir | 0o755}
+			},
+		},
+		{
+			name: "desc lstat oversized",
+			mutate: func(f *fakeHost) {
+				f.lstat[dbDir+"/gcc-15-1/desc"] = FileMeta{Mode: 0o644, Size: maxRootfsDescBytes + 1}
+			},
+		},
+		{
+			name: "desc read oversized",
+			mutate: func(f *fakeHost) {
+				f.files[dbDir+"/gcc-15-1/desc"] = []byte(strings.Repeat("a", maxRootfsDescBytes+1))
+				f.lstat[dbDir+"/gcc-15-1/desc"] = FileMeta{Mode: 0o644, Size: 10}
+			},
+		},
+		{
+			name: "unsafe entry",
+			mutate: func(f *fakeHost) {
+				f.dirs[dbDir] = append(f.dirs[dbDir], "../escape")
+			},
+		},
+		{
+			name: "too many entries",
+			mutate: func(f *fakeHost) {
+				f.dirs[dbDir] = make([]string, maxRootfsPackageEntries+1)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newValidFakeHost()
+			req := validRequest()
+			req.BuildDeps = []string{"gcc"}
+			tc.mutate(f)
+			_, err := Preflight(f.Host(), req)
+			typed := requireTypedError(t, err, ErrSandboxUnavailable, "sandbox.unavailable", "build.sandbox_unavailable", 3)
+			if typed.Details["reason"] != "rootfs_metadata_invalid" {
+				t.Errorf("Details[reason] = %q, want rootfs_metadata_invalid", typed.Details["reason"])
+			}
+		})
+	}
+}
+
+func TestPrepareInvocationNoPreflightOrApproval(t *testing.T) {
+	res := PreflightResult{
+		Backend:        BackendBwrap,
+		RootfsTemplate: RootfsTemplatePath,
+		Capabilities:   allCaps(),
+	}
+	req := validRequest()
+	req.MakepkgOptions = MakepkgOptions{NoCheck: true}
+	req.AllowNetwork = true
+	called := false
+	req.NetworkApprover = NetworkApproverFunc(func(context.Context, NetworkApprovalRequest) (bool, error) {
+		called = true
+		return true, nil
+	})
+
+	inv, err := PrepareInvocation(res, req, true)
+	if err != nil {
+		t.Fatalf("PrepareInvocation() error = %v", err)
+	}
+	if called {
+		t.Errorf("PrepareInvocation called NetworkApprover")
+	}
+	if !inv.NetworkEnabled {
+		t.Errorf("NetworkEnabled = false, want true")
+	}
+	if hasArg(inv.Args, "--unshare-net") {
+		t.Errorf("network-approved invocation still contains --unshare-net")
+	}
+	wantArgs, err := SandboxArgs(testWorkDir, testOutDir, true, MakepkgOptions{NoCheck: true})
+	if err != nil {
+		t.Fatalf("SandboxArgs() error = %v", err)
+	}
+	if !reflect.DeepEqual(inv.Args, wantArgs) {
+		t.Errorf("Args mismatch:\n got %#v\nwant %#v", inv.Args, wantArgs)
+	}
+	if !reflect.DeepEqual(inv.Env, BuildEnv()) {
+		t.Errorf("Env = %#v, want BuildEnv()", inv.Env)
+	}
+	if inv.Binary != BwrapPath || inv.Dir != "/" || inv.SeccompFD != SeccompFD || inv.Backend != BackendBwrap || inv.RootfsTemplate != RootfsTemplatePath {
+		t.Errorf("unexpected invocation metadata: %+v", inv)
+	}
+
+	req.AllowNetwork = false
+	inv, err = PrepareInvocation(res, req, false)
+	if err != nil {
+		t.Fatalf("PrepareInvocation(default network) error = %v", err)
+	}
+	if called {
+		t.Errorf("PrepareInvocation called NetworkApprover without approval flag")
+	}
+	if inv.NetworkEnabled || !hasArg(inv.Args, "--unshare-net") {
+		t.Errorf("default invocation must keep network disabled")
+	}
+
+	t.Run("config gates still validated", func(t *testing.T) {
+		bad := validRequest()
+		bad.Config.Network = true
+		_, err := PrepareInvocation(res, bad, true)
+		requireTypedError(t, err, ErrPolicyRefused, "policy.refused", "policy.refused", 5)
+
+		bad = validRequest()
+		bad.Config = Config{Backend: BackendPodman}
+		_, err = PrepareInvocation(res, bad, false)
+		requireTypedError(t, err, ErrSandboxUnavailable, "sandbox.unavailable", "build.sandbox_unavailable", 3)
+	})
 }

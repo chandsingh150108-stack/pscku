@@ -121,6 +121,7 @@ type Error struct {
 	Diagnostic string
 	Message    string
 	Details    map[string]string
+	Unmet      []UnmetDependency
 	Err        error
 }
 
@@ -679,6 +680,7 @@ type Request struct {
 	OutputDir      string
 	BuildDeps      []string
 	CheckDeps      []string
+	Requirements   []Requirement
 	MakepkgOptions MakepkgOptions
 
 	// Capabilities, when non-nil, overrides metadata probing (used for
@@ -731,7 +733,7 @@ func Preflight(h Host, req Request) (PreflightResult, error) {
 	if err := checkRootfsTemplate(h); err != nil {
 		return res, err
 	}
-	if err := checkRootfsDependencies(h, req.BuildDeps, req.CheckDeps, req.Pkgbase); err != nil {
+	if err := checkRootfsDependencies(h, req); err != nil {
 		return res, err
 	}
 
@@ -800,19 +802,38 @@ func Prepare(ctx context.Context, h Host, req Request) (Invocation, error) {
 		networkEnabled = true
 	}
 
-	args, err := SandboxArgs(req.WorkspaceDir, req.OutputDir, networkEnabled, req.MakepkgOptions)
+	return PrepareInvocation(res, req, networkEnabled)
+}
+
+// PrepareInvocation constructs the fixed sandbox invocation from an already
+// successful PreflightResult and an already-decided networkApproved flag. It
+// re-validates the config gates with CheckConfig and never re-runs Preflight
+// host probing or prompts NetworkApprover.
+func PrepareInvocation(res PreflightResult, req Request, networkApproved bool) (Invocation, error) {
+	if err := CheckConfig(req.Config); err != nil {
+		return Invocation{}, err
+	}
+	args, err := SandboxArgs(req.WorkspaceDir, req.OutputDir, networkApproved, req.MakepkgOptions)
 	if err != nil {
 		return Invocation{}, err
+	}
+	backend := res.Backend
+	if backend == "" {
+		backend = req.Config.Backend
+	}
+	rootfs := res.RootfsTemplate
+	if rootfs == "" {
+		rootfs = RootfsTemplatePath
 	}
 	return Invocation{
 		Binary:         BwrapPath,
 		Args:           args,
 		Env:            BuildEnv(),
 		Dir:            "/",
-		Backend:        res.Backend,
-		NetworkEnabled: networkEnabled,
+		Backend:        backend,
+		NetworkEnabled: networkApproved,
 		SeccompFD:      SeccompFD,
-		RootfsTemplate: res.RootfsTemplate,
+		RootfsTemplate: rootfs,
 		WorkspaceDir:   req.WorkspaceDir,
 		OutputDir:      req.OutputDir,
 		Capabilities:   res.Capabilities,
@@ -930,73 +951,98 @@ func checkRootfsTemplate(h Host) error {
 	return nil
 }
 
-type dependencyReq struct {
-	name string
-	kind string
-}
+const (
+	maxRootfsPackageEntries = 10000
+	maxRootfsDescBytes      = 64 << 10
+)
 
-func checkRootfsDependencies(h Host, buildDeps, checkDeps []string, pkgbase string) error {
-	deps, err := collectDependencies(buildDeps, checkDeps)
+func checkRootfsDependencies(h Host, req Request) error {
+	reqs, err := requestRequirements(req)
 	if err != nil {
 		return err
 	}
-	if len(deps) == 0 {
+	if len(reqs) == 0 {
 		return nil
 	}
 	installed, err := readRootfsPackages(h)
 	if err != nil {
-		return dependencyUnmetError(deps[0].name, deps[0].kind, pkgbase, err)
+		return invalidRootfsMetadataError(err)
 	}
-	for _, dep := range deps {
-		if !installed[dep.name] {
-			return dependencyUnmetError(dep.name, dep.kind, pkgbase, nil)
-		}
+	unmet := FindUnmetDependencies(installed, reqs)
+	if len(unmet) > 0 {
+		return dependencyUnmetListError(unmet, req.Pkgbase)
 	}
 	return nil
 }
 
-func collectDependencies(buildDeps, checkDeps []string) ([]dependencyReq, error) {
-	seen := make(map[string]bool)
-	var deps []dependencyReq
-	add := func(list []string, kind string) error {
-		for _, raw := range list {
-			dep := strings.TrimSpace(raw)
-			if dep == "" {
-				return dependencyUnmetError("", kind, "", errors.New("empty dependency name"))
+// requestRequirements returns the authoritative Requirements when present, or
+// converts the legacy BuildDeps/CheckDeps lists into Requirements.
+func requestRequirements(req Request) ([]Requirement, error) {
+	if len(req.Requirements) > 0 {
+		out := make([]Requirement, 0, len(req.Requirements))
+		seen := make(map[string]bool)
+		for _, r := range req.Requirements {
+			if r.Kind != DependencyKindBuild && r.Kind != DependencyKindCheck {
+				return nil, dependencyUnmetError(r.Name, r.Kind, req.Pkgbase, errors.New("invalid dependency kind"))
 			}
-			name := dep
-			if i := strings.IndexAny(dep, "<>="); i >= 0 {
-				name = strings.TrimSpace(dep[:i])
+			if !validDependencyName(r.Name) {
+				return nil, dependencyUnmetError(r.Name, r.Kind, req.Pkgbase, errors.New("invalid dependency name"))
 			}
-			if !validDependencyName(name) {
-				return dependencyUnmetError(name, kind, "", errors.New("invalid dependency name"))
-			}
-			key := kind + "\x00" + name
+			key := strings.Join([]string{r.Kind, r.DeclaringPackage, r.Name, r.Constraint}, "\x00")
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			deps = append(deps, dependencyReq{name: name, kind: kind})
+			out = append(out, r)
+		}
+		return out, nil
+	}
+
+	var out []Requirement
+	seen := make(map[string]bool)
+	add := func(list []string, kind string) error {
+		for _, raw := range list {
+			dep := strings.TrimSpace(raw)
+			if dep == "" {
+				return dependencyUnmetError("", kind, req.Pkgbase, errors.New("empty dependency name"))
+			}
+			name := dep
+			constraint := ""
+			if i := strings.IndexAny(dep, "<>="); i >= 0 {
+				name = strings.TrimSpace(dep[:i])
+				constraint = strings.TrimSpace(dep[i:])
+			}
+			if !validDependencyName(name) {
+				return dependencyUnmetError(name, kind, req.Pkgbase, errors.New("invalid dependency name"))
+			}
+			key := strings.Join([]string{kind, req.Pkgbase, name, constraint}, "\x00")
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, Requirement{
+				Name:             name,
+				Constraint:       constraint,
+				Kind:             kind,
+				DeclaringPackage: req.Pkgbase,
+			})
 		}
 		return nil
 	}
-	if err := add(buildDeps, "build"); err != nil {
+	if err := add(req.BuildDeps, DependencyKindBuild); err != nil {
 		return nil, err
 	}
-	if err := add(checkDeps, "check"); err != nil {
+	if err := add(req.CheckDeps, DependencyKindCheck); err != nil {
 		return nil, err
 	}
-	sort.Slice(deps, func(i, j int) bool {
-		if deps[i].name != deps[j].name {
-			return deps[i].name < deps[j].name
-		}
-		return deps[i].kind < deps[j].kind
-	})
-	return deps, nil
+	return out, nil
 }
 
-func readRootfsPackages(h Host) (map[string]bool, error) {
-	if h.ReadDir == nil || h.ReadFile == nil {
+// readRootfsPackages reads and validates the fixed rootfs local package
+// database. The scan is bounded by entry count and desc file size, and every
+// desc file must be a regular non-symlink file within bounds.
+func readRootfsPackages(h Host) ([]InstalledPackage, error) {
+	if h.ReadDir == nil || h.ReadFile == nil || h.Lstat == nil {
 		return nil, errors.New("rootfs package metadata probe is unavailable")
 	}
 	dbDir := RootfsTemplatePath + RootfsPackageDBPath
@@ -1004,37 +1050,184 @@ func readRootfsPackages(h Host) (map[string]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read rootfs package database: %w", err)
 	}
-	installed := make(map[string]bool, len(entries))
-	for _, entry := range entries {
-		if entry == "" || entry == "." || entry == ".." || entry == "ALPM_DB_VERSION" {
+	if len(entries) > maxRootfsPackageEntries {
+		return nil, fmt.Errorf("rootfs package database exceeds %d entries", maxRootfsPackageEntries)
+	}
+	names := append([]string(nil), entries...)
+	sort.Strings(names)
+	installed := make([]InstalledPackage, 0, len(names))
+	for _, entry := range names {
+		if entry == "ALPM_DB_VERSION" {
 			continue
 		}
-		if strings.ContainsAny(entry, "/\\") || hasControlChar(entry) {
-			continue
+		if !safeRootfsDBEntry(entry) {
+			return nil, errors.New("unsafe rootfs package database entry")
 		}
-		desc, err := h.ReadFile(dbDir + "/" + entry + "/desc")
+		descPath := dbDir + "/" + entry + "/desc"
+		if !pathWithin(descPath, dbDir) {
+			return nil, errors.New("rootfs package metadata path escapes database directory")
+		}
+		meta, err := h.Lstat(descPath)
+		if err != nil {
+			return nil, fmt.Errorf("stat rootfs package metadata: %w", err)
+		}
+		if meta.IsSymlink || meta.IsDir || meta.Mode&fs.ModeType != 0 {
+			return nil, errors.New("rootfs package metadata is not a regular file")
+		}
+		if meta.Size < 0 || meta.Size > maxRootfsDescBytes {
+			return nil, fmt.Errorf("rootfs package metadata size %d is out of bounds", meta.Size)
+		}
+		desc, err := h.ReadFile(descPath)
 		if err != nil {
 			return nil, fmt.Errorf("read rootfs package metadata: %w", err)
 		}
-		if name, ok := parsePackageDescName(desc); ok && validDependencyName(name) {
-			installed[name] = true
+		if len(desc) > maxRootfsDescBytes {
+			return nil, fmt.Errorf("rootfs package metadata exceeds %d bytes", maxRootfsDescBytes)
 		}
+		pkg, err := parsePackageDesc(desc)
+		if err != nil {
+			return nil, fmt.Errorf("parse rootfs package metadata: %w", err)
+		}
+		installed = append(installed, pkg)
 	}
 	return installed, nil
 }
 
-func parsePackageDescName(desc []byte) (string, bool) {
-	lines := strings.Split(string(desc), "\n")
-	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))
-		if line == "%NAME%" && i+1 < len(lines) {
-			name := strings.TrimSpace(strings.TrimSuffix(lines[i+1], "\r"))
-			if name != "" {
-				return name, true
+func safeRootfsDBEntry(entry string) bool {
+	if entry == "" || entry == "." || entry == ".." {
+		return false
+	}
+	if !utf8.ValidString(entry) || hasControlChar(entry) {
+		return false
+	}
+	if strings.ContainsAny(entry, "/\\") || strings.Contains(entry, "..") {
+		return false
+	}
+	return true
+}
+
+func parsePackageDesc(desc []byte) (InstalledPackage, error) {
+	if len(desc) == 0 {
+		return InstalledPackage{}, errors.New("empty package metadata")
+	}
+	if !utf8.Valid(desc) || bytes.IndexByte(desc, 0) >= 0 {
+		return InstalledPackage{}, errors.New("package metadata is not valid text")
+	}
+	sections := make(map[string][]string)
+	current := ""
+	for _, raw := range strings.Split(string(desc), "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			current = ""
+			continue
+		}
+		if hasControlChar(trimmed) {
+			return InstalledPackage{}, errors.New("package metadata contains control characters")
+		}
+		if isDescSectionHeader(trimmed) {
+			current = trimmed
+			continue
+		}
+		if current == "" {
+			return InstalledPackage{}, errors.New("package metadata has a value outside a section")
+		}
+		sections[current] = append(sections[current], trimmed)
+	}
+	names := sections["%NAME%"]
+	if len(names) != 1 || !validDependencyName(names[0]) {
+		return InstalledPackage{}, errors.New("package metadata is missing a valid %NAME%")
+	}
+	versions := sections["%VERSION%"]
+	if len(versions) != 1 || versions[0] == "" {
+		return InstalledPackage{}, errors.New("package metadata is missing a valid %VERSION%")
+	}
+	var provides []Provide
+	for _, entry := range sections["%PROVIDES%"] {
+		name := entry
+		ver := ""
+		if eq := strings.IndexByte(entry, '='); eq >= 0 {
+			name = strings.TrimSpace(entry[:eq])
+			ver = strings.TrimSpace(entry[eq+1:])
+			if ver == "" || strings.Contains(entry[eq+1:], "=") {
+				return InstalledPackage{}, errors.New("package metadata has a malformed %PROVIDES% entry")
 			}
 		}
+		if !validDependencyName(name) {
+			return InstalledPackage{}, errors.New("package metadata has an invalid %PROVIDES% name")
+		}
+		provides = append(provides, Provide{Name: name, Version: ver})
 	}
-	return "", false
+	return InstalledPackage{
+		Name:     names[0],
+		Version:  versions[0],
+		Provides: provides,
+	}, nil
+}
+
+func isDescSectionHeader(line string) bool {
+	if len(line) < 3 || line[0] != '%' || line[len(line)-1] != '%' {
+		return false
+	}
+	for i := 1; i < len(line)-1; i++ {
+		c := line[i]
+		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func invalidRootfsMetadataError(err error) error {
+	e := sandboxUnavailableError("fixed rootfs package metadata is invalid", err)
+	if typed, ok := e.(*Error); ok {
+		typed.Details = map[string]string{"reason": "rootfs_metadata_invalid"}
+	}
+	return e
+}
+
+func dependencyUnmetListError(unmet []UnmetDependency, pkgbase string) error {
+	first := unmet[0]
+	details := map[string]string{}
+	if first.Name != "" {
+		details["dependency"] = sanitizeText(first.Name, maxErrorCauseBytes)
+	}
+	if first.Kind != "" {
+		details["dependency_kind"] = first.Kind
+	}
+	pb := pkgbase
+	if pb == "" {
+		pb = first.DeclaringPackage
+	}
+	if pb != "" {
+		details["pkgbase"] = sanitizeText(pb, maxErrorCauseBytes)
+	}
+
+	buildCount, checkCount := 0, 0
+	for _, u := range unmet {
+		switch u.Kind {
+		case DependencyKindBuild:
+			buildCount++
+		case DependencyKindCheck:
+			checkCount++
+		}
+	}
+	msg := fmt.Sprintf("build/check dependency unmet in fixed rootfs: %d unmet (%d build, %d check)", len(unmet), buildCount, checkCount)
+	if first.Name != "" {
+		msg += "; first: " + sanitizeText(first.Name, maxErrorCauseBytes)
+	}
+	if first.Kind != "" {
+		msg += " (" + first.Kind + ")"
+	}
+	return &Error{
+		Kind:       ErrDependencyUnmet,
+		Code:       "build.failed",
+		Diagnostic: "planner.build.dependency_unmet",
+		Message:    msg,
+		Details:    details,
+		Unmet:      append([]UnmetDependency(nil), unmet...),
+	}
 }
 
 func validDependencyName(name string) bool {
