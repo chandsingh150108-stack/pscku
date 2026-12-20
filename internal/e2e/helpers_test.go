@@ -398,6 +398,20 @@ func fileMode600(t *testing.T, path, content string) {
 	}
 }
 
+func writeUserConfig(t *testing.T, e *testEnv, body string) {
+	t.Helper()
+	dir := filepath.Join(e.root, "config", "pscku")
+	mkdirPrivate(t, dir)
+	fileMode600(t, filepath.Join(dir, "config.json"), body)
+}
+
+func writeRawRegistry(t *testing.T, e *testEnv, body string) {
+	t.Helper()
+	dir := filepath.Join(e.root, "config", "pscku")
+	mkdirPrivate(t, dir)
+	fileMode600(t, filepath.Join(dir, "sources.json"), body)
+}
+
 func decodeEnvelope(t *testing.T, stdout string) map[string]any {
 	t.Helper()
 	if stdout == "" {

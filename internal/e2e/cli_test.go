@@ -1027,37 +1027,54 @@ func TestAURMetadataAndFailClosedGates(t *testing.T) {
 		t.Fatalf("offline AUR query invoked client")
 	}
 
-	// Review/build/install fail closed without client, runner, elevation, or GPG calls.
+	// Non-TTY review, offline build, and install fail closed without client,
+	// runner, elevation, or GPG calls and without filesystem side effects.
 	e.resetCalls()
 	gpgBefore := e.gpg.callCount()
-	for _, tc := range []struct {
-		cmd  string
-		code string
-	}{
-		{"review", "review.required"},
-		{"build", "policy.refused"},
-		{"install", "policy.verified_staging_unavailable"},
-	} {
-		code, out, errOut = e.run("--json", "aur", tc.cmd, "foo")
-		_, details = requireErrorEnvelope(t, code, out, errOut, 5, tc.code, "aur."+tc.cmd)
-		if tc.cmd == "install" {
-			if details["pkgbase"] != "foo" || details["hint"] == nil {
-				t.Fatalf("aur install details = %v", details)
-			}
-		} else if details["implemented"] != false {
-			t.Fatalf("aur %s details = %v", tc.cmd, details)
-		}
+	beforeTree := snapshotTree(t, e.root)
+
+	code, out, errOut = e.run("--json", "aur", "review", "foo")
+	_, details = requireErrorEnvelope(t, code, out, errOut, 5, "review.required", "aur.review")
+	if len(details) != 3 || details["operation"] != "aur.review" ||
+		details["pkgbase"] != "foo" || details["reason"] != "interactive_review_required" {
+		t.Fatalf("aur review details = %v", details)
+	}
+	if _, legacy := details["implemented"]; legacy {
+		t.Fatalf("aur review must not report legacy implemented detail: %v", details)
+	}
+
+	code, out, errOut = e.run("--json", "--offline", "aur", "build", "foo")
+	_, details = requireErrorEnvelope(t, code, out, errOut, 3, "source.unavailable", "aur.build")
+	if len(details) != 3 || details["operation"] != "aur.build" ||
+		details["pkgbase"] != "foo" || details["offline"] != true {
+		t.Fatalf("aur build offline details = %v", details)
+	}
+
+	code, out, errOut = e.run("--json", "aur", "install", "foo")
+	_, details = requireErrorEnvelope(t, code, out, errOut, 5, "policy.verified_staging_unavailable", "aur.install")
+	if len(details) != 2 || details["pkgbase"] != "foo" {
+		t.Fatalf("aur install details = %v", details)
+	}
+	hint, _ := details["hint"].(string)
+	if !strings.Contains(hint, "no local package path is passed to root") {
+		t.Fatalf("aur install details hint = %q", hint)
+	}
+	if !strings.Contains(errOut, "no local package path is passed to root") {
+		t.Fatalf("aur install stderr missing fail-closed hint: %q", errOut)
 	}
 	if e.runner.callCount() != 0 || e.elev.callCount() != 0 || e.gpg.callCount() != gpgBefore ||
 		e.aur.searchCallCount() != 0 || e.aur.infoCallCount() != 0 {
 		t.Fatalf("fail-closed AUR command invoked external boundary")
 	}
+	if after := snapshotTree(t, e.root); !equalStrings(beforeTree, after) {
+		t.Fatalf("fail-closed AUR command modified filesystem:\nbefore=%v\nafter=%v", beforeTree, after)
+	}
 
 	// Invalid pkgbase is a usage error before any gate work.
 	code, out, errOut = e.run("--json", "aur", "review", "bad/name")
 	requireErrorEnvelope(t, code, out, errOut, 2, "usage.invalid_target", "aur.review")
-	code, out, errOut = e.run("aur", "build", "foo")
-	requireHumanError(t, code, out, errOut, 5, "policy.refused")
+	code, out, errOut = e.run("--offline", "aur", "build", "foo")
+	requireHumanError(t, code, out, errOut, 3, "source.unavailable")
 	assertNoSecretLeak(t, out, errOut)
 }
 
@@ -1243,31 +1260,40 @@ func TestOutputSeparationAndSecretHygiene(t *testing.T) {
 	requireErrorEnvelope(t, code, out, errOut, 1, "upstream.failed", "aur.search")
 	assertNoSecretLeak(t, out, errOut)
 
-	// Warnings are machine data in the JSON envelope and human diagnostics on stderr.
+	// Warnings are machine data in the JSON envelope and human diagnostics on
+	// stderr. An absent external registry contributes no warning in auto mode.
 	e.resetCalls()
 	e.runner.fn = func(ctx context.Context, name string, args ...string) (pacman.Result, error) {
 		return pacman.Result{Stdout: "core/app 1.0-1\n    Fast app\n"}, nil
 	}
-	e.aur.searchFn = nil
-	code, out, errOut = e.run("--json", "search", "app")
-	env, _ := requireSuccessEnvelope(t, code, out, errOut, "search")
-	warnings := env["warnings"].([]any)
-	if len(warnings) == 0 || warnings[0].(map[string]any)["code"] != "source.unavailable" {
-		t.Fatalf("auto search warnings = %v", warnings)
+	e.aur.searchFn = func(ctx context.Context, query string) ([]aur.Package, error) {
+		return nil, errors.New("upstream boom token=" + rawSecretToken + " " + secretEnvName + "=" + secretEnvValue)
 	}
-	if !strings.Contains(errOut, "source.unavailable") {
+	code, out, errOut = e.run("--json", "search", "app")
+	env, data := requireSuccessEnvelope(t, code, out, errOut, "search")
+	warnings := env["warnings"].([]any)
+	if len(warnings) != 1 || warnings[0].(map[string]any)["code"] != "upstream.failed" {
+		t.Fatalf("auto search warnings = %v, want upstream.failed", warnings)
+	}
+	if !strings.Contains(errOut, "upstream.failed") {
 		t.Fatalf("human warning missing from stderr: %q", errOut)
 	}
+	for _, raw := range data["freshness"].([]any) {
+		if raw.(map[string]any)["source"].(map[string]any)["kind"] == "external" {
+			t.Fatalf("empty external registry reported external freshness: %v", raw)
+		}
+	}
+	assertNoSecretLeak(t, out, errOut)
 
 	// Human warning text stays on stderr while only requested data is on stdout.
 	code, out, errOut = e.run("search", "app")
 	if code != 0 {
 		t.Fatalf("human auto search exit=%d stderr=%q", code, errOut)
 	}
-	if !strings.Contains(out, "app") || strings.Contains(out, "source.unavailable") {
+	if !strings.Contains(out, "app") || strings.Contains(out, "upstream.failed") || strings.Contains(out, "source.unavailable") {
 		t.Fatalf("human stdout contaminated by warning: %q", out)
 	}
-	if !strings.Contains(errOut, "source.unavailable") {
+	if !strings.Contains(errOut, "upstream.failed") {
 		t.Fatalf("human warning missing from stderr: %q", errOut)
 	}
 	assertNoSecretLeak(t, out, errOut)
@@ -1436,21 +1462,45 @@ func TestBinaryMutationRefusalsAndFailClosedSurfaces(t *testing.T) {
 		})
 	}
 
-	// AUR fail-closed and offline metadata refusals never touch network/git/GPG.
+	// AUR offline metadata and refusal gates never touch network/git/GPG.
+	// aur build must stay offline here so a regression can never reach the
+	// live AUR/git boundaries from the built-binary test.
 	code, out, errOut := b.run("--json", "--offline", "aur", "search", "foo")
 	requireErrorEnvelope(t, code, out, errOut, 3, "offline.metadata_unavailable", "aur.search")
-	for _, tc := range []struct {
-		cmd  string
-		code string
-	}{
-		{"review", "review.required"},
-		{"build", "policy.refused"},
-		{"install", "policy.verified_staging_unavailable"},
-	} {
-		code, out, errOut = b.run("--json", "aur", tc.cmd, "foo")
-		requireErrorEnvelope(t, code, out, errOut, 5, tc.code, "aur."+tc.cmd)
-		assertNoSecretLeak(t, out, errOut)
+	assertNoSecretLeak(t, out, errOut)
+
+	code, out, errOut = b.run("--json", "aur", "review", "foo")
+	_, reviewDetails := requireErrorEnvelope(t, code, out, errOut, 5, "review.required", "aur.review")
+	if len(reviewDetails) != 3 || reviewDetails["operation"] != "aur.review" ||
+		reviewDetails["pkgbase"] != "foo" || reviewDetails["reason"] != "interactive_review_required" {
+		t.Fatalf("binary aur review details = %v", reviewDetails)
 	}
+	if _, legacy := reviewDetails["implemented"]; legacy {
+		t.Fatalf("binary aur review must not report legacy implemented detail: %v", reviewDetails)
+	}
+	assertNoSecretLeak(t, out, errOut)
+
+	code, out, errOut = b.run("--json", "--offline", "aur", "build", "foo")
+	_, buildDetails := requireErrorEnvelope(t, code, out, errOut, 3, "source.unavailable", "aur.build")
+	if len(buildDetails) != 3 || buildDetails["operation"] != "aur.build" ||
+		buildDetails["pkgbase"] != "foo" || buildDetails["offline"] != true {
+		t.Fatalf("binary offline aur build details = %v", buildDetails)
+	}
+	assertNoSecretLeak(t, out, errOut)
+
+	code, out, errOut = b.run("--json", "aur", "install", "foo")
+	_, installDetails := requireErrorEnvelope(t, code, out, errOut, 5, "policy.verified_staging_unavailable", "aur.install")
+	if len(installDetails) != 2 || installDetails["pkgbase"] != "foo" {
+		t.Fatalf("binary aur install details = %v", installDetails)
+	}
+	installHint, _ := installDetails["hint"].(string)
+	if !strings.Contains(installHint, "no local package path is passed to root") {
+		t.Fatalf("binary aur install details hint = %q", installHint)
+	}
+	if !strings.Contains(errOut, "no local package path is passed to root") {
+		t.Fatalf("binary aur install stderr missing fail-closed hint: %q", errOut)
+	}
+	assertNoSecretLeak(t, out, errOut)
 
 	// Source list works with isolated XDG paths and never invokes keyring tools.
 	code, out, errOut = b.run("--json", "source", "list")
