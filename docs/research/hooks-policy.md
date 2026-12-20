@@ -1,6 +1,6 @@
 # libalpm/pacman hook semantics and hook policy for pscku
 
-**Status:** Research/design proposal. The repository contains no pscku implementation or hook-policy tests yet; this document specifies behavior for a future implementation.  
+**Status:** Research/design proposal, historically retained below. **v0.2.0 implementation status:** no hook-policy scanner, policy schema/config keys, review commands, or root-helper hook enforcement is implemented. v0.2 installs only official-repository packages and preserves host pacman/admin hook configuration; local/AUR/external installation remains blocked (`policy.verified_staging_unavailable`) until root-side staging and root-owned hook-policy enforcement exist. The policy modes, keys, and fixture matrix below remain proposals; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** libalpm/pacman hook file format, discovery/precedence, matching/ordering, execution context and privilege semantics, package/admin/AUR/external provenance, threat model, default policy options, allow/deny/disable behavior, validation and audit controls, dry-run/non-interactive behavior, and fixture tests.  
 **Date verified:** 2026-12-20  
 **Baseline:** case-by-case source verification against pacman **7.1.0** / libalpm **16.0.1** (release commit `5683f8477a0afcc6b331766175a83445b2dcfe89`), the installed 7.1.0 manuals, ArchWiki revisions current on 2026-12-20, and read-only host inspection.

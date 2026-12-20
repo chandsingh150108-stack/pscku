@@ -1,9 +1,6 @@
 # XFCE and freedesktop Desktop Integration Research
 
-Status: research / proposed integration contract, dated 2026-12-20. No production
-code, package installation, package transaction, or host configuration change was
-performed for this document. Local observations are read-only unless explicitly
-noted; proposed behavior is not implemented behavior.
+**Status:** Research / proposed integration contract, dated 2026-12-20, historically retained below. **v0.2.0 implementation status:** none of the proposed XFCE/freedesktop desktop integrations (notifications, progress, tray/status, polkit prompts, desktop entries/file association, theming/icons, accessibility surfaces) are exposed or installed by the v0.2 CLI; there is no desktop/D-Bus/polkit/password-helper behavior, and elevation is fixed `/usr/bin/sudo` to the fixed helper only. The proposals and verification plans below remain deferred design guidance. No production code, package installation, package transaction, or host configuration change was performed for the 2026-12-20 research; local observations are read-only unless explicitly noted. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
 Scope: XFCE and freedesktop desktop integration for pscku covering notifications,
 progress reporting, tray/status surfaces, polkit prompts, desktop entries and
@@ -487,9 +484,7 @@ desktop failure, package behavior and CLI exit status are unchanged [21][22].
 
 ## 5. Open questions and limitations
 
-- **No pscku implementation exists in this repository at this baseline.** All UX
-  flows, helper shapes, and priorities are proposals; no desktop integration was
-  compiled, installed, or exercised.
+- **At the 2026-12-20 research baseline the repository was research-only and contained no pscku product code.** v0.2.0 implements only the narrowed CLI subset in the status header and no desktop integration, so all UX flows, helper shapes, and priorities remain proposals; no desktop integration was compiled, installed, or exercised.
 - **No live GUI or D-Bus notification was sent.** The running `xfce4-notifyd`
   daemon was observed only through read-only service/process checks and XFCE
   documentation; `notify-send` hint syntax was checked only up to a deliberately

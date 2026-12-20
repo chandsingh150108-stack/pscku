@@ -1,7 +1,6 @@
 # X11/XFCE Desktop Support (Milestone 1 Research)
 
-Status: research / proposed contract for implementation. No production desktop code or
-host configuration changes are included in this task.
+**Status:** Research / proposed contract for implementation, historically retained below. **v0.2.0 implementation status:** the v0.2 CLI implements no desktop session detection, notifications (`notify-send`), password prompts (`zenity --password`), askpass/sudo-askpass integration, or desktop helper execution; it uses fixed `/usr/bin/sudo --`/fixed helper only, never reads passwords, and emits no GUI notifications. Internal desktop helper code/tests are not wired into any v0.2 CLI command; the proposed contracts and test matrix below remain deferred. No production desktop code or host configuration changes were included in the 2026-12-20 research; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
 ## Scope
 

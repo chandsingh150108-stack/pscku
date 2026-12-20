@@ -1,6 +1,6 @@
 # pscku licensing and supply-chain compliance research
 
-**Status:** Informational research and recommended process, not legal advice.  
+**Status:** Informational research and recommended process, not legal advice, dated 2026-12-20 and historically retained below. **v0.2.0 repository posture:** Go source, tests, scripts, and docs now exist under stdlib-only module `pscku` (no third-party `require` directives or `go.sum`); at this update the repository still has no root `LICENSE`, `COPYING`, `NOTICE`, `CONTRIBUTING`, or `REUSE.toml` file (maintainers must choose a license; default copyright applies). The analysis below remains informational process guidance, not legal advice or a compliance audit; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Date verified:** 2026-12-20  
 **Scope:** pscku's own repository, Go toolchain and third-party Go modules, consumed Arch Linux package/repository data, AUR package sources, distribution artifacts, and contribution policy.
 
@@ -8,11 +8,11 @@
 
 ## 1. Executive summary and current posture
 
-At the time of writing, the repository is an early-stage Go module with no implemented product code:
+At the time of this 2026-12-20 research, the repository was an early-stage Go module with no implemented product code; v0.2.0 now contains Go source, tests, scripts, and docs as noted in the status header:
 
 - `go.mod` contains only `module pscku` and `go 1.23`; there are **no third-party `require` directives** and no `go.sum`. The Go standard library and toolchain are the only Go components in scope today.
 - There is **no root `LICENSE`**, `COPYING`, `NOTICE`, `README`, `CONTRIBUTING`, or `REUSE.toml` file in the repository. Under the default copyright rule described by GitHub, the absence of a license means no one is granted permission to reproduce, distribute, or create derivative works; that is not an open-source license posture [23].
-- The local Arch host reports `pacman` 7.1.0.r9.g54d9411-4 with `Licenses: GPL-2.0-or-later`; the `PKGBUILD(5)` manual footer independently lists the package as GPL-2.0-or-later [18][25]. The current backend research recommends invoking the `pacman` CLI as a separate process rather than linking `libalpm`; that design is a proposal and has not been implemented yet (`docs/research/pacman-backend.md`).
+- The local Arch host reports `pacman` 7.1.0.r9.g54d9411-4 with `Licenses: GPL-2.0-or-later`; the `PKGBUILD(5)` manual footer independently lists the package as GPL-2.0-or-later [18][25]. The backend research recommends invoking the `pacman` CLI as a separate process rather than linking `libalpm`; v0.2.0 implements the fixed pacman CLI wrapper for official operations while linking libalpm remains unimplemented (`docs/research/pacman-backend.md`).
 - Arch official package metadata uses SPDX license identifiers for package `license` values [16][17][18]. Arch package sources and AUR submissions have an additional package-source license layer: Arch RFC 0040 proposes 0BSD for Arch package sources, and current AUR submission guidance asks for a `LICENSE` and/or `REUSE.toml` and encourages 0BSD [19][20][21]. Older or unlicensed AUR repositories remain a provenance risk and require per-package review.
 - The host `licenses` package provides SPDX license texts under `/usr/share/licenses/spdx/` (for example `GPL-2.0-or-later.txt` and `GPL-3.0-or-later.txt`) [25]. That does not replace a package's own notice obligations, but it is a useful source for Arch-compatible license text files.
 
@@ -186,7 +186,7 @@ The obligations below depend on which artifact is conveyed and what it contains.
 
 ## 7. Contribution policy recommendations
 
-The repository currently has no `CONTRIBUTING.md`, CLA, DCO requirement, or license file. A practical policy, once maintainers choose a license, should include:
+At this update the repository still has no `CONTRIBUTING.md`, CLA, DCO requirement, or license file. A practical policy, once maintainers choose a license, should include:
 
 - **License statement and headers:** require new source/doc files to carry the project license SPDX header and `SPDX-FileCopyrightText`; require contributors not to remove existing notices [5][6].
 - **Inbound = outbound:** state that contributions are submitted under the project's chosen license; require contributors to have the right to submit their work. The Developer Certificate of Origin 1.1 provides a standard certification mechanism, including requirement for a sign-off and confirmation that the contribution may be submitted under the indicated open-source license [24]. Decide whether to require a `Signed-off-by` trailer via DCO or use a CLA; do not claim a CLA exists before one is adopted.

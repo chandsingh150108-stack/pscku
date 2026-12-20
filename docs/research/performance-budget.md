@@ -1,10 +1,6 @@
 # Performance budgets and benchmark methodology for pscku
 
-**Status:** Research/design proposal, dated 2026-12-20. The repository has no Go
-implementation or benchmark suite yet; every numeric budget below is a **proposed target**
-to be validated against the first builds, not a measured property of `pscku`. No code,
-package installation, package transaction, or host configuration change was performed for
-this research; only read-only probes and HTTP `HEAD`/documentation reads were used. All
+**Status:** Research/design proposal, dated 2026-12-20, historically retained below. **v0.2.0 implementation status:** Go CLI/helper source and deterministic tests now exist, but there is no benchmark suite, measured pscku startup/RSS/I/O baseline, or performance claim; every numeric budget below remains a **proposed target** to be measured against built binaries, not a measured property of `pscku`. CI runs format/vet/tests/build/checksums only. No package installation, package transaction, or host configuration change was performed for the research; only read-only probes and HTTP `HEAD`/documentation reads were used. See [`../usage.md`](../usage.md) (build targets) and [`../../CHANGELOG.md`](../../CHANGELOG.md). All
 cited documentation URLs returned HTTP 200 on 2026-12-20; metadata sizes are point-in-time
 read-only `HEAD` observations recorded in Section 2.3.
 
@@ -73,9 +69,7 @@ flag names and measurement-hook names remain implementation design choices.
 
 ### 2.1 Repository state
 
-- `go.mod` declares `module pscku` and `go 1.23`; there are no `.go` source files, test
-  files, benchmarks, or CI workflows in this repository. No `pscku` binary exists to
-  measure.
+- At the 2026-12-20 research baseline `go.mod` declared `module pscku` and `go 1.23`; there were no `.go` source files, test files, benchmarks, or CI workflows in the repository then. v0.2.0 now contains Go source/tests, a CI workflow, and build scripts, but still no benchmark suite or measured `pscku` binary baseline.
 - The declared Go 1.23 baseline cannot use `B.Loop` (documented as added in Go 1.24), and
   `T.Chdir`/`T.Context` are also Go 1.24+. The current documentation fetched for this
   research is for Go 1.27.5; API availability must still be checked against `go.mod`.[1][2]
@@ -700,7 +694,7 @@ func BenchmarkParseOfficialDB(b *testing.B) {
 }
 ```
 
-Recommended commands (illustrative; not run here because no implementation exists):
+Recommended commands (illustrative; not run here; v0.2.0 has no benchmark suite or measured pscku baseline):
 
 ```sh
 # Statistical A/B comparison (10-20 runs, interleaved, no race/coverage)
@@ -766,9 +760,7 @@ Notes:
 
 ## 9. Limitations and open decisions
 
-1. **No implementation exists.** All numeric budgets are initial policy targets, not
-   measurements. They must be re-baselined against the first real binary and fixtures;
-   any baseline change should be reviewed and recorded with hardware/toolchain context.
+1. **No benchmark implementation or measurements exist yet.** v0.2.0 provides the CLI/helper implementation and tests, but all numeric budgets remain initial policy targets, not measurements. They must be re-baselined against built binaries and fixtures; any baseline change should be reviewed and recorded with hardware/toolchain context.
 2. **Reference hardware specificity.** Class R/D numbers depend on CPU frequency,
    virtualization, storage, filesystem, and kernel; the verification host was shared and
    unpinned. Absolute gates must run on a calibrated dedicated runner; other hosts should

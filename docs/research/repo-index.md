@@ -1,6 +1,6 @@
 # Repository index and metadata handling for pscku
 
-**Status:** Research complete (proposal; no implementation exists in this repository)
+**Status:** Research complete (historically retained proposal). **v0.2.0 implementation status:** official discovery/metadata is served by fixed read-only `pacman` CLI queries (`-Ss/-Si/-Q/-Qu`) and `pacman-conf`, with no pscku `.db`/`.files` parser, derived index, snapshot refresh, or independent repository-database signature verification. Those index/catalog algorithms, `.files` handling, and fixture plan below remain proposals/deferred; official signature/keyring verification stays delegated to pacman. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** Arch Linux sync databases (`.db`), optional files databases (`.files`), pacman configuration inputs, and a read-only index for search, metadata display, and dependency/file queries. This document does not change pscku's transaction backend recommendation: `pacman` remains authoritative for installs, removals, upgrades, lock handling, and transaction-time policy.
 **Date verified:** 2026-12-20
 
@@ -245,9 +245,9 @@ All web sources were accessed on **2026-12-20**. Pacman source references are fr
 
 ## 10. Limitations and open decisions
 
-- This is a design proposal only. It defines no implementation files, package names, state-directory path, or CLI syntax; those belong to the implementation design.
+- This is a design proposal only. It defines no source files, package names, state-directory path, or CLI syntax; those belong to the implementation design.
 - No Go archive library or decompression dependency was selected. Go's standard library covers gzip/tar but not all compressors supported by `libarchive`/`repo-add`; the implementation must either explicitly support a documented subset or add a vetted dependency, while failing clearly on unsupported compression.
-- Signature verification in pscku was not implemented or benchmarked. Until it exists, catalog output must distinguish "parsed" from "signature-verified under policy" and must not be used as independent transaction authorization.
+- Repository-database signature verification in pscku remains unimplemented and unbenchmarked (official database/package verification stays delegated to pacman); v0.2.0 adds only external-manifest detached-signature verification. Catalog/index output must distinguish "parsed" from "signature-verified under policy" and must not be used as independent transaction authorization.
 - No cold/warm parse or search latency was measured. The scale conclusions above are based on current official archive sizes and entry counts, not benchmarks; large custom repositories may require persisted indices or more aggressive laziness.
 - The exact precedence between official repositories, external sources, and AUR is covered by separate external-source/AUR research; this document only requires that provenance and precedence be explicit and that metadata sources not be silently blended.
 - Live mirror observations are point-in-time (2026-12-20) and do not guarantee future repository sizes, headers, or `repo-add` behavior. Re-check the upstream source and official mirror headers when changing the parser or trust policy.

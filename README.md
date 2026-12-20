@@ -22,13 +22,13 @@ apply.
 | Information | `version`, `help` | Print version or help without loading configuration. |
 | Official metadata | `search`, `info`, `list`, `upgradeable` | Read-only queries over the host's configured official pacman repositories and local package databases. No database refresh and no elevation. |
 | Official mutations | `install`, `remove`, `upgrade` | Read-only planning with `--dry-run`; otherwise interactive-TTY-only execution through the fixed helper. Official repositories only. |
-| External source registry | `source add`, `source list`, `source remove`, `source enable`, `source disable` | Strict local registry and managed public-key operations, with persistent per-source lifecycle locks, trust cleanup on failed add, and exact-ID-confirmed removal of registry entry, durable state, and keyring. |
+| External source registry | `source add`, `source list`, `source remove`, `source enable`, `source disable` | Strict local registry and managed public-key operations, with shared persistent per-source locks used by lifecycle commands and online external commits, trust cleanup on failed add, and exact-ID-confirmed removal of registry entry, durable state, and keyring. |
 | External metadata | `search`, `info` with `--source external` or `--source auto` | Read-only, verified signed-manifest metadata (`pscku.manifest.v1`) through the configured registry. Search/info expose package identity only (`description: null`); online loads verify detached OpenPGP signatures, persist `pscku.source.state.v1` state plus content-addressed manifest/signature blobs, reject revision rollback/equivocation, and support offline cached replay and online transport-fallback labels. No artifact download or installation. |
 | AUR metadata | `aur search`, `aur info` | Read-only, live AUR RPC v5 metadata lookups. Advisory only; no cache, no PKGBUILD execution, offline queries fail `offline.metadata_unavailable`. |
 | AUR review and build | `aur review`, `aur build` | `aur review` fetches an exact commit into a fresh controlled workspace, renders files/diff/risks over interactive stdin+stderr TTYs, requires typing `approve`, and writes durable `pscku.aur.approval.v1` records at `<state>/pscku/v1/approvals/<approval-key>.json`. `aur build` requires a matching approval, resolves `.SRCINFO` build/check dependencies against an administrator-provisioned rootfs, and runs fixed `/usr/bin/bwrap` with seccomp, namespaces, tmpfs limits, timeout, and a fresh output directory. Network is disabled unless per-invocation `--allow-network` receives interactive TTY confirmation recorded as `AUR_BUILD_NETWORK` consent. Success reports validated artifact metadata only (`filename`, `sha256`, `size`); temporary output is cleaned up and nothing is installed. |
 | AUR/external installation | `aur install`, external artifacts | Not available. `aur install` fails closed with `policy.verified_staging_unavailable`; external manifests/tools do not download or install artifacts. Official-only mutations remain the only install path. |
 | Diagnostics | `doctor` | Local, read-only, offline checks of host, tools, config, pacman paths/lock, registry, state, permissions, helper path, and elevation tool presence. |
-| Recovery | `repair` | Idempotent, confirmation-gated maintenance of pscku-owned state and cache only; cache maintenance protects manifest/signature blobs referenced by `pscku.source.state.v1` records. |
+| Recovery | `repair` | Idempotent, confirmation-gated maintenance of pscku-owned state and cache only; cache maintenance protects manifest/signature blobs referenced by `pscku.source.state.v1` records and safely validates the optional legacy/known source-locks directory. |
 
 See [`docs/usage.md`](docs/usage.md) for exact operands, options, examples,
 JSON shapes, source-selection decision rules, manifest/state/approval schemas,
@@ -82,10 +82,12 @@ and fail-closed behavior.
 - **Fail closed.** Strict JSON configuration, source registry, manifest, state,
   and approval parsing; private file permissions; no-symlink checks for
   registry/keyring/state/approval/cache paths (configuration follows a symlink
-  only after checking its target); offline mutation refusal; and structured
-  errors are used throughout. `--json` keeps stdout to exactly one
-  `pscku.output.v1` envelope; diagnostics, warnings, prompts, and mutation child
-  output go to stderr.
+  only after checking its target); root read-only admission checks every existing
+  path component is root-owned, not group/world-writable, and not a symlink
+  (missing descendants are admitted only under already-admitted ancestors);
+  offline mutation refusal; and structured errors are used throughout. `--json`
+  keeps stdout to exactly one `pscku.output.v1` envelope; diagnostics, warnings,
+  prompts, and mutation child output go to stderr.
 
 ## Build and test
 
@@ -188,9 +190,20 @@ expectations.
 - `make` does not install binaries, configure sudoers, install a helper, or
   create the build rootfs.
 - pscku-owned state/cache locks are advisory `flock` locks and assume a local
-  filesystem; no network-filesystem lock semantics are claimed. There is no
-  rollback, no general cache GC/budget command beyond
-  `repair --cache-maintenance`, and no helper installer.
+  filesystem; no network-filesystem lock semantics are claimed. The shared
+  per-source lock is `<state>/pscku/v1/locks/source-<id>.lock`; online external
+  commits also take the exclusive cache maintenance lock
+  `<cache>/pscku/v1/.lock`. There is no rollback, no general cache GC/budget
+  command beyond `repair --cache-maintenance`, and no helper installer.
+- Isolated GPG verification homedir/input files and the compiled seccomp cBPF
+  filter are fresh private `0700`/`0600` `O_EXCL` temporary artifacts in the OS
+  temporary directory, removed after use. They are intentionally not under
+  state/cache v1 so offline verification performs no pscku state/cache/lock
+  writes, but they rely on private modes and OS temp cleanup. Existing limits
+  remain: no cgroup CPU/memory/PID enforcement, no persistent Git cache, no
+  external-artifact or AUR installation, seccomp deny-list only on
+  `amd64`/`arm64`, administrator-provisioned build rootfs, and no build log
+  streaming/retention.
 - Package installation remains root-equivalent for package scripts and hooks;
   pscku does not sandbox installed packages or provide transactional rollback.
 

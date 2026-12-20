@@ -1,6 +1,6 @@
 # Transaction planner and resolver design
 
-**Status:** Planning/design proposal. No planner, resolver, journal, or transaction-stage code exists in this repository yet. This document defines the contract an implementation must satisfy.
+**Status:** Planning/design proposal, historically retained below. **v0.2.0 partial implementation:** Go packages under `internal/planner`, `internal/version`, `internal/officialsearch`, `internal/plannerbridge`, `internal/app`, `internal/opsjournal`, and `internal/repair` implement deterministic official-repository read-only planning/preview, plan digests/revalidation, version/constraint/provider handling, AUR review/build dependency diagnostics, a durable operation-journal/consent/repair subset, and typed CLI error mapping for the narrowed v0.2 surface. The full multi-source resolver, external artifact fetch/verify/install stages, AUR/local/external installation, full transaction-stage journal/recovery model, and broader fixture matrix below remain proposals/deferred; active v0.2 locks use `<state>/pscku/v1/locks/source-<id>.lock` and `<cache>/pscku/v1/.lock` as documented in [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** The pure multi-source transaction planner and resolver for `pscku`: v1 scope, input/output model, source precedence, Arch constraint semantics, `provides`/`conflicts`/`replaces`, deterministic candidate selection, cycle detection and dependency ordering, execution stages, dry-run/preview, failure/idempotency/journal behavior, typed errors and CLI mapping, and acceptance-test scenarios.
 **Date:** 2026-12-20
 
@@ -22,7 +22,7 @@ This design composes the repository's research contracts rather than replacing t
 - [`../research/cli-ux.md`](../research/cli-ux.md): dry-run, JSON envelope, prompts/consent, error/exit conventions.
 - [`cli-contract.md`](cli-contract.md) and [`security-model.md`](security-model.md): canonical v1 envelope, error families/exit codes, roots, paths, privilege and AUR/AUR-build security requirements.
 
-No code, package transaction, network fetch, elevation, or test was executed while producing this document. All behavior below is proposed and must be implemented and tested; command examples and fixture expectations are specifications, not claims of verification.
+At the 2026-12-20 research baseline no code, package transaction, network fetch, elevation, or test was executed while producing this document. Behavior below beyond the v0.2 partial implementation noted in the status header is proposed and must be implemented and tested; command examples and fixture expectations are specifications, not claims of verification.
 
 ## 1. Goals, non-goals, and invariants
 

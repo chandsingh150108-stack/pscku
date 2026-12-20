@@ -1,10 +1,10 @@
 # pscku cache and offline-operation design
 
-**Status:** Research/design proposal. No cache implementation or tests exist in this repository yet.
+**Status:** Research/design proposal, historically retained below. **v0.2.0 partial implementation:** bounded content-addressed cache blobs for verified external manifest/signature bytes under `<cache>/pscku/v1/`, `pscku.source.state.v1` replay/offline labeling, exclusive cache maintenance/commit locking, and `pscku repair --cache-maintenance` (owned temp/workspace/orphan cleanup, corrupt-cache quarantine, usage recomputation) exist. General artifact/build/AUR metadata caches, persistent Git cache, budget/eviction/GC beyond repair maintenance, and the full verification plan below are not implemented. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md); statements in the body about the 2026-12-20 research baseline are historical.
 **Scope:** cache taxonomy and layout, integrity and provenance, eviction and disk budgets, locking and concurrent access, crash consistency, offline modes and staleness, and security/privacy of cached artifacts.
 **Date:** 2026-12-20
 
-This document defines required behavior and invariants for a future implementation. It refines the cache requirements already noted in [`aur-workflow.md`](aur-workflow.md) and [`external-sources.md`](external-sources.md) and intentionally does not fix CLI syntax or code structure. No package transaction, installation, host modification, or code change was performed for this research. Budget values below are policy proposals, not measured optima; no performance profiling was performed.
+This document defines required behavior and invariants for a future implementation. It refines the cache requirements already noted in [`aur-workflow.md`](aur-workflow.md) and [`external-sources.md`](external-sources.md) and intentionally does not fix CLI syntax or code structure. No package transaction, installation, host modification, or code change was performed for the 2026-12-20 research; v0.2.0 implements only the subset noted in the status header. Budget values below are policy proposals, not measured optima; no performance profiling was performed.
 
 ## 1. Evidence baseline and constraints
 
@@ -12,7 +12,7 @@ Read-only checks on the verification host on 2026-12-20 established:
 
 - `pacman --version` reported `Pacman v7.1.0 - libalpm v16.0.1`.
 - Resolved pacman configuration was `CacheDir = /var/cache/pacman/pkg/`, `DBPath = /var/lib/pacman/`, `CleanMethod = KeepInstalled`, `DownloadUser = alpm`, `SigLevel = PackageRequired DatabaseOptional`, and `LocalFileSigLevel = PackageOptional`. The local package cache was already multiple GiB (5.3 GiB across 3,597 files), read-only observation only.
-- The repository contains only `go.mod` (`module pscku`, Go 1.23) and research documents; there is no cache implementation to profile or test.
+- At the 2026-12-20 research baseline the repository contained only `go.mod` (`module pscku`, Go 1.23) and research documents; v0.2.0 now has Go source/tests and a narrowed cache implementation noted in the status header, but no general cache profiler/benchmark suite.
 
 Design consequences:
 
@@ -364,7 +364,7 @@ Additional rules:
 
 **Limitations and open decisions:**
 
-- No implementation, microbenchmark, or cache-hit/metadata measurement exists; default budgets and TTLs need field data before release. The design intentionally makes them configurable.
+- At the 2026-12-20 research baseline no cache code, microbenchmark, or cache-hit/metadata measurement existed; v0.2.0 implements only the verified external-manifest blob cache and repair maintenance, still with no microbenchmark/measurement. Default budgets and TTLs remain policy proposals needing field data before release; the design intentionally makes them configurable.
 - Pacman transaction offline safety is unsolved in v1: no documented CLI switch guarantees zero network access for `-S`/`-U`; offline mode is read-only for package transactions. A verified local repository or future network-isolated backend is the path to offline installs.
 - External-source installation across an unprivileged/privileged boundary needs an explicit privileged verification/staging design (Section 9.1); it must not be improvised with `LocalFileSigLevel=Optional`.
 - Writable cache on NFS/SMB or other network filesystems is unsupported due to lock/rename/fsync semantics. Cross-user/shared caches are deferred.
@@ -374,7 +374,7 @@ Additional rules:
 
 ## 11. Verification plan for a future implementation
 
-No tests exist or were run for this research. When implemented, deterministic tests should assert:
+No tests were run for this 2026-12-20 research. v0.2.0 has deterministic tests for its narrowed cache/repair subset; for the broader design below, when implemented, deterministic tests should assert:
 
 - Layout/naming/containment: only fixed labels/digests form paths; untrusted filenames appear only in metadata; symlink/file-type/path-escape fixtures are rejected using dirfd/openat2-safe APIs where available.
 - Integrity: truncated, overlong, one-byte-changed, mismatched-size, bad-signature, missing-signature, duplicate-key JSON, and corrupt-cache fixtures never become resolvable; quarantine/removal works; re-verification happens before use.

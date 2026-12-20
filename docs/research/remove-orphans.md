@@ -1,6 +1,6 @@
 # Orphan detection and removal semantics for pscku
 
-**Status:** Research complete (decision-ready)
+**Status:** Research complete (decision-ready), historically retained below. **v0.2.0 implementation status:** no orphan-detection or remove-orphans command/algorithm is implemented; `pscku remove` accepts exact installed package names and delegates official removal semantics (including HoldPkg prompts) to pacman. The local-database graph algorithm, candidate/confirmation model, and fixture scenarios below remain proposals/deferred; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** Pacman/libalpm orphan detection and removal semantics on Arch Linux: install reasons in the local database, `pacman -Qdt`/`-Qdtt`/`-Qe`/`-Qm`, reverse-dependency traversal through `depends` and `provides`, `-Rs`/`-Rns` behavior, `HoldPkg`, config/backup file handling, and `--print` dry-run previews. Proposes a deterministic pscku algorithm, safety invariants, and fixture acceptance cases.
 **Date verified:** 2026-12-20
 **Method:** Read-only inspection only. No packages were installed, removed, or upgraded; no pacman transaction/preview transaction was run; no configuration or host files were changed; no repository code was edited except creating this document.

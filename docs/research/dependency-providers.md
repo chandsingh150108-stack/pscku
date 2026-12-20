@@ -1,6 +1,6 @@
 # Dependency resolution and virtual package providers for pscku
 
-**Status:** Research complete (decision-ready)
+**Status:** Research complete (decision-ready), historically retained below. **v0.2.0 partial implementation:** `internal/planner` and `internal/version` implement a pure deterministic subset (version/constraint parsing/comparison, provides/conflicts matching, explicit provider ambiguity, dependency ordering/cycle warnings) used by official-repository planning and AUR build/check dependency diagnostics. External manifests remain identity-only with no dependency metadata, AUR/makepkg dependency resolution is not a full provider resolver, and the full fixture matrix/optional backtracking/advisory policies below remain proposals; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** Arch Linux package metadata fields (`depends`, `makedepends`, `checkdepends`, `optdepends`, `provides`, `conflicts`, `replaces`), `libalpm` matching/resolution semantics, provider ambiguity and ordering, greedy vs. backtracking behavior, and a proposed deterministic selection contract and fixture matrix for pscku.
 **Date verified:** 2026-12-20
 **Method:** Read-only inspection only. No packages were installed/removed, no pacman transaction or preview transaction was run, no configuration was changed, and no code was edited except this document.

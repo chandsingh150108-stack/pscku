@@ -1,8 +1,6 @@
 # Wayland desktop support research (second desktop milestone)
 
-Status: research and implementation guidance, dated 2026-12-20. This describes
-the target behavior for Wayland support in pscku after the X11 milestone. It is
-not a claim that any of this is implemented yet.
+**Status:** Research and implementation guidance, dated 2026-12-20, historically retained below. **v0.2.0 implementation status:** no Wayland session detection, notification backend, password-prompt backend, askpass integration, or TTY password fallback is exposed by the v0.2 CLI; only fixed `/usr/bin/sudo`/helper elevation and TTY review/consent prompts exist, with no password handling. The recommended backends and deterministic test matrix below remain proposals/deferred; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
 Scope: session detection, notification and password-prompt backend selection,
 differences from X11/XFCE, TTY fallback, secret-handling constraints, and a

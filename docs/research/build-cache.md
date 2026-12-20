@@ -1,6 +1,6 @@
 # Build and artifact cache design for pscku's AUR/makepkg workflow
 
-**Status:** Research/design proposal. No build-cache implementation, fixture suite, or test exists in this repository yet.
+**Status:** Research/design proposal, historically retained below. **v0.2.0 implementation status:** no build/artifact cache, reuse, key schema, eviction, or build-cache fixture suite is implemented. AUR builds use fresh private temporary workspaces/output, discard logs, report validated artifact metadata only, and remove temporary output/artifacts; the `pscku/v1` cache holds only verified external manifest/signature blobs with `repair --cache-maintenance`. The cache model/budgets/reuse rules below remain proposals; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** local `makepkg`/AUR build inputs and outputs, pacman's package cache, compiler caches, clean-chroot/devtools implications, key/storage schema, safe reuse, invalidation, integrity, concurrency, eviction, and offline tradeoffs.
 **Date:** 2026-12-20
 
@@ -482,7 +482,7 @@ Tradeoffs and rules:
 
 ## 10. Fixture test matrix and measurable acceptance checks
 
-No tests are implemented or run by this research. The future suite must run only in a temporary test root with synthetic fixtures, fake clocks, fake network transports, and **fake `makepkg`/`pacman`/devtools/compiler-cache executables** that record arguments/environment and emit fixture files. It must not invoke real package builds, real `makepkg`, real pacman transactions, real `ccache`/`sccache` daemons, or privileged devtools. Use sentinel directories/hashes to prove no writes outside the temp root (including a sentinel mimicking pacman's cache and `/var/lib/archbuild`).
+For this research no build-cache tests were implemented or run; v0.2.0 has no build-cache implementation and only the external-blob/cache-maintenance tests noted in the status header. A future build-cache suite must run only in a temporary test root with synthetic fixtures, fake clocks, fake network transports, and **fake `makepkg`/`pacman`/devtools/compiler-cache executables** that record arguments/environment and emit fixture files. It must not invoke real package builds, real `makepkg`, real pacman transactions, real `ccache`/`sccache` daemons, or privileged devtools. Use sentinel directories/hashes to prove no writes outside the temp root (including a sentinel mimicking pacman's cache and `/var/lib/archbuild`).
 
 ### 10.1 Fixture matrix
 

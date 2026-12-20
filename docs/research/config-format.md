@@ -1,6 +1,6 @@
 # Configuration file format, schema, and resolution for pscku
 
-**Status:** Research complete (decision-ready proposal). No configuration parser or code exists in this repository yet; this document defines a contract for a future implementation.
+**Status:** Research complete (decision-ready proposal), historically retained below. **v0.2.0 partial implementation:** the strict JSON `pscku.config.v1` loader exists (`internal/config`, `internal/paths`, `internal/strictjson`) with schema/type/enum/unknown/duplicate/trailing-data rejection, fixed system/user/explicit discovery, profiles/includes/limits, environment overrides, and fail-closed ownership/mode checks; the implemented key surface is narrowed to `ui`, `network`, `sources.order`, and `aur.build.*` as documented in [`../usage.md`](../usage.md). TOML/other formats, arbitrary feature-extension schemas, and the full migration/validation matrix below remain proposals. See [`../../CHANGELOG.md`](../../CHANGELOG.md); the body is 2026-12-20 research history, not a claim of implemented behavior beyond this note.
 **Scope:** pscku's user/system configuration file syntax, schema and versioning, validation and error recovery, CLI/environment/file precedence, profiles, includes, secure defaults, migration, and examples.
 **Date verified:** 2026-12-20
 **Method:** Repository inspection and read-only local toolchain probes; external sources fetched and checked on 2026-12-20. No code, configuration, package transactions, installs, or host changes were made.
@@ -25,7 +25,7 @@
 
 Repository and host facts checked read-only on 2026-12-20:
 
-- `go.mod` declares `module pscku` and `go 1.23`; there are no `.go` files, config samples, or implementation packages at the checked commit `e558139`. Existing research documents define subsystem contracts only.
+- At the checked research baseline commit `e558139`, `go.mod` declared `module pscku` and `go 1.23`; there were no `.go` files, config samples, or implementation packages then. v0.2.0 now has Go source/tests and the narrowed config loader noted in the status header.
 - `go version` on the local host reported `go1.27.5-X:nodwarf5 linux/amd64`. The module baseline remains Go 1.23, so the design may not assume APIs added after 1.23; in particular, newer `encoding/json/v2` behavior cannot be assumed to be available in the declared baseline.
 - `docs/research/minimal-runtime.md` records a hard v1 constraint of **no external Go modules** and a one-shot, unprivileged Go CLI. That constraint is the main differentiator in the format comparison.
 - `docs/research/external-sources.md` and `docs/research/cache-offline.md` already use strict, versioned JSON with explicit schema identifiers for signed manifests, cache entries, and durable state. This document follows the same convention for user configuration.
@@ -35,7 +35,7 @@ Repository and host facts checked read-only on 2026-12-20:
   - Offline mode is explicit; online is the default (`docs/research/cache-offline.md`).
   - Untrusted AUR builds default to bubblewrap, no build network, and no automatic install after build (`docs/research/build-sandbox.md`, `docs/research/aur-workflow.md`).
 
-This research did not run a pscku binary (none exists), test a parser, or verify third-party library support for any format. Numeric limits in this document are **proposed initial budgets**, not measured requirements.
+This research did not run a pscku binary (none existed at that baseline), test a parser, or verify third-party library support for any format. Numeric limits in this document are **proposed initial budgets**, not measured requirements.
 
 ## 3. Format comparison and recommendation
 
@@ -474,7 +474,7 @@ Final effective values: `ui.color="never"`, `network.offline=true`, `aur.build.n
 
 ## 14. Limitations and open implementation decisions
 
-- No config parser, loader, schema registry, CLI flag table, or tests exist yet. This document is a design contract; it does not claim validation behavior was executed.
+- At the 2026-12-20 research baseline no config parser, loader, schema registry, CLI flag table, or tests existed yet. v0.2.0 now implements the narrowed config loader and tests noted in the status header; this document remains the broader design contract and does not claim the full proposed validation behavior was executed.
 - The JSON recommendation is contingent on the v1 stdlib-only constraint in `docs/research/minimal-runtime.md`. If the maintainers approve a vetted external TOML parser, TOML v1.1.0 is the preferred human-editing format, but a migration/versioning decision and one-format-only rule would still apply. Library maturity/limits for TOML v1.1.0 were not evaluated here.
 - Proposed numeric limits (Section 10.3) are conservative starting budgets, not measured requirements; tests should calibrate them without weakening fail-closed behavior.
 - Exact CLI flag names and numeric exit-code assignments are owned by the CLI contract; `--config`, `--no-config`, `--profile`, `--color`, and `--offline` are used here as representative names to make precedence unambiguous. Feature-owned tables/keys (for example external-source definitions) must be registered centrally before implementation and follow the v1 change rules in Section 11.

@@ -1,7 +1,7 @@
 # Package version modeling and comparison for pscku
 
-**Status:** Research complete (decision-ready)
-**Scope:** Arch package version syntax (`epoch`, `pkgver`, `pkgrel`), `libalpm`/`vercmp` ordering, dependency/provision/conflict constraint matching, and the consequences for dependency resolution and pscku's data model. This document does not implement code or change package state.
+**Status:** Research complete (decision-ready), historically retained below. **v0.2.0 partial implementation:** `internal/version` implements Arch epoch/pkgver/pkgrel parsing, libalpm-style comparison, and constraint parsing/checking used by planning; the external manifest schema separately validates version text and carries no dependency metadata. The broader data model/API, fixture program, and all edge-case policies below remain guidance/proposals; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
+**Scope:** Arch package version syntax (`epoch`, `pkgver`, `pkgrel`), `libalpm`/`vercmp` ordering, dependency/provision/conflict constraint matching, and the consequences for dependency resolution and pscku's data model. The research body does not change package state.
 **Date verified:** 2026-12-20
 
 ## 1. Summary and recommendations
@@ -346,7 +346,7 @@ Rules for implementations:
 
 ## 8. Verification notes and testing guidance for a future implementation
 
-No implementation or tests were created by this research. For future pscku code:
+No product code or tests were created by this 2026-12-20 research. v0.2.0 implements and tests the narrowed version/constraint helpers noted in the status header; for the broader model and future pscku code:
 
 - Start the comparator test suite by porting `test/util/vercmptest.sh` (92 mirrored assertions) [13] and add the vectors in Section 4.4, including malformed-input rejection separately from comparator compatibility tests.
 - Make constraint-matching tests table-driven using the rows in Section 4.3; include literal, versioned provision, unversioned provision, conflict-by-provides, literal-only replaces, epoch/release omission, and malformed-input cases.

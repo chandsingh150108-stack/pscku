@@ -1,6 +1,6 @@
 # pscku package-operation transaction semantics
 
-**Status:** Research/design proposal. No transaction controller, journal, or tests exist in this repository yet.  
+**Status:** Research/design proposal, historically retained below. **v0.2.0 partial implementation:** official-repository planning/dry-run/plan-digest revalidation, fixed helper-backed `install`/`remove`/`upgrade` execution, durable operation journal/consent/checkpoint/repair subset, unresolved-operation blocking, and advisory state/cache/source locks exist with tests. The full transaction controller, external/AUR/local artifact stages, automatic recovery/rollback, complete fault-injection matrix, and formal verification plan below are not implemented; pacman remains authoritative and non-atomic. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** planning and validation, locking, journaling, atomicity limits, rollback versus recovery, crash consistency, concurrency, partial failure, and idempotency for pscku package operations. The package backend remains the host's `pacman` CLI and `libalpm`, as decided in [`pacman-backend.md`](pacman-backend.md). CLI syntax, package layout, and exact state-file schema are implementation choices left open here.  
 **Date verified:** 2026-12-20
 
@@ -28,7 +28,7 @@ Read-only checks on the verification host and source review on 2026-12-20 establ
 - Local installed manuals (Pacman 7.1.0) for `pacman(8)`, `pacman.conf(5)`, `alpm-hooks(5)`, `libalpm_trans(3)`, `libalpm_handle(3)`, `libalpm_databases(3)`, `libalpm_errors(3)`, and `libalpm_misc(3)`, plus `/usr/include/alpm.h`, were read.
 - Read-only inspection of `/var/log/pacman.log` showed the observed format consists of timestamped `[ALPM] transaction started`, per-package `installed`/`reinstalled` lines, and `transaction completed`; there were no transaction IDs in the observed entries. Source inspection confirms `transaction failed` and `transaction interrupted` entries also exist [10].
 - The pacman v7.1.0 source tree was read at release commit `5683f8477a0afcc6b331766175a83445b2dcfe89` (the commit used for the v7.1.0 release; its `meson.build` reports version `7.1.0` and `libalpm_version = '16.0.1'`) for transaction, locking, commit, hook, signal, and local-database behavior [10]. Canonical links are the GitLab `v7.1.0` tag; because GitLab raw endpoints were behind an automated browser challenge during this research, source text was read from a GitHub mirror pinned to that release commit [10]. Key functions were cross-checked against the installed 7.1.0 manual pages and `/usr/include/alpm.h`.
-- The repository currently contains only `go.mod` and research/design documents. There is no transaction implementation, journal, or test suite to inspect.
+- At the 2026-12-20 research baseline the repository contained only `go.mod` and research/design documents; v0.2.0 now contains Go source/tests and the narrowed journal/planning/helper/repair subset noted in the status header, not a full transaction controller.
 
 No `sudo`, package refresh, package transaction, install, removal, or host configuration change was performed. All statements below about host state are from read-only inspection or official source/documentation, not from running package operations.
 
@@ -364,9 +364,9 @@ Only pscku-owned, idempotent work:
 
 Even these must not delete evidence of an unresolved package attempt or clear `UNKNOWN_NEEDS_REVIEW` without an explicit resolution path.
 
-## 10. Requirements for a future implementation (verification plan; not implemented)
+## 10. Requirements for a future implementation (verification plan; only the narrowed v0.2 subset is implemented)
 
-No tests or implementation exist for this research. When implemented, deterministic tests should be possible with a fake `Runner`, fake clock, temp state/cache directories, and fault injection, without root or a real package transaction:
+No tests or implementation existed for the 2026-12-20 research; v0.2.0 now has deterministic tests for its narrowed subset. For the full model below, when implemented, deterministic tests should be possible with a fake `Runner`, fake clock, temp state/cache directories, and fault injection, without root or a real package transaction:
 
 - **State/lifecycle:** every valid/invalid transition; duplicate operation ID; retry creates new ID; terminal states never reopen; corrupt journal fails closed; interruption flag forces verification.
 - **Write-ahead invariants:** inject failure before/after journal temp write, `fsync`, `rename`, directory `fsync`, and process spawn; assert no package-mutating child is invoked unless the intent record is durable, and recovery is idempotent.

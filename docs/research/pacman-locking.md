@@ -1,15 +1,15 @@
 # Pacman/libalpm locking and concurrent-operation safety for pscku
 
-**Status:** Research complete (decision-ready)  
+**Status:** Research complete (decision-ready), dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** pscku uses persistent advisory `flock` sidecars for state, cache maintenance (`<cache>/pscku/v1/.lock`), shared per-source lifecycle/commit (`<state>/pscku/v1/locks/source-<id>.lock`), approvals, and build/transaction gates; online external commits take the per-source then cache-maintenance lock; repair validates an optional legacy/known `<state>/pscku/v1/sources/locks/` directory safely. pscku never creates, modifies, flocks as authority, or deletes pacman's `<DBPath>/db.lck`; `doctor` only reports its presence. The full lock inventory/ordering schema, stale-lock operator runbook, and fixture matrix below remain design guidance; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** How `pacman`/`libalpm` acquire, hold, and remove the package-database lock;
 which operations are serialized; how pscku should coordinate its own state, cache,
 build, and transaction work; safe stale-lock handling; error/timeout behavior; and
 deterministic tests that do not perform host package transactions.  
 **Date verified:** 2026-12-20
 
-This document proposes behavior; it does not claim that pscku implements it. No code
+This document proposes behavior; v0.2.0 implements only the narrowed locking subset in the status header. No code
 was changed, no packages were installed, no package transactions were run, and no host
-lock or database file was created, modified, or removed during this research.
+lock or database file was created, modified, or removed during the 2026-12-20 research.
 
 ## 1. Recommendation
 

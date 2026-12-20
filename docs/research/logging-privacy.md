@@ -1,9 +1,9 @@
 # Logging, diagnostics, telemetry, and privacy for pscku
 
-**Status:** Research/design proposal. This repository currently has no logging, diagnostics, or telemetry implementation (only `go.mod` and research documents exist), so everything below is proposed behavior and requirements, not a description of implemented behavior.  
+**Status:** Research/design proposal, historically retained below. **v0.2.0 partial implementation:** internal `logging` and `redact` packages implement bounded allowlisted JSONL logging/redaction helpers with package tests, and the CLI sanitizes JSON errors/diagnostics and writes the fixed root helper audit sink; however the v0.2 CLI does not wire structured user log files (reserved paths only), has no `logs`/`diagnostics`/`telemetry` commands, no crash upload, and no telemetry endpoint. Retention/rotation defaults and full verification plan below remain proposals. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md); the body is 2026-12-20 research history.
 **Research date:** 2026-12-20  
 **Scope:** pscku's own local logs, diagnostics bundles, crash reports, optional telemetry, data classification/redaction, retention/rotation, access/integrity, consent, and secure defaults. It includes integration constraints with `pacman`, `makepkg`, systemd-journald, and logrotate, but not the internal logging of those tools and not a legal opinion.  
-**Method:** Read-only repository inspection and read-only probes of one Arch Linux host on 2026-12-20; official manuals, standards, and project documentation listed in Section 12 were checked on the same date. No code was changed, no packages were installed, no package transactions were run, and no host configuration was changed. No tests were run because no implementation exists. Legal references are for design awareness; obtain qualified legal advice before operating any telemetry service.
+**Method:** Read-only repository inspection and read-only probes of one Arch Linux host on 2026-12-20; official manuals, standards, and project documentation listed in Section 12 were checked on the same date. No code was changed, no packages were installed, no package transactions were run, and no host configuration was changed. No tests were run at that research baseline; v0.2 has tests for its narrowed logging/redaction helpers. Legal references are for design awareness; obtain qualified legal advice before operating any telemetry service.
 
 ## 1. Recommendation
 
@@ -22,7 +22,7 @@
 
 Repository inspection (`git status`, file listing, `go.mod`):
 
-- Only `go.mod` (`module pscku`, `go 1.23`) and documents under `docs/research/` exist; there is no Go source, test suite, logger, diagnostics command, or telemetry code to inspect.
+- At the 2026-12-20 research baseline only `go.mod` (`module pscku`, `go 1.23`) and documents under `docs/research/` existed; v0.2.0 now contains Go source/tests including narrowed logging/redaction helpers, but still no diagnostics/telemetry command or telemetry infrastructure.
 - Existing research contracts already require: private user-only cache/state, no credential-bearing URLs, redaction of URL userinfo/query values, and controlled build logs ([cache-offline.md](cache-offline.md), [external-sources.md](external-sources.md), [aur-workflow.md](aur-workflow.md), [build-sandbox.md](build-sandbox.md)). This document does not change those contracts; it adds a concrete logging/privacy contract consistent with them.
 
 Read-only host probes on the verification host (2026-12-20):
@@ -108,9 +108,9 @@ All fields not shown for an event are disallowed. Suggested events:
 These are examples of the intended shape, not executable samples or implemented output:
 
 ```json
-{"schema_version":"1","ts":"2026-12-20T15:04:05.123Z","level":"INFO","event":"build.finish","app_version":"0.1.0","component":"builder","invocation_id":"c1f6b7e2a4d94e2f8b3c5a6d7e8f9012","seq":42,"operation":"build","result":"failed","error_code":"BUILD_EXIT_4","duration_ms":1234,"sandbox":"bwrap","exit_code":4,"log_retained":true,"redaction_version":"1"}
-{"schema_version":"1","ts":"2026-12-20T15:04:06.001Z","level":"WARN","event":"source.verify","app_version":"0.1.0","component":"external","seq":43,"source_kind":"external","result":"failed","error_code":"SIGNATURE_INVALID","url_origin":"<custom-source>","redaction_version":"1"}
-{"schema_version":"1","ts":"2026-12-20T15:04:07.500Z","level":"ERROR","event":"security.verification_failed","app_version":"0.1.0","component":"cache","seq":44,"operation":"install","error_code":"DIGEST_MISMATCH","path":"<CACHE>/pscku/objects/<digest>","redaction_version":"1"}
+{"schema_version":"1","ts":"2026-12-20T15:04:05.123Z","level":"INFO","event":"build.finish","app_version":"0.2.0","component":"builder","invocation_id":"c1f6b7e2a4d94e2f8b3c5a6d7e8f9012","seq":42,"operation":"build","result":"failed","error_code":"BUILD_EXIT_4","duration_ms":1234,"sandbox":"bwrap","exit_code":4,"log_retained":true,"redaction_version":"1"}
+{"schema_version":"1","ts":"2026-12-20T15:04:06.001Z","level":"WARN","event":"source.verify","app_version":"0.2.0","component":"external","seq":43,"source_kind":"external","result":"failed","error_code":"SIGNATURE_INVALID","url_origin":"<custom-source>","redaction_version":"1"}
+{"schema_version":"1","ts":"2026-12-20T15:04:07.500Z","level":"ERROR","event":"security.verification_failed","app_version":"0.2.0","component":"cache","seq":44,"operation":"install","error_code":"DIGEST_MISMATCH","path":"<CACHE>/pscku/objects/<digest>","redaction_version":"1"}
 ```
 
 Notice that no package name, username, home path, URL query, credential, raw error text, or hostname appears in these examples.
@@ -271,7 +271,7 @@ NIST SP 800-92 covers establishing log management policies/infrastructure and pr
 
 ## 9. Verification plan for a future implementation
 
-No tests exist or were run for this research. When implemented, deterministic tests should cover (using temp dirs, fake clocks, injectable transports/runners; no root, network, real pacman/makepkg, or host mutation):
+No tests were run for this 2026-12-20 research. v0.2.0 has deterministic tests for its narrowed logging/redaction helpers; for the broader design below, when implemented, deterministic tests should cover (using temp dirs, fake clocks, injectable transports/runners; no root, network, real pacman/makepkg, or host mutation):
 
 - **Schema/allowlist:** every emitted event matches the schema; unknown keys/events are rejected or dropped; timestamps are RFC 3339 UTC; line/field/array limits hold; non-UTF-8 and NUL input fail closed.
 - **Canary secrets:** generate values for passwords, tokens, API keys, URL userinfo, sensitive query parameters, `Authorization`/proxy headers, PEM blocks, JWTs, askpass/sudo values, environment variables, config contents, and child stdout/stderr; run them through every log/error/diagnostic path and assert they never appear in any sink or preview; assert marker output; assert sanitizer idempotence and fail-closed behavior on injected sanitizer errors.
@@ -285,8 +285,8 @@ No tests exist or were run for this research. When implemented, deterministic te
 
 ## 10. Limitations and open decisions
 
-- No implementation, benchmarks, or tests exist; all defaults (14 days/5 MiB operational, 90 days/1 MiB audit, 7 days build logs, 30 days raw telemetry) are proposals needing product/security/legal review and may change.
-- CLI command names (`pscku logs`, `diagnostics`, `telemetry on/off`, environment variable names) are illustrative pending CLI design; they are not implemented or guaranteed.
+- At the 2026-12-20 research baseline no Go code, benchmarks, or tests existed; v0.2.0 implements only the narrowed logging/redaction helpers and fixed helper audit with no benchmark/telemetry results. All defaults (14 days/5 MiB operational, 90 days/1 MiB audit, 7 days build logs, 30 days raw telemetry) remain proposals needing product/security/legal review and may change.
+- CLI command names (`pscku logs`, `diagnostics`, `telemetry on/off`, environment variable names) are illustrative pending CLI design; they remain unimplemented in v0.2 and are not guaranteed.
 - pscku v1 should not ship a telemetry endpoint without an owner, privacy notice, security controls, and legal basis. The controller/processor analysis and whether GDPR/ePrivacy or other laws apply are jurisdiction- and deployment-specific; this document is not legal advice.
 - Local logs cannot guarantee integrity or confidentiality against a compromised same-user session, root, malware, backups/snapshots, or filesystem/hardware copies. Hash chains and `shred` do not change that [8][21]. For high-assurance audit, use administrator-managed external logging with separate trust and key control [18][19].
 - Systemd journald defaults are version- and build-dependent; the man pages checked describe systemd 262.2 and may change. Administrator-owned journal configuration is outside pscku's control.

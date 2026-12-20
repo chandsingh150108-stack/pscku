@@ -1,10 +1,6 @@
 # Filesystem and archive-extraction safety for pscku
 
-**Status:** Research and design proposal, dated 2026-12-20. This document specifies
-requirements and invariants for a future implementation. It does not claim that any
-containment helper, extractor, cache guard, or test described here exists or has been
-run. No Go code, test suite, package installation, package transaction, `sudo`/`pkexec`
-invocation, mount, or host configuration change was performed for this research.
+**Status:** Research and design proposal, dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** bounded path/name/URL validation, private `0700`/`0600` no-symlink state/cache/keyring admission, `O_EXCL`/`O_NOFOLLOW` atomic-write/publication helpers, streaming SHA-256 and defensive tar extraction helpers (`internal/archive`), manifest package-location containment, build artifact validation, and root read-only path admission exist with package tests. General untrusted package extraction/installation, privileged staging, and the complete adversarial fixture matrix below are not implemented/exposed; no AUR/external/local package installation exists. No package installation, package transaction, `sudo`/`pkexec` invocation, mount, or host configuration change was performed for the research; see [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md). The body remains design history, not a claim of full implementation.
 
 **Scope:** Filesystem and archive-extraction safety in pscku: untrusted archive and
 metadata pathnames, path traversal and absolute paths, symlink and hardlink attacks,
@@ -49,8 +45,7 @@ check on that date unless noted. Local observations were read-only on the same d
   `5683f8477a0afcc6b331766175a83445b2dcfe89` using the GitHub mirror noted in Section 10
   because the canonical GitLab raw endpoints were not used for line-level reads. Key
   findings were cross-checked against the installed 7.1.0 manual pages.
-- The repository currently has no implementation or tests to inspect. Everything in
-  Sections 5–8 is a proposed contract, not a description of existing behavior.
+- At the 2026-12-20 research baseline the repository had no Go source or tests to inspect; Sections 5–8 were a proposed contract, not a description of existing behavior. v0.2.0 now implements only the narrowed subset noted in the status header, not the full extraction/installation model below.
 
 ## 1. Recommendation
 
@@ -843,9 +838,9 @@ the filesystem safety contract:
   directories; privileged/mount tests are opt-in disposable containers only
   [`test-strategy.md`].
 
-## 8. Adversarial fixtures and test matrix (proposed; not implemented or run)
+## 8. Adversarial fixtures and test matrix (proposal; v0.2 covers only its narrowed subset and the full matrix was not run)
 
-No tests exist in this repository yet; this section is a design for future tests. Fixtures
+At the 2026-12-20 research baseline no tests existed in this repository yet; v0.2.0 has tests for the narrowed subset noted in the status header, while this section remains a design for future broader tests. Fixtures
 should be generated deterministically in Go using `archive/tar`, `archive/zip`,
 `compress/gzip`, and raw header builders where needed (Go's tar writer may normalize some
 fields, so use a small raw tar-header fixture builder for NUL/oversize/invalid cases).
@@ -881,7 +876,7 @@ as verified by those commands; they have not been run.
 
 ## 9. Limitations and open questions
 
-- **No implementation or tests exist yet.** This document does not prove any code is safe.
+- **At the 2026-12-20 research baseline neither Go source nor tests existed yet.** v0.2.0 now has the narrowed helpers/tests noted in the status header; this document does not prove any code path, especially untrusted package extraction/installation, is safe.
   All algorithm and test items are requirements for future work.
 - **Limit values are open policy.** Exact byte/entry/time limits depend on pscku's
   performance budget and package/source expectations; they must be explicit, documented,

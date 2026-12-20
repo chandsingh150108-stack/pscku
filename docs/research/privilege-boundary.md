@@ -1,9 +1,6 @@
 # Privilege separation and elevation boundary for pscku
 
-**Status:** Research and design proposal, dated 2026-12-20. This document defines a proposed
-privilege boundary for pscku; it does not claim that the helper, policy files, or tests
-described here exist or are implemented. No code, package installation, package transaction,
-`sudo`/`pkexec` invocation, or host configuration change was performed for this research.
+**Status:** Research and design proposal, dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** the fixed root-owned non-setuid helper `/usr/lib/pscku/pscku-helper` with closed `install`/`remove`/`full-upgrade` grammar, independent operand validation, fixed `/usr/bin/pacman` argv/env/cwd, mandatory fail-closed audit at `/var/log/pscku/helper-audit.jsonl`, euid-0 refusal for mutations, and fixed `/usr/bin/sudo --` launcher exist with package/CLI tests. doas/pkexec support remains only in the internal elevation library and is not CLI-selectable; no password/askpass/GUI support, helper installer, sudoers/polkit automation, or local/AUR/external installation exists. Policy examples and the full live policy/test matrix below remain proposals; no package installation, package transaction, `sudo`/`pkexec` invocation, or host configuration change was performed for the research. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
 **Scope:** Separation between unprivileged pscku orchestration (queries, previews, AUR
 review/build, cache/state handling) and privileged package operations (`pacman` install,
@@ -544,11 +541,12 @@ sudo/pkexec prompts, and host changes [25][27].
 
 ## 9. Limitations and open questions
 
-- **No implementation or live policy validation.** This is research/design guidance. No
-  helper binary, sudoers/doas/polkit policy, or test exists in the repository yet; no real
-  authentication, setuid behavior, polkit agent, package transaction, or filesystem effect was
-  executed. Sudoers/doas/polkit examples are illustrative and must be validated with the
-  target tool versions and `visudo`/`doas -C`/`pkcheck` before use.
+- **Narrowed implementation, no live policy validation.** v0.2.0 implements the fixed helper
+  boundary noted in the status header with repository tests, but no live sudoers/doas/polkit
+  policy has been validated and no real authentication, setuid behavior, polkit agent, package
+  transaction, or filesystem effect was executed. Sudoers/doas/polkit examples remain
+  illustrative and must be validated with the target tool versions and `visudo`/`doas -C`/
+  `pkcheck` before use.
 - **Root `pacman` remains root-equivalent for package content.** The helper cannot prevent a
   malicious signed package or maintainer script/hook from compromising the host. Official
   signature policy, repository trust, AUR review, and explicit confirmation remain essential;

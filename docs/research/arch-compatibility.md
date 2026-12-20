@@ -1,9 +1,6 @@
 # Arch Linux compatibility and portability constraints for pscku
 
-**Status:** Research and design guidance, dated 2026-12-20. This document proposes
-compatibility boundaries and feature-detection behavior; it does not claim that pscku
-implements them yet. No code, package installation, package transaction, or host
-configuration change was performed for this research.
+**Status:** Research and design guidance, dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** the pure Go stdlib `CGO_ENABLED=0` CLI targets Linux/Arch conventions; host/tool checks in `doctor` and fixed-bwrap build preflight probe user namespaces, seccomp, overlayfs, capability/tool paths, and rootfs/architecture support, failing closed when required capabilities are unavailable. Non-Arch/cross-distro matrices, alternative package managers, and the full compatibility test matrix below are not implemented or verified; no non-Arch support is claimed. No package installation, package transaction, or host configuration change was performed for the research. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
 **Scope:** What environments pscku can reasonably support, how it should detect the
 kernel/userspace capabilities it depends on, and where Arch-specific behavior makes
@@ -543,8 +540,7 @@ canaries should follow `docs/research/test-strategy.md`.
   network, multiple UIDs, kernel modules, devices, or filesystem features not available
   in a rootless sandbox. Such packages need explicit compatibility profiles or an
   administrative backend; they cannot justify weakening the default sandbox.
-- **No commit/implementation:** this is research only; there is no compatibility code to
-  validate. Local observations below are read-only baseline evidence, not test results.
+- **At the 2026-12-20 research baseline there was no compatibility implementation to validate.** v0.2.0 now contains the narrowed Linux/Arch host/tool probes and fail-closed sandbox preflight noted in the status header, while the cross-distribution matrix below remains a proposal. Local observations remain read-only baseline evidence, not compatibility test results.
 
 ## 11. Local evidence baseline (read-only)
 

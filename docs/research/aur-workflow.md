@@ -2,7 +2,9 @@
 
 Research date: 2026-12-20.
 
-This is a design reference for a lightweight, `yay`-like AUR workflow in `pscku`. It documents the external AUR RPC, Git, `.SRCINFO`, and `makepkg` contracts, and recommends a Go client/build-adapter design that can be tested without talking to the real AUR or invoking real `makepkg`/`pacman` transactions. It describes proposed behavior; it does not claim that the repository already implements it.
+**Status:** Research/design reference dated 2026-12-20. **v0.2.0 partial implementation:** AUR RPC `search`/`info`, controlled exact-commit Git retrieval into fresh temporary workspaces (no persistent Git cache), bounded tree/`.SRCINFO` parsing, interactive `aur review`/approval persistence, `.SRCINFO` build/check-dependency diagnostics, and fixed `bwrap` sandboxed `aur build` (no installation) exist in the repository. AUR installation (`aur install` fails closed), opt-in `--syncdeps`/dependency auto-install, alternative build backends/devtools, and persistent build caching are not implemented. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md); the research body below is retained historically and is not a claim of implemented behavior beyond this note.
+
+This is a design reference for a lightweight, `yay`-like AUR workflow in `pscku`. It documents the external AUR RPC, Git, `.SRCINFO`, and `makepkg` contracts, and recommends a Go client/build-adapter design that can be tested without talking to the real AUR or invoking real `makepkg`/`pacman` transactions. It describes proposed behavior; v0.2.0 implements only the subset noted in the status header, and the remaining body is not a claim of implemented behavior.
 
 Official references use the URLs listed in [Sources](#sources). Where a statement came from a live probe of `aur.archlinux.org` or an official document, it is marked with the observation date. Arch Linux explicitly does **not** support AUR helpers; the manual build process and PKGBUILD review remain the user's responsibility ([ArchWiki: AUR helpers](https://wiki.archlinux.org/title/AUR_helpers), [ArchWiki: Arch User Repository](https://wiki.archlinux.org/title/Arch_User_Repository)).
 
@@ -327,7 +329,7 @@ Record an audit entry containing at least: package base, requested split names, 
 
 ## 8. Recommended Go client and build-adapter workflow
 
-The repository currently has only `go.mod` (`module pscku`, Go 1.23); the interfaces below are a concrete design recommendation for upcoming packages, not existing code.
+At the 2026-12-20 research baseline the repository contained only `go.mod` (`module pscku`, Go 1.23); v0.2.0 now has Go source/tests and implements the subset in the status header, while the interfaces below remain a design recommendation.
 
 ### AUR client boundary
 

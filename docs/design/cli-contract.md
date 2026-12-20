@@ -22,6 +22,31 @@ fail-closed. Normative v1 behavior remains the target where not narrowed by
 v0.2; `README.md` and `docs/usage.md` define actual v0.2 behavior. Examples use
 illustrative package versions and outputs.
 
+**v0.2.0 implementation notes (bugfix-verified):** active per-source locks are
+shared at `<state>/pscku/v1/locks/source-<id>.lock` by `source add`/`remove`/
+`enable`/`disable` and online external state/cache commits; online commits also
+acquire the exclusive cache maintenance lock `<cache>/pscku/v1/.lock` shared
+with `repair --cache-maintenance`. Source `location` validation mirrors the
+external loader grammar (remote `https://` host + non-root file path with no
+trailing `/` or empty/dot segments, <=2048 bytes; local clean absolute non-root
+directory with no trailing `/` or empty/`.`/`..` components, <=4096 bytes).
+Manifest filenames and build artifact validation share the allowlist
+`.pkg.tar` plus `.gz/.bz2/.xz/.zst/.lzo/.lrz/.lz4/.lz/.Z`. Oversized Git tree/
+blob output (`ls-tree`/`cat-file` limit overflow) maps `verification.failed`
+with diagnostic `planner.review.unsafe_tree`. Root read-only admission checks
+every existing path component (including `/`) for root ownership, no
+group/world write bits, and no symlink; missing descendants are admitted only
+under already-admitted ancestors. Repair cache maintenance safely validates an
+optional legacy/known `<state>/pscku/v1/sources/locks/` directory (private
+`0700`, owner-only, regular single-link `0600` `source-<valid-id>.lock` entries
+only) and fails closed otherwise. Residual temp-artifact limitation (L1/L2):
+isolated GPG verification uses fresh private `0700`/`0600` `O_EXCL` temp
+homedir/input artifacts in the OS temporary directory (managed keyring remains
+under state/v1/keyrings) and the build runner writes its compiled cBPF seccomp
+filter to a fresh `0600` `O_EXCL` temp file there; all are removed after use,
+preserving offline zero-write for state/cache/locks rather than placing them
+under state/cache v1.
+
 **Scope:** The command surface, option syntax, input validation, source-selection
 options, helper and prompting rules, output streams, machine-readable JSON
 envelope, exit statuses, interaction and elevation rules, XDG paths and
@@ -448,7 +473,7 @@ Schema rules (all fields required; no unknown keys anywhere):
 | `sources` | Array of source objects; unique `id`s; registry order is resolution order. |
 | `id` | Must match `^[a-z0-9][a-z0-9_-]{0,31}$`; reserved names (`official`, `external`, `aur`, `local`) rejected. |
 | `kind` | Exactly `"manifest"` in v1. Any registry `kind` other than `"manifest"` (including historical `"pacman-repo"`) fails closed at load with `policy.source_unsupported` (`5`) until a verified adapter contract exists. |
-| `location` | Remote: absolute `https://` URL with no userinfo/query/fragment/backslash/control. Local: absolute directory path without NUL/control/traversal ambiguity (`manifest` points to the directory containing `manifest.json` and `manifest.json.sig`). Plain HTTP, other schemes, and `file://` URLs are rejected. |
+| `location` | Loader grammar (<=4096 bytes overall). Remote: absolute `https://` URL naming the manifest file with host and non-root file path, no userinfo/query/fragment/backslash/control/encoded path separators or dot segments, no empty/`.`/`..` segments, no trailing `/`; <=2048 bytes. Local: clean absolute non-root directory path without NUL/control/backslash/trailing `/`/empty/`.`/`..` components (`manifest` points to the directory containing `manifest.json` and `manifest.json.sig`). Plain HTTP, other schemes, and `file://` URLs are rejected. |
 | `fingerprints` | Non-empty array of unique full 40- or 64-hex OpenPGP fingerprints, normalized uppercase. v1 rejects unsigned/no-fingerprint sources; local sources require signatures too in this narrower v1 policy. |
 | `allowed_origins` | Array (possibly empty) of exact `https://host[:port]` origins with no path/query/fragment/userinfo; exact-match semantics. |
 | `enabled` | JSON boolean; toggled only by `source enable|disable`. |
@@ -490,8 +515,12 @@ without truncation or repair.
     in the managed keyring; otherwise `source add` fails closed with
     `verification.failed` (`5`).
   - A `manifest` location points to the manifest file (remote) or the directory
-    containing `manifest.json` and `manifest.json.sig` (local). Unsigned or
-    no-fingerprint trust modes are not accepted in v1.
+    containing `manifest.json` and `manifest.json.sig` (local); remote locations
+    must include a host and non-root file path without trailing `/` and are
+    bounded to 2048 bytes, while local locations are clean absolute non-root
+    directories without trailing `/` or empty/`.`/`..` components and bounded
+    to 4096 bytes. Unsigned or no-fingerprint trust modes are not accepted in
+    v1.
   - Success writes the source into the registry in append order with the
     documented default limits and returns `{"source": Source}`. No manifest is
     fetched until a later read-only resolution.
@@ -820,14 +849,14 @@ or planner input construction; no such planner options are generated.
 | Source id | `^[a-z0-9][a-z0-9_-]{0,31}$`; reserved names rejected; not a path component supplied by untrusted content. |
 | Fingerprint | Exactly 40 or 64 hexadecimal characters, no spaces; normalized to uppercase. |
 | Origin | Exact HTTPS origin (`https://host` or `https://host:port`) with no path/query/fragment/userinfo; port decimal 1-65535 if present. |
-| Source location | Remote: absolute `https://` URL with no userinfo/query/fragment/backslash/control. Local: absolute directory path with no NUL/control and no traversal ambiguity. Plain HTTP, other schemes, and `file://` URLs are rejected. |
+| Source location | Loader grammar (<=4096 bytes). Remote: absolute `https://` URL with host + non-root file path, no userinfo/query/fragment/backslash/control/encoded separators or dot segments, no empty/`.`/`..` segments, no trailing `/`; <=2048 bytes. Local: clean absolute non-root directory path with no NUL/control/backslash/trailing `/`/empty/`.`/`..` components. Plain HTTP, other schemes, and `file://` URLs are rejected. |
 | Key file path | Literal path, bounded 4096 bytes, no NUL/control, no `-`, no `~`/env/glob expansion; must resolve to a regular non-symlinked public key file. |
 | Config path | Literal path (relative to startup cwd allowed); no tilde/env/glob expansion; `-`, URL, empty, NUL, and non-regular final target are rejected. |
-| Root path | Absolute existing directory; no NUL/control; canonicalized before display/use; `-` rejected. Under euid 0, the alternate root and all resolved package paths must be root-owned and not user-writable. |
+| Root path | Absolute existing directory; no NUL/control; canonicalized before display/use; `-` rejected. Under euid 0, the alternate root and all resolved package paths must be root-owned, not group/world-writable, and not symlinks on every existing component; missing descendants are admitted only under already-admitted ancestors. |
 | Operation id | 1-128 ASCII bytes matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; random opaque safe filename (no path separators/leading dot/hyphen); not derived from package names. Used only by `repair --acknowledge-operation`. |
 | Plan digest | Exact canonical string `sha256:` followed by 64 lowercase hexadecimal characters; must match a dry-run `data.plan_digest` exactly. |
 | AUR commit | Exact full 40- or 64-lowercase-hex commit SHA; abbreviated refs and branch names rejected. |
-| Limits | At most 256 package targets or 16 search terms per invocation; total operand bytes bounded to 64 KiB; source locations bounded to 2048 bytes; paths bounded to 4096 bytes. Exceeding a limit is a usage error, never truncation. |
+| Limits | At most 256 package targets or 16 search terms per invocation; total operand bytes bounded to 64 KiB; remote source locations bounded to 2048 bytes and all source locations/paths bounded to 4096 bytes (loader-mirrored). Exceeding a limit is a usage error, never truncation. |
 
 All validation failures use exit `2` with `usage.invalid_argument`,
 `usage.invalid_target`, or another applicable specific usage code; `details.field`
@@ -1072,17 +1101,21 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   component and is never used to orchestrate root builds.
 - Root read-only invocations (`search`, `info`, `upgradeable`, `list`, `doctor`,
   `source list`, `aur search`, `aur info`, `version`, `help`, and
-  `install`/`remove`/`upgrade --dry-run`) are allowed only when every accessed
-  config, source registry, managed keyring, alternate root, DB/cache/lock/hook path
-  is root-owned and not group/world-writable, and when no user config/state/cache/
-  log path is read or written. Root invocation ignores `$HOME`/user XDG-derived
-  user config, state, cache, and logs; it never reads a user's registry/keyring or
-  writes user logs/state/approvals. If a requested read-only operation would
-  require a user-owned or non-root path (for example a user `$XDG_CONFIG_HOME`
-  registry/config or `--config` not root-owned), it refuses with
-  `policy.root_execution_denied` (`5`) rather than adopting it. These read-only
-  root admission checks/refusals are side-effect-free and occur before reading
-  file contents or any user state. `version`/`help` never load config.
+  `install`/`remove`/`upgrade --dry-run`) are allowed only when every existing
+  path component (including `/`) of every accessed config, source registry,
+  managed keyring, alternate root, DB/cache/lock/hook path is root-owned, not
+  group/world-writable, and not a symlink, and when no user config/state/cache/
+  log path is read or written. A missing descendant is admitted only when every
+  existing ancestor passes that check (a non-root user cannot create the missing
+  component). Root invocation ignores `$HOME`/user XDG-derived user config,
+  state, cache, and logs; it never reads a user's registry/keyring or writes
+  user logs/state/approvals. If a requested read-only operation would require a
+  user-owned, group/world-writable, or symlinked path (for example a user
+  `$XDG_CONFIG_HOME` registry/config or `--config` not root-owned), it refuses
+  with `policy.root_execution_denied` (`5`) rather than adopting it. These
+  read-only root admission checks/refusals are side-effect-free and occur before
+  reading file contents or any user state. `version`/`help` never load config or
+  access paths.
 - Root invocation never creates caches/locks/logs/state; the only root-owned
   pscku audit record is the helper audit sink written by the helper itself
   (`/var/log/pscku/helper-audit.jsonl`, Section 9.2). The root helper never reads
@@ -1654,7 +1687,13 @@ Additional rules:
 - Bulk cache maintenance is limited to `pscku repair --cache-maintenance`
   (Section 3.10): it operates only on pscku-owned disposable cache temp/orphans/
   usage/quarantine under the exclusive cache-maintenance lock and never touches
-  pacman cache/databases/locks/keyring or package files. Ordinary cache
+  pacman cache/databases/locks/keyring or package files. Online external
+  commits use the shared per-source lock
+  `<state>/pscku/v1/locks/source-<id>.lock` and the same exclusive cache
+  maintenance lock `<cache>/pscku/v1/.lock`; repair also safely validates an
+  optional legacy/known `<state>/pscku/v1/sources/locks/` directory (`0700`,
+  owner-only, regular single-link `0600` `source-<valid-id>.lock` entries only,
+  fail-closed otherwise). Ordinary cache
   read/verify may atomically quarantine only the specific corrupt blob/metadata
   it just verified under short resource+state locks with a reason record (no
   bulk cleanup, usage recomputation, or confirmation). The disposable cache
@@ -2262,7 +2301,7 @@ pscku --json version
   "schema": "pscku.output.v1",
   "ok": true,
   "command": "version",
-  "data": {"name": "pscku", "version": "0.1.0"},
+  "data": {"name": "pscku", "version": "0.2.0"},
   "error": null,
   "warnings": []
 }
@@ -2386,10 +2425,12 @@ pscku --json repair --acknowledge-operation op-abc123 --resolution no-change-ver
 - Exact human formatting, pager policy, localization, and optional future JSON
   streaming/JSON Lines event output are not v1 compatibility promises. Scripts
   must rely on the envelope, exit codes, and stable fields documented above.
-- No implementation or tests were run for this contract; the commands and paths
-  described here must be verified by implementation tests, including canary-secret
-  leakage tests for argv, stderr/stdout, JSON, logs, state, keyring, and cache,
-  plus helper/TTY/unattended/plan-digest/source-registry/offline fixtures.
+- The full v1 contract surface is not entirely implemented or verified; v0.2.0
+  implements the narrowed subset documented in `README.md`/`docs/usage.md` with
+  repository tests, while broader behaviors still require the implementation
+  tests described here, including canary-secret leakage tests for argv, stderr/
+  stdout, JSON, logs, state, keyring, and cache, plus helper/TTY/unattended/
+  plan-digest/source-registry/offline fixtures.
   Tests must cover helper/child stdio mapping (pacman stdout redirected to pscku
   stderr, stdout reserved for data/envelope, unrelated fds closed), canonical
   `Diagnostic` schema/lowercase stages, provider-only choices, AUR approval mode/

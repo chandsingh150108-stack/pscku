@@ -1,9 +1,6 @@
 # CLI user-experience design research for pscku
 
-**Status:** Research and design proposal, dated 2026-12-20. This document proposes a
-command/flag taxonomy, output and prompting conventions, and scripting contract for
-`pscku`. It does not claim that any of this is implemented; the repository currently
-contains no pscku implementation.
+**Status:** Research and design proposal, dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** the CLI implements a narrowed command/option grammar, help/version short-circuits, `pscku.output.v1` JSON envelope, stdout/stderr separation, TTY-only mutation/review/consent gates, prompts, exit-code families, and structured sanitized errors for the commands in [`../usage.md`](../usage.md). Desktop/password/askpass helpers, pager/localization/completion, streaming output, and the full proposed taxonomy/flows below are not implemented (v0.2 uses fixed sudo/helper only). See [`../../CHANGELOG.md`](../../CHANGELOG.md) for the implemented scope; the body is research history, not implemented behavior.
 
 **Scope:** Command and flag structure, discoverability/help, human versus
 machine-readable output, TTY and non-TTY behavior, prompts and non-interactive
@@ -585,7 +582,7 @@ explicit offline mode and visible staleness [cache-offline](cache-offline.md).
 ### Flow A — Interactive discovery, preview, and install
 
 ```sh
-# Illustrative proposed CLI; not implemented in this repository.
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
 pscku search firefox
 pscku info firefox
 pscku --dry-run install firefox     # show resolved plan, no transaction/root
@@ -600,7 +597,7 @@ transaction. If the user declines, exit nonzero (`5`) with no mutation.
 ### Flow B — Read-only automation with JSON
 
 ```sh
-# Illustrative proposed CLI; not implemented in this repository.
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
 set -eu
 pscku --json upgradeable > upgrades.json
 jq -r '.data.items[] | "\(.name) \(.current_version) -> \(.candidate_version)"' upgrades.json
@@ -615,7 +612,7 @@ documented staleness fields in the result.
 ### Flow C — Non-interactive plan then explicit consent
 
 ```sh
-# Illustrative proposed CLI; not implemented in this repository.
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
 pscku --json --dry-run install firefox > plan.json
 # ... review plan.json in automation/approval policy ...
 pscku --no-input --yes --json install -- firefox > result.json
@@ -632,7 +629,7 @@ kept on stderr.
 ### Flow D — Script error handling by category
 
 ```sh
-# Illustrative proposed CLI; not implemented in this repository.
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
 set +e
 pscku --json info -- "$target" > out.json 2> err.log
 rc=$?
@@ -654,7 +651,7 @@ separately. Machine parsers never have to parse localized pacman text.
 ### Flow E — AUR review/build/install separation
 
 ```sh
-# Illustrative proposed CLI; not implemented in this repository.
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
 pscku aur info some-pkg
 pscku aur review some-pkg          # interactive file/diff review and approval
 pscku --no-input --json aur build some-pkg
@@ -694,8 +691,8 @@ CLI/config contract before implementation:
 7. **Streaming output** for long lists/builds; if introduced, define JSON Lines
    explicitly with record types, ordering, and no interleaved human output [7].
 
-No implementation, tests, package transactions, installations, or host changes
-were performed for this research.
+For this research, no code changes, tests, package transactions, installations,
+or host changes were performed.
 
 ## Sources
 

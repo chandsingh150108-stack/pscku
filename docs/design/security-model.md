@@ -17,6 +17,39 @@ CPU/memory/PID enforcement beyond namespaces/tmpfs/timeout/artifact caps
 (no artifact download/install) and `aur install` remains fail-closed; state and
 cache locks are advisory `flock` locks assuming a local filesystem.
 
+**v0.2.0 implementation notes (bugfix-verified):** active per-source locks are
+shared at `<state>/pscku/v1/locks/source-<id>.lock` by `source add`/`remove`/
+`enable`/`disable` and online external state/cache commits; online commits also
+acquire the exclusive cache maintenance lock `<cache>/pscku/v1/.lock` shared
+with `repair --cache-maintenance`. Repair cache maintenance safely validates an
+optional legacy/known `<state>/pscku/v1/sources/locks/` directory (private
+`0700`, owner-only, regular single-link `0600` `source-<valid-id>.lock` entries
+only) and fails closed on unexpected/insecure entries. Source locations mirror
+the external loader grammar (remote `https://` host + non-root file path, no
+trailing `/` or empty/dot segments, <=2048 bytes; local clean absolute non-root
+directory, no trailing `/` or empty/`.`/`..` components, <=4096 bytes).
+Manifest filenames and build artifact validation share the allowlist
+`.pkg.tar` plus `.gz/.bz2/.xz/.zst/.lzo/.lrz/.lz4/.lz/.Z`. Oversized Git
+tree/blob output (`ls-tree`/`cat-file` limit overflow) maps
+`verification.failed` with diagnostic `planner.review.unsafe_tree`. Root
+read-only admission checks every existing path component (including `/`) for
+root ownership, no group/world write bits, and no symlink; missing descendants
+are admitted only under already-admitted ancestors.
+
+**Residual v0.2 temporary-artifact limitation (L1/L2):** external detached-
+signature verification copies the managed public keyring into a fresh private
+GPG homedir (`0700` directory, `0600` `O_EXCL` ring file) and writes
+manifest/signature inputs (`0600` `O_EXCL`) under the OS temporary directory;
+the build runner writes its compiled cBPF seccomp filter to a fresh `0600`
+`O_EXCL` temp file there; all are removed after use. They are intentionally not
+placed under state/cache v1 so offline verification remains zero-write for
+pscku state, cache, and locks; they rely on private modes/O_EXCL and OS temp
+cleanup. Existing v0.2 limits remain: no cgroup CPU/memory/PID enforcement
+beyond namespaces/tmpfs/timeout/artifact caps (cgroup v2 presence probed only),
+no persistent Git cache, no external-artifact or AUR installation, seccomp
+deny-list only for `amd64`/`arm64`, administrator-provisioned rootfs, and no
+build log streaming/retention.
+
 **Scope:** End-to-end threat model and security requirements for pscku v1 across
 official repositories, external signed sources, AUR builds/review, archives,
 desktop integration, state/config/logging, and the elevation boundary. Local,
@@ -256,8 +289,10 @@ Helper audit writes go only to the fixed root-owned sink
 closed before pacman spawn. This is distinct from the unprivileged user-local
 audit log `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`. User-supplied
 external public keys live only at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`
-(`0700` directories, `0600` files, no symlinks; private GPG homedir under
-`$XDG_STATE_HOME/pscku/v1/`); the root helper never reads them.
+(`0700` directories, `0600` files, no symlinks); verification copies the public
+ring into a fresh private `0700` OS-temporary GPG homedir with `0600` `O_EXCL`
+files removed after use (see L1/L2 note in the status header); the root helper
+never reads them.
 
 Additional boundaries:
 
@@ -389,8 +424,11 @@ does one of these is a security defect, not a compatibility trade-off.
   and MUST be side-effect-free. Those commands invoked with euid 0 MUST fail
   closed (`policy.root_execution_denied`) with guidance to run unprivileged, and
   root MUST NOT read or write user config, external registry, keyring, state,
-  cache, or logs. Root read-only operation is allowed only against root-owned
-  paths or refuses; no root orchestration/adoption of user state is permitted.
+  cache, or logs. Root read-only operation is allowed only when every existing
+  path component (including `/`) is root-owned, not group/world-writable, and
+  not a symlink (missing descendants admitted only under already-admitted
+  ancestors); otherwise it refuses. No root orchestration/adoption of user state
+  is permitted.
 - **PRIV-02 — Single fixed minimal privileged component.** The only privileged
   pscku executable is `/usr/lib/pscku/pscku-helper`, packaged root-owned mode
   `0755`, non-setuid/non-setgid, and not writable by non-root. It contains only
@@ -692,11 +730,13 @@ does one of these is a security defect, not a compatibility trade-off.
   by full fingerprint; the CLI writer must use this same path.
 - **INT-07 — External verifier architecture (stdlib-only/no-cgo).** External
   manifest verification MUST fit the Go stdlib-only/no-cgo baseline by invoking
-  fixed absolute `/usr/bin/gpg` with a sanitized child environment, a private
-  user-owned GPG homedir under `$XDG_STATE_HOME/pscku/v1/` (for the source keyring
-  at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, `0700` dirs/`0600` files, no
-  symlinks), and strict `--status-fd` parsing (including all returned signature
-  statuses and explicit expected fingerprint/keyring). Fail closed on
+  fixed absolute `/usr/bin/gpg` with a sanitized child environment, a fresh
+  private `0700` OS-temporary GPG homedir holding a `0600` `O_EXCL` copy of the
+  public ring (for the managed source keyring at
+  `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, `0700` dirs/`0600` files, no
+  symlinks; verification temp artifacts are removed after use), and strict
+  `--status-fd` parsing (including all returned signature statuses and explicit
+  expected fingerprint/keyring). Fail closed on
   expired/revoked/unknown/disabled keys, bad status, spawn/timeout/parse errors,
   ambiguous results, or unexpected output. Never read user `gpg.conf`,
   trustdb/agent sockets, or inherited `GNUPGHOME`, agent, `PATH`, proxy, or
@@ -826,7 +866,8 @@ does one of these is a security defect, not a compatibility trade-off.
   with no symlink. Configuration files follow STATE-02 (non-group/world-writable,
   but need not be unreadable). Public keys for external verification live only
   under `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` directories, `0600`
-  files, no symlinks; private GPG homedir under state/v1); root never reads/adopts
+  files, no symlinks); verification uses a fresh private OS-temporary `0700`
+  homedir with `0600` `O_EXCL` copies removed after use; root never reads/adopts
   them.
 - **STATE-02 — Strict, frozen configuration and external registry.** Load only
   `/etc/pscku/config.json`, `$XDG_CONFIG_HOME/pscku/config.json`, or an explicitly
@@ -897,10 +938,12 @@ does one of these is a security defect, not a compatibility trade-off.
   local files for pscku-owned coordination. Global maintenance, state,
   cache-resource/blob/budget locks are short and MUST NOT be held across
   interactive prompts, network waits, builds, or an elevated pacman child.
-  Documented narrow exception: the per-source refresh lock
-  `locks/source-<id>.lock` may be held across a single source refresh's
-  fetch/verify/commit, but never across prompts, builds, pacman child, or
-  transaction/build gates. The per-canonical-`DBPath` pscku transaction gate is
+  Documented narrow exception: the shared per-source lock
+  `<state>/pscku/v1/locks/source-<id>.lock` (used by source lifecycle actions
+  and online external state/cache commits, which also acquire the exclusive
+  cache maintenance lock `<cache>/pscku/v1/.lock`) may be held across a single
+  source refresh's fetch/verify/commit, but never across prompts, builds,
+  pacman child, or transaction/build gates. The per-canonical-`DBPath` pscku transaction gate is
   the outer mutation gate held from the pre-launch pin/intent section through
   pacman child exit and the short post-run reconciliation section; the build gate
   is held across a build; cache/state locks may nest only in those short boundary
@@ -1139,9 +1182,9 @@ does one of these is a security defect, not a compatibility trade-off.
 
 ## 7. Module responsibility mapping
 
-The names below are logical modules from the planning architecture; the Go
-package layout follows these module names under `internal/` and `cmd/` for the
-v0.1 implementation.
+The names below are logical modules from the planning architecture; the current
+v0.2.0 Go package layout under `internal/` and `cmd/` follows these module names
+for the narrowed implemented surface.
 
 | Module | Security responsibilities | Must not own / assume |
 | --- | --- | --- |
@@ -1174,7 +1217,7 @@ v0.1 implementation.
 | T-03 | **Password capture, exposure, malicious askpass/GUI prompt, `sudo -S` pipe, or auth fallback.** | v1 has no pscku GUI password/askpass/`zenity`/`kdialog`/`sudo -S`/`sudo -A` handling; no inherited `SUDO_ASKPASS`/`ASKPASS`, arbitrary askpass config, `PATH` helper selection, or auth fallback. Authentication is only admin-configured fixed system elevator launching `/usr/lib/pscku/pscku-helper`; pscku handles no secrets; no secrets in logs/errors/notifications (AUTH-01..08, LOG-02, PRIV-05/06). | `backend`, `state` | ST-08, ST-09, ST-21 |
 | T-04 | **Over-broad policy / whole-program root / root reading user state**: setuid helper, `NOPASSWD`/polkit `yes`, generic sudoers/pkexec rules, direct `sudo pacman`, pscku run as root, root reading user config/registry/state/cache/logs. | Only fixed root-owned non-setuid `/usr/lib/pscku/pscku-helper` mode `0755`; admin-authenticated policy targets only helper; euid-0 precheck for mutating/build/state-config-writing commands (including `repair` and `source add/remove/enable/disable`) occurs before any user config/registry/state/logs/network and is side-effect-free; reject non-TTY mutations `policy.unattended_unsupported`; root read-only limited to root-owned paths or refusal; never read/write user paths as root; no policy auto-edit; fail-closed helper checks (PRIV-01..06, AUTH-08). | `backend`, `state` | ST-03, ST-26, ST-27 |
 | T-05 | **Local package path/signature bypass/TOCTOU** (`pacman -U` of user-cache/AUR/external file, config/keyring/root override, mutable cache path). | Helper rejects paths/URLs/`-U` and overrides; v1 has no local/AUR/external artifact install; any such plan fails closed `policy.verified_staging_unavailable` before consent/elevation; future requires root-owned staging + root-side signature verification + root-owned hook-policy enforcement + separate privilege review; preserve `SigLevel`/`GPGDir`; root never trusts user path or prior unprivileged verdict (PRIV-03/07, INT-01/10/11, FS-10, PKG-06). | `backend`, `archive`, `state` | ST-02, ST-03, ST-10, ST-12, ST-15 |
-| T-06 | **Forged, unsigned, tampered, or downgraded metadata/artifact** from mirror/proxy/external source; signature-labeling confusion; unsigned/no-fingerprint source. | Verify exact bytes under effective policy/keyring; official delegate to pacman; external v1 manifest-only rejects unsigned/no-fingerprint and uses fixed `/usr/bin/gpg` with sanitized env/private homedir under state/v1/strict `--status-fd`/explicit fingerprint keyring at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`; fail closed on missing/invalid/unknown/expired/revoked/disabled; official optional unsigned labeled unverified; no auto key fetch or policy weakening (INT-01..08). | `archive`, `backend`, `state` | ST-10, ST-11 |
+| T-06 | **Forged, unsigned, tampered, or downgraded metadata/artifact** from mirror/proxy/external source; signature-labeling confusion; unsigned/no-fingerprint source. | Verify exact bytes under effective policy/keyring; official delegate to pacman; external v1 manifest-only rejects unsigned/no-fingerprint and uses fixed `/usr/bin/gpg` with sanitized env and a fresh private `0700` OS-temporary verification homedir (`0600` `O_EXCL` files, removed after use) over an explicit fingerprint keyring copied from `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` with strict `--status-fd`; fail closed on missing/invalid/unknown/expired/revoked/disabled; official optional unsigned labeled unverified; no auto key fetch or policy weakening (INT-01..08). | `archive`, `backend`, `state` | ST-10, ST-11 |
 | T-07 | **Rollback, replay, equivocation, or cross-source mix-and-match** of validly signed external metadata; silent reset of memory. | Persist source-scoped revision/raw digest; reject lower revision/different bytes at same revision; strict `pscku.sources.v1` registry owner/mode/no-symlink manifest-only; snapshot source ordering/item fields; stale labels; invalidate on source/config/keyring change; `source remove` requires explicit destructive confirmation warning rollback/equivocation memory is lost, never silent reset (INT-05/06/12, STATE-02/08/09, NET-02). | `archive`, `state` | ST-11, ST-17, ST-20, ST-22 |
 | T-08 | **Checksum/size mismatch or poisoned cached artifact** accepted due to filename, Content-Length, mtime, or stale "verified" flag. | Stream exact SHA-256+size; early abort; immutable content-addressed cache; re-verify at use/quarantine; verdict bound to digest/policy/keyring/config; no trust from cache path (INT-02/04/09, STATE-04/08). | `archive`, `state`, `backend` | ST-11, ST-12, ST-18 |
 | T-09 | **Archive path traversal / absolute path / encoded separator / duplicate normalized entry** writing outside staging. | Raw-byte validation; reject absolute/`.`/`..`/NUL/control/ambiguous encodings; fd-relative containment; all-or-nothing reject; no silent sanitization (FS-01..03/09). | `archive`, `aurbuild` | ST-13 |
@@ -1224,7 +1267,7 @@ silently) when the required job expects them.
 | ST-08 | AUTH-01..05, T-03/17/18/27 | V1 no-askpass/no-GUI matrix: inject `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, inherited `SUDO_ASKPASS`/`ASKPASS`, arbitrary askpass/helper path/env, fakebin `zenity`/`kdialog`/`sudo -S`/`sudo -A`/`pkexec`/TTY with canary password bytes; fake helper/elevation logs argv/env/files/errors/stdout/stderr. | pscku never invokes GUI password/askpass/zenity/kdialog/sudo -S/sudo -A, desktop notifications, or PATH/configured helper; authentication only through admin-configured fixed system elevator launching fixed `/usr/lib/pscku/pscku-helper`; canary never in pscku argv/env/files/logs/notifications/errors; non-TTY/`--no-input` mutations fail `policy.unattended_unsupported`; interactive stdio mapping (pacman output to stderr, never stdout) and `--json` envelope-only stdout preserved; cancel/deny distinct; no fallback/retry; no helper/elevation/desktop config keys accepted. |
 | ST-09 | AUTH-02/06/07, T-02/17 | V1 CLI desktop-dormancy matrix with minimal env; PATH contains only test dir/fake `notify-send`/`zenity`/`kdialog`; conflicting X11/Wayland hints; injected `SUDO_ASKPASS`/`ASKPASS`/`PSCKU_DESKTOP_OVERRIDE`/`PSCKU_ELEVATE`/askpass paths; if later explicitly enabled, future notification fixtures with CR/LF/ANSI/markup/oversize and failure/timeout. | v1 CLI emits no desktop notifications and spawns no notify-send/zenity/kdialog/askpass/elevation/session helper; no PATH/SUDO_ASKPASS hijack; if future contract explicitly enabled, only fixed trusted notification path invoked with allowlisted env excluding loader/credential/sudo/elevation/askpass/override variables, untrusted text sanitized, non-fatal failure. |
 | ST-10 | INT-01/03, T-05/06/22 | Fake pacman/runner and fake verifier fixtures for required/optional/unsigned/invalid/unknown/expired/revoked/disabled keys and policy lookup errors; mutate config/keyring/root/DBPath/CacheDir/db.lck/hook_dirs/root_fingerprint/installed set between preview and execute. | No `SigLevel`/keyring/config/path/root override passed; official verification remains pacman; signature failure surfaces original error and stops; official optional unsigned never labeled verified; external unsigned/no-fingerprint rejected; no auto key fetch/trust; stale verdict or any root/cache/DB/lock/hook/`RootIdentity`/`root_fingerprint`/policy change invalidates plan and requires revalidation. |
-| ST-11 | INT-05/06/07/11/12, NET-01..04, T-06/07/08/15/16/28/29 | Checked-in tiny test keys/manifests/artifacts and `pscku.sources.v1` registry fixtures; invalid signatures/bytes; duplicate keys/BOM/unknown fields/trailing data; traversal filenames/URLs/encoded separators; rollback/equivocation; unsigned/no-fingerprint sources; `pacman-repo` kind at add/load; `--key-file` import; fake `/usr/bin/gpg` recording argv/env/status/expiry/revocation/unknown-key; manifest lacking dependency metadata; SSRF/DNS-rebinding/redirect/TLS/corrupt body fixtures. | Registry strict `0600`/`0700` owner/no-symlink, fields validated, unsigned/no-fingerprint rejected, any `pacman-repo` rejected `policy.source_unsupported` exit 5 before network; only exact signed raw bytes accepted via fixed gpg with sanitized env/private homedir under state/v1 (`$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, `0700`/`0600`/no-symlink)/strict `--status-fd` and explicit fingerprint keyring; unknown/expired/revoked/disabled/gpg-config/agent env fail closed; schema all-or-nothing; revision downgrade/equivocation reject; exact SHA-256+size required; SSRF/redirect/TLS fail before commit; dependency-requiring resolution fails closed `policy.metadata_unavailable`; `--key-file` imports only bounded public key material into the state/v1 keyring path without network. |
+| ST-11 | INT-05/06/07/11/12, NET-01..04, T-06/07/08/15/16/28/29 | Checked-in tiny test keys/manifests/artifacts and `pscku.sources.v1` registry fixtures; invalid signatures/bytes; duplicate keys/BOM/unknown fields/trailing data; traversal filenames/URLs/encoded separators; rollback/equivocation; unsigned/no-fingerprint sources; `pacman-repo` kind at add/load; `--key-file` import; fake `/usr/bin/gpg` recording argv/env/status/expiry/revocation/unknown-key; manifest lacking dependency metadata; SSRF/DNS-rebinding/redirect/TLS/corrupt body fixtures. | Registry strict `0600`/`0700` owner/no-symlink, fields validated, unsigned/no-fingerprint rejected, any `pacman-repo` rejected `policy.source_unsupported` exit 5 before network; only exact signed raw bytes accepted via fixed gpg with sanitized env and fresh private `0700` OS-temporary `0600` `O_EXCL` verification homedir/input files removed after use over an explicit fingerprint keyring copied from `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700`/`0600`/no-symlink) with strict `--status-fd`; unknown/expired/revoked/disabled/gpg-config/agent env fail closed; schema all-or-nothing; revision downgrade/equivocation reject; exact SHA-256+size required; SSRF/redirect/TLS fail before commit; dependency-requiring resolution fails closed `policy.metadata_unavailable`; `--key-file` imports only bounded public key material into the state/v1 keyring path without network. |
 | ST-12 | INT-09/10, T-05/08 | Pre-seeded cache with correct, one-byte-changed, truncated, wrong-size, and corrupt-metadata blobs; fake installer/privileged verifier seam. | Cache hit re-verifies digest/size/signature; corrupt entry quarantined/removed and never passed on; unprivileged hash does not authorize root install path; user cache path refused by v1 helper; external/local/AUR artifact install fails `policy.verified_staging_unavailable`. |
 | ST-13 | FS-01..06/09, T-09/10/12 | Synthetic tar/zip/gzip fixtures with `../`, absolute, encoded separators, backslashes, `.`/`..`, duplicates/collisions, symlink/hardlink escapes, devices/FIFOs/sockets, bombs, oversized/deep names; extract into fresh temp tree. | Every malicious archive rejected with no partial publication; no entry written outside staging; valid regular reviewed entries extract safely; no mount/symlink following for hostile archive; cleanup contains no escaped artifacts. |
 | ST-14 | FS-04/05/07, T-10/12 | Archive entries with setuid/setgid/sticky, owner UID/GID, xattrs/ACLs/capabilities, unexpected links, bind mount/mount crossing fixtures; verify post-walk. | Special bits/owner/xattrs/caps never applied; disallowed types/links/mounts rejected; allowed reviewed hardlink only to already-extracted regular file; observed nlink/type/device verified; failure removes/quarantines only owned tree. |
@@ -1247,12 +1290,17 @@ silently) when the required job expects them.
 
 ## 10. Open decisions and limitations
 
-- **No implementation or verification.** These requirements have not been tested
-  against code. The helper path `/usr/lib/pscku/pscku-helper`, closed action
-  grammar, audit sink `/var/log/pscku/helper-audit.jsonl`, and audit modes are
-  fixed by this v1 boundary; exact Go package layout, helper wire encoding, and
-  administrator policy examples remain implementation decisions constrained by
-  the requirements above.
+- **Narrowed v0.2 implementation and verification.** v0.2.0 implements the
+  fixed helper path `/usr/lib/pscku/pscku-helper`, closed action grammar, audit
+  sink `/var/log/pscku/helper-audit.jsonl`, and the narrowed surface described
+  in `README.md`/`docs/usage.md`, with repository tests covering that subset.
+  The broader v1 requirements remain a checklist; no live root/sudo policy,
+  package transaction, or cross-distro compatibility verification is claimed,
+  and exact helper wire encoding/administrator policy examples remain bounded
+  implementation choices. Residual keyring/seccomp temp artifacts (L1/L2) use
+  fresh private OS-temporary `0700`/`0600` `O_EXCL` paths removed after use and
+  are not under state/cache v1, preserving offline zero-write for state/cache/
+  locks.
 - **Toolchain baseline.** `go.mod` currently declares Go 1.23 and stdlib-only/no-
   cgo v1. Safe filesystem containment must use an internal fd-relative layer or a
   reviewed module/toolchain bump; `os.Root` alone is not a complete containment
@@ -1262,8 +1310,9 @@ silently) when the required job expects them.
   not introduce GPGME/cgo for v1.
 - **External keyring details.** The keyring location is fixed at
   `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` directories, `0600` files, no
-  symlinks; private GPG homedir under `$XDG_STATE_HOME/pscku/v1/`) with explicit
-  `--key-file` import only and matching full fingerprints. Remaining keyring
+  symlinks); verification uses a fresh private OS-temporary `0700` GPG homedir
+  with `0600` `O_EXCL` copied ring/input files removed after use (L1/L2), with
+  explicit `--key-file` import only and matching full fingerprints. Remaining keyring
   file-format and import UX details are implementation choices constrained by
   no-network/no-user-gpg-config/fail-closed verification; the CLI writer must use
   the same fixed path.
@@ -1383,11 +1432,11 @@ and subsystem detail, but the following older proposals are not authorized:
 | `wayland.md`, `x11-xfce.md`, and `minimal-runtime.md` GUI password/askpass designs: `zenity --password`/`kdialog`, fixed or arbitrary askpass helpers (`/usr/lib/pscku/pscku-askpass`, `SUDO_ASKPASS`/`sudo.conf`), `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, PATH/`LookPath` helper selection, TTY password fallback, and `sudo -S` stdin secret pipe (wayland also shows `sudo -S`). | Superseded by v1: pscku performs no GUI password, askpass, `zenity`/`kdialog`, `sudo -S`/`sudo -A`, or password capture/forwarding. No `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`, inherited `SUDO_ASKPASS`/`ASKPASS`, arbitrary askpass config, PATH helper selection, or auth fallback chain. Authentication is solely the admin-configured fixed system elevator launching the fixed helper. v1 CLI emits no desktop notifications; the desktop notification/session contract is dormant/deferred/future unless explicitly enabled later. |
 | `minimal-runtime.md` process diagram direct elevator->pacman and askpass helper path; `pacman-backend.md` root-invocation option/direct elevation path. | Same supersession as above: fixed helper is the only elevated executable and user-configurable helper/askpass path is absent. Helper interactive stdio requires stdin+stderr TTYs, redirects pacman stdout to pscku stderr, and keeps `--json` stdout envelope-only. |
 | `aur-workflow.md` and `config-format.md` optional `makepkg --syncdeps`/`--install`, illustrative `makepkg --install --needed --noconfirm`, and `aur.build.install_after_build=true` behavior; backend enum/fallback/external backend proposals in `build-sandbox.md`/`config-format.md`; earlier approval schema without modes. | v1 never executes `makepkg --install`/`--syncdeps`, unsandboxed host makepkg, plain-chroot/fakeroot fallback, or auto-installation of AUR build deps. Recognized closed-schema keys `aur.build.backend` (schema-valid enum `bwrap|nspawn|podman`, default `bwrap`; recognized `nspawn`/`podman` unsupported in v1 -> `sandbox.unavailable` exit 3 before build; invalid enum/type/unknown key -> config errors `config.enum`/`config.type`/`unknown_key` exit 3), `aur.build.network` (default false; effective true fails `policy.refused` exit 5), and `aur.build.install_after_build` (default false; effective true fails `policy.install_after_build_unsupported` exit 5) fail closed before build. Builds use fixed unprivileged `bwrap` with admin-provisioned rootfs containing build/check deps; unmet deps fail `build.failed`/details `planner.build.dependency_unmet` exit 1. Per-build network only via `--allow-network` + explicit interactive TTY (stdin+stderr) approval/audit. AUR approval schema is `files[{path,mode,sha256}]` with mode `100644|100755`; mode/content/commit/rename/delete/link change invalidates. |
-| `external-sources.md` local unsigned repository opt-in, local unsigned pacman-repo opt-in, and unspecified source config location/key import; `signatures.md` GPGME/cgo preference for independent verification; `cache-offline.md` future explicit offline/stale override; earlier keyring base ambiguity. | v1 requires `pscku.sources.v1` at `$XDG_CONFIG_HOME/pscku/sources.json` (`0600`/`0700`, no-symlink); accepts signed manifest sources only and rejects any `pacman-repo` source fail-closed `policy.source_unsupported` (exit 5) at add/load until a verified adapter exists; rejects unsigned/no-fingerprint external sources. External keys live only at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` dirs/`0600` files/no symlinks; private GPG homedir under state/v1) via explicit `--key-file`. Verification uses fixed `/usr/bin/gpg` with sanitized env/private homedir/strict `--status-fd` and explicit fingerprint keyring to stay stdlib-only/no-cgo. `source remove` requires destructive confirmation warning lost rollback/equivocation memory. Offline mode is read-only for mutations (`offline.refused`); stale/missing blocks new plans with no silent override. |
+| `external-sources.md` local unsigned repository opt-in, local unsigned pacman-repo opt-in, and unspecified source config location/key import; `signatures.md` GPGME/cgo preference for independent verification; `cache-offline.md` future explicit offline/stale override; earlier keyring base ambiguity. | v1 requires `pscku.sources.v1` at `$XDG_CONFIG_HOME/pscku/sources.json` (`0600`/`0700`, no-symlink); accepts signed manifest sources only and rejects any `pacman-repo` source fail-closed `policy.source_unsupported` (exit 5) at add/load until a verified adapter exists; rejects unsigned/no-fingerprint external sources. External keys live only at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` dirs/`0600` files/no symlinks) via explicit `--key-file`; verification uses a fresh private `0700` OS-temporary `0600` `O_EXCL` GPG homedir/input copy removed after use (L1/L2). Verification uses fixed `/usr/bin/gpg` with sanitized env/strict `--status-fd` and explicit fingerprint keyring to stay stdlib-only/no-cgo. `source remove` requires destructive confirmation warning lost rollback/equivocation memory. Offline mode is read-only for mutations (`offline.refused`); stale/missing blocks new plans with no silent override. |
 | `hooks-policy.md` proposal to use advisory/unprivileged `guarded`/`strict` hook scanning as a pre-install control for AUR/external packages. | v1 installs only official-repository packages and preserves host pacman/admin hook configuration. pscku makes no advisory hook-security claim; preventing package payloads from overriding admin hook directories is a future/enablement prerequisite only. Static hook inventory is diagnostic only; future local/AUR/external installation remains blocked until the root helper independently enforces a root-owned hook-policy snapshot (guarded/strict allow/deny/mask/validation and PostTransaction same-transaction hooks). |
 | `config-format.md` implication that user config cannot override admin policy because system config is authoritative; earlier security-model wording to the same effect. | Corrected: `config-format.md` defines system config as the base with documented user/profile overrides for `sources.order`, `network`, and `ui`. That is user policy, not a security-boundary weakening. The security boundary is the code-fixed helper path/closed grammar, fixed action set, fixed sandbox, signature rules, and non-configurable controls. The root helper reads no user config, registry, keyring, state, cache, or logs. |
 | Earlier security-model blanket rule "never hold transaction locks across an entire pacman child". | Corrected to the researched model: global/state/cache-resource/blob/budget locks are short and never held across prompts/network/builds/pacman child; the documented narrow exception `locks/source-<id>.lock` may be held across one source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); the per-canonical-`DBPath` pscku transaction gate is the outer mutation gate held from pre-launch pin/intent through pacman child exit and short post-run reconciliation; the build gate is held across a build; cache/state locks may nest only in short boundary sections; durable pins/leases protect referenced artifacts and GC observes them; never unlink active locks or touch pacman's `db.lck`. |
-| `external-sources.md`/`transaction-planner` gap around external artifact installation without dependency metadata and earlier `pacman-repo` adapter availability assumptions. | Manifest v1 lacks dependency metadata; v1 performs no unverified inference. Resolution/installs requiring it fail closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); v1 has no `pacman-repo` adapter and rejects that kind `policy.source_unsupported` at add/load; artifact installation still fails `policy.verified_staging_unavailable` pending root-side staging/verification/hook-policy/review. Future adapter/new schema requires separate design/tests. |
+| `external-sources.md`/`transaction-planner` gap around external artifact installation without dependency metadata and earlier `pacman-repo` adapter availability assumptions. | Manifest v1 lacks dependency metadata; v1 performs no unverified inference. Resolution/installs requiring it fail closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); v1 has no `pacman-repo` adapter and rejects that kind `policy.source_unsupported` at add/load; artifact installation still fails `policy.verified_staging_unavailable` pending root-side staging/verification/hook-policy/review. Future adapter/new schema requires separate design/tests. v0.2.0 additionally shares the per-source lock path `<state>/pscku/v1/locks/source-<id>.lock` for source lifecycle actions and online external commits, coordinates commits with `repair --cache-maintenance` through `<cache>/pscku/v1/.lock`, validates the optional legacy/known `<state>/pscku/v1/sources/locks/` directory safely, mirrors loader location grammar, and shares the manifest/build artifact extension allowlist including `.pkg.tar.lz4`/`.pkg.tar.lz`. |
 | Earlier security-model repair/cache-maintenance wording allowing on-open cleanup/recompute and treating repair as a single monolithic action. | Corrected: ordinary read/verify may atomically quarantine only the specific corrupt blob/metadata it just verified under short resource+state locks with a reason record (narrow exception; no bulk cleanup, no usage rewrite, no confirmation). `pscku repair --cache-maintenance` under exclusive cache maintenance lock + TTY confirmation is the only bulk action (known owned temp/orphan cleanup, usage recompute, corrupt pscku cache quarantine). `pscku repair` state/journal work remains idempotent pscku-owned state only; neither touches pacman cache/DB/locks/package files. |
 
 Historical earlier drafts/proposals of `cli-contract.md` that predated the current

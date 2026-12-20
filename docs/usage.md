@@ -262,6 +262,16 @@ pscku help [command...]
   as euid 0 fails with `policy.root_execution_denied` (exit 5) before side
   effects. `source add`/`remove`/`enable`/`disable` and `aur *` mutations are
   also refused as root before config/state reads.
+- Root read-only invocations (`search`, `info`, `list`, `upgradeable`,
+  `doctor`, `source list`, `aur search`, `aur info`, and `--dry-run` previews)
+  are admitted only when every existing component of each accessed path
+  (including `/` and every config/registry/keyring/state/cache/alternate-root
+  path) is root-owned, not group/world-writable, and not a symlink; a path whose
+  existing ancestors pass that check and whose remaining descendant is missing
+  is admitted, because a non-root user cannot create it. Otherwise the
+  invocation fails `policy.root_execution_denied` (exit 5) before reading file
+  contents or side effects. `version` and `help` never load config or access
+  paths.
 - `--no-config` disables config/profile discovery and the source registry; in
   auto search/info it removes external from the effective source order without
   a warning, while explicit `--source external` fails closed with
@@ -675,10 +685,16 @@ pscku source add <id> <location> --fingerprint <40-or-64-hex> [...] \
 - `<id>` matches `^[a-z0-9][a-z0-9_-]{0,31}$` and cannot be a reserved name
   (`official`, `external`, `aur`, `local`). Duplicate IDs fail `source.exists`
   (exit 5) before further keyring work.
-- `<location>` is an absolute `https://` manifest URL (with a file path, no
-  credentials/query/fragment) or an absolute local directory path containing
-  `manifest.json` and `manifest.json.sig`. No network fetch or local manifest
-  read is performed by `source add`.
+- `<location>` matches the external loader grammar and is bounded to 4096 bytes
+  overall. Remote: an absolute `https://` URL naming the manifest file with a
+  host and non-root file path, no credentials/userinfo, query, fragment,
+  backslash, control characters, encoded path separators/dot segments
+  (`%2e`/`%2f`/`%5c`/`%00`), or empty/`.`/`..` path segments, and not ending in
+  `/`; remote locations are bounded to 2048 bytes. Local: a clean absolute
+  directory path (not `/`) containing `manifest.json` and
+  `manifest.json.sig`, with no backslash, control characters, trailing `/`, or
+  empty/`.`/`..` components. No network fetch or local manifest read is
+  performed by `source add`.
 - `--fingerprint` is required at least once; each is 40 or 64 hex characters
   (case-insensitive input normalized uppercase) and duplicates are rejected.
 - `--allowed-origin` is an optional repeatable exact `https://host[:port]`
@@ -695,10 +711,11 @@ pscku source add <id> <location> --fingerprint <40-or-64-hex> [...] \
 - `--kind` accepts `manifest`; `--kind pacman-repo` is recognized but rejected
   with `policy.source_unsupported` (exit 5) before config/state side effects. No
   unsigned or keyless external source is accepted.
-- `source add` acquires a persistent per-source lifecycle lock at
+- `source add` acquires the shared persistent per-source lock at
   `<state>/pscku/v1/locks/source-<id>.lock` (0600, bounded 2-second wait; busy
-  fails `environment.lock_busy`, exit 3). If the registry write fails after a
-  newly created managed keyring was published, the new keyring directory is
+  or cancellation fails `environment.lock_busy`, exit 3). The registry and
+  keyring state are rechecked under the lock. If the registry write fails after
+  a newly created managed keyring was published, the new keyring directory is
   removed and the lock file remains.
 - `source add` is a mutating command: euid 0 is refused
   (`policy.root_execution_denied`, exit 5).
@@ -742,6 +759,9 @@ pscku source disable <id>
 - Toggles `enabled` in the registry. Enabling an enabled source or disabling a
   disabled source is an idempotent success. Missing ID fails `source.not_found`
   (exit 4); invalid ID is `usage.invalid_argument` (exit 2).
+- Uses the shared persistent per-source lock at
+  `<state>/pscku/v1/locks/source-<id>.lock` when state is available (bounded
+  2-second wait; busy/cancellation fails `environment.lock_busy`, exit 3).
 - Mutating command: euid 0 is refused `policy.root_execution_denied` (exit 5).
 - JSON `data`: `{"source":{...}}`.
 
@@ -755,7 +775,7 @@ pscku source remove <id>
   confirmation prompt (default/cancel). `--yes` is not accepted for `source
   remove` (usage error exit 2). Non-TTY/`--no-input` fails `consent.required`
   (exit 5) without deleting anything; wrong ID cancels (`cancelled`, exit 5).
-- On confirmation, acquires the per-source lifecycle lock at
+- On confirmation, acquires the shared persistent per-source lock at
   `<state>/pscku/v1/locks/source-<id>.lock`, records a consent record at
   `<state>/pscku/v1/consents/source-remove-<id>-<random>.json`, deletes the
   registry entry, pscku-owned source state at
@@ -843,9 +863,11 @@ Ordering and gates:
    `/usr/bin/git` fetches the exact `--commit` or resolves remote `HEAD` and
    fetches that exact commit. Branch tips are never substituted for an explicit
    commit; missing commits/files fail `review.not_found` (exit 4);
-   unsafe/oversized trees or blobs fail `verification.failed` (exit 5). Git
-   runs without a shell, with isolated hooks/config/protocol/credential
-   settings and a fresh workspace that is removed on exit.
+   unsafe/oversized trees or blobs, including `ls-tree`/`cat-file` output-limit
+   overflows, fail `verification.failed` (exit 5) with diagnostic
+   `planner.review.unsafe_tree`. Git runs without a shell, with isolated
+   hooks/config/protocol/credential settings and a fresh workspace that is
+   removed on exit.
 5. The validated commit tree is read (regular blobs only, modes `100644`/
    `100755`, safe relative paths, no symlinks/submodules; limits: 10,000 tree
    entries, 4,096-byte paths/256 components, 64 MiB per blob, 256 MiB total).
@@ -1050,9 +1072,11 @@ Ordering and gates:
 12. Output artifact validation (`CollectArtifacts`) opens the output directory
     without following symlinks, rejects unexpected entries/symlinks/non-regular
     files/hard-linked or changing files, ignores regular `.log` files only up
-    to 64 MiB, requires package artifacts with standard makepkg `.pkg.tar*`
-    extensions matching an expected package name prefix from `.SRCINFO`
-    (defaulting to pkgbase), rejects zero/oversized files, enforces at most 128
+    to 64 MiB, requires package artifacts with the shared standard makepkg
+    extension allowlist — `.pkg.tar` optionally compressed with `.gz`, `.bz2`,
+    `.xz`, `.zst`, `.lzo`, `.lrz`, `.lz4`, `.lz`, or `.Z` — matching an
+    expected package name prefix from `.SRCINFO` (defaulting to pkgbase),
+    rejects zero/oversized files, enforces at most 128
     artifacts, 4 GiB per file, 16 GiB total, scans at most 512 entries, requires
     at least one artifact, and returns sorted `{"filename","sha256","size"}`
     metadata. Failure maps `build.failed` (exit 1) with diagnostic
@@ -1175,7 +1199,13 @@ pscku repair [--checkpoint] [--quarantine] [--release-pins] \
     (`0600`, single-link regular, owner, bounded), strict state schema, and
     filename/source-id binding; corrupt, unsupported, or insecure source state
     fails closed (`state.corrupt` exit 1 or `environment.permission` exit 3)
-    with no cache changes. Under the cache lock it:
+    with no cache changes. It also validates the optional legacy/known
+    `<state>/pscku/v1/sources/locks/` directory as a private `0700` owner-only
+    non-symlink directory containing only regular, single-link, `0600`
+    owner-owned entries named `source-<valid-id>.lock`; unexpected or insecure
+    entries fail closed in the same way with no cache changes. Active per-source
+    locks live at `<state>/pscku/v1/locks/source-<id>.lock` and are not
+    bulk-maintained. Under the cache lock it:
     - removes owned temp leftovers under `tmp/` and unreferenced owned
       workspaces under `workspaces/`;
     - verifies canonical blobs under `blobs/sha256/<2-hex>/<62-hex>`,
@@ -1230,6 +1260,17 @@ use an advisory sidecar lock at `sources.json.lock` and atomic temp+fsync+
 rename+dir-fsync; stdout/state never contain raw manifest bytes beyond private
 cache blobs.
 
+Source lifecycle mutations (`source add`, `source remove`, `source enable`,
+`source disable`) also serialize on the shared persistent per-source lock
+`<state>/pscku/v1/locks/source-<id>.lock` (`0600`, bounded 2-second wait;
+busy/cancellation fails `environment.lock_busy`, exit 3; never unlinked;
+`enable`/`disable` acquire it when state is available). Online external
+state/cache commits hold that same per-source lock and then acquire the
+exclusive cache maintenance lock `<cache>/pscku/v1/.lock` shared with
+`repair --cache-maintenance`, so cache maintenance cannot observe a partially
+committed external source; lock-busy maps `environment.lock_busy` (exit 3).
+There is no separate `sources/locks` commit lock path.
+
 Schema `pscku.sources.v1` (all fields required; no unknown keys anywhere):
 
 ```json
@@ -1261,7 +1302,7 @@ Schema `pscku.sources.v1` (all fields required; no unknown keys anywhere):
 | `sources` | Array of source objects; unique `id`s; registry order is resolution order. Disabled sources are skipped (no items, no freshness). |
 | `id` | `^[a-z0-9][a-z0-9_-]{0,31}$`; reserved `official`, `external`, `aur`, `local` rejected. |
 | `kind` | Exactly `manifest`; any other value (including `pacman-repo`) fails closed `policy.source_unsupported` (5). |
-| `location` | Remote: absolute `https://` URL naming the manifest file, no credentials/query/fragment/backslash/control. Local: absolute directory path; the external loader requires a clean non-root directory containing fixed `manifest.json` and `manifest.json.sig`. Plain HTTP, other schemes, and `file://` are rejected. |
+| `location` | Loader grammar (all locations <=4096 bytes). Remote: absolute `https://` URL naming the manifest file with a host and non-root file path, no credentials/query/fragment/backslash/control/encoded path separators or dot segments, no empty/`.`/`..` segments, no trailing `/`; <=2048 bytes. Local: clean absolute non-root directory path containing fixed `manifest.json` and `manifest.json.sig`, no backslash/control/trailing `/`/empty/`.`/`..` components. Plain HTTP, other schemes, and `file://` are rejected. |
 | `fingerprints` | Non-empty unique full 40- or 64-hex OpenPGP fingerprints, normalized uppercase; local sources also require signatures and at least one fingerprint. |
 | `allowed_origins` | Array (possibly empty) of exact `https://host[:port]` origins with no path/query/fragment/userinfo; exact-match origins for absolute remote package URLs. |
 | `enabled` | JSON boolean toggled by `source enable|disable`. |
@@ -1331,7 +1372,9 @@ Validation and trust rules:
   external package is installable.
 - Detached OpenPGP signature is verified over the exact raw manifest bytes
   before JSON parsing, using the managed per-source public keyring copied into
-  a fresh isolated private GPG homedir and the configured fingerprints. Missing
+  a fresh isolated private GPG homedir (OS-temporary `0700` dir with `0600`
+  `O_EXCL` manifest/signature/keyring files, removed after verification; see
+  limitations) and the configured fingerprints. Missing
   signatures, wrong/unknown/expired/revoked keys, fingerprint mismatch, secret
   keys, malformed keys, or size overflow fail `verification.failed` (exit 5).
   Keys are never fetched automatically.
@@ -1345,7 +1388,9 @@ Validation and trust rules:
   `<cache>/pscku/v1/blobs/sha256/<first-2-hex>/<remaining-62-hex>` (0600 temp,
   fsync, atomic rename, mode `0400`), then atomically write
   `<state>/pscku/v1/sources/<id>.json` (0600 temp+fsync+rename+dir fsync; dir
-  0700) under a persistent commit lock. The state schema
+  0700) while holding the shared per-source lock
+  `<state>/pscku/v1/locks/source-<id>.lock` and the exclusive cache maintenance
+  lock `<cache>/pscku/v1/.lock`. The state schema
   `pscku.source.state.v1` is strict JSON with fields:
 
 ```json
@@ -1487,14 +1532,13 @@ sidecar files that are intentionally never unlinked.
 | Registry lock | `<config>/pscku/sources.json.lock` | Persistent `0600` advisory sidecar lock for registry writes. |
 | Durable state root | `<state>/pscku/v1/` | Private `0700` directories/files per pscku rules. |
 | Source state | `<state>/pscku/v1/sources/<id>.json` | Strict `pscku.source.state.v1` accepted manifest/signature blobs, revision, and config fingerprint; created/updated on successful online external load; removed by `source remove` after exact-ID confirmation; protected read-only by `repair --cache-maintenance`. |
-| Source lifecycle locks | `<state>/pscku/v1/locks/source-<id>.lock` | Persistent `0600` lock used by `source add`/`source remove` (bounded wait; busy is `environment.lock_busy`). |
-| External commit locks | `<state>/pscku/v1/sources/locks/source-<id>.lock` | Persistent `0600` lock used to serialize online external state/cache commits. |
+| Per-source locks | `<state>/pscku/v1/locks/source-<id>.lock` | Shared persistent `0600` lock used by `source add`/`remove`/`enable`/`disable` and online external state/cache commits (bounded 2-second wait; busy/cancellation is `environment.lock_busy`; never unlinked). Online commits additionally take `<cache>/pscku/v1/.lock`. Repair accepts and validates an optional legacy/known `<state>/pscku/v1/sources/locks/` directory safely. |
 | Managed keyring | `<state>/pscku/v1/keyrings/<id>/` | Per-source private `0700` dir/`0600` files, public keys only, no symlinks; managed by fixed `/usr/bin/gpg`. |
 | Approvals | `<state>/pscku/v1/approvals/<approval-key>.json` | Strict `pscku.aur.approval.v1` (`0700` dir, `0600` file, no symlinks); `<approval-key>` = lowercase SHA-256 hex of `pkgbase + "\x00" + commit`. Saved once atomically under persistent lock `<approval-key>.json.lock`. |
 | Consents | `<state>/pscku/v1/consents/<ref>.json` | `pscku.consent.v1` (`0600`); `source remove` records `source-remove-<id>-<random>.json` (`SOURCE_REMOVE`); approved network builds record `aur-build-network-<random>.json` (`AUR_BUILD_NETWORK`). |
 | Operations/pins/state lock | `<state>/pscku/v1/{ops,pins,locks}/` | Operation journal checkpoints/events, pins/leases, and persistent `locks/state.lock` used by repair. |
 | Quarantine | `<state>/pscku/v1/quarantine/` | Preserved corrupt state/journal items with reason records from repair. |
-| Cache root | `<cache>/pscku/v1/` | Private disposable pscku-owned cache. v0.2 CLI stores accepted external manifest/signature blobs at `blobs/sha256/<2-hex>/<62-hex>` (immutable `0400`). `tmp/`, `workspaces/`, `entries/`, `locks/`, `quarantine/`, and repair-derived `usage.json`/`.lock` support repair maintenance; AUR review/build workspaces are private temporary directories under the system temporary directory, not under this cache. There is no persistent Git cache and no cache budget/GC command beyond `repair --cache-maintenance`. |
+| Cache root | `<cache>/pscku/v1/` | Private disposable pscku-owned cache. v0.2 CLI stores accepted external manifest/signature blobs at `blobs/sha256/<2-hex>/<62-hex>` (immutable `0400`). `tmp/`, `workspaces/`, `entries/`, `locks/`, `quarantine/`, and repair-derived `usage.json` support repair maintenance; `.lock` is the exclusive cache maintenance/online-commit lock. AUR review/build workspaces are private temporary directories under the system temporary directory, not under this cache. There is no persistent Git cache and no cache budget/GC command beyond `repair --cache-maintenance`. |
 | Reserved logs | `<state>/pscku/logs/pscku.log`, `<state>/pscku/logs/pscku-audit.log` | Paths defined by internal helpers, but the v0.2 CLI does not wire structured logging to these files and does not claim tamper-proof logs. |
 | Helper audit | `/var/log/pscku/helper-audit.jsonl` | Fixed root-owned `0600` file in `0700` directory; mandatory helper audit sink; JSONL schema `pscku.helper.audit.v1`. |
 | Build rootfs template | `/usr/lib/pscku/buildroot` | Fixed administrator-provisioned read-only template (`/usr/bin/makepkg`, `/etc/makepkg.conf`, `/var/lib/pacman/local`); never created/modified by pscku. |
@@ -1510,6 +1554,11 @@ root audit sink and runs pacman against the host's configured pacman policy.
 - **No root orchestration.** Mutating commands refuse euid 0 before side
   effects. The only privileged path is the fixed non-setuid helper launched via
   fixed `/usr/bin/sudo --`.
+- **Root read-only admission.** euid-0 read-only commands check every existing
+  path component (including `/`) for root ownership, no group/world write bits,
+  and no symlink; missing descendants are admitted only under already-admitted
+  ancestors. Failures return `policy.root_execution_denied` (exit 5) before
+  reading file contents or side effects.
 - **Closed helper grammar.** Helper accepts exactly `install <targets...>` (one
   to 256 targets, optional official `repo/`), `remove <exact names...>`, and
   `full-upgrade` (no operands). It independently rejects raw options,
@@ -1534,19 +1583,28 @@ root audit sink and runs pacman against the host's configured pacman policy.
   approval parsing with size/duplicate/trailing-data limits,
   ownership/mode/no-symlink admission, atomic locked writes, private state/
   keyring/cache permissions, content-addressed immutable blobs, persistent
-  advisory locks on local filesystems, and public-key-only validation through
-  fixed `/usr/bin/gpg` with sanitized environment and isolated verification
-  homedir.
+  advisory locks on local filesystems (shared per-source
+  `<state>/pscku/v1/locks/source-<id>.lock`; exclusive cache maintenance/
+  commit `<cache>/pscku/v1/.lock`; online commits hold both in order), and
+  public-key-only validation through fixed `/usr/bin/gpg` with sanitized
+  environment and isolated verification homedir. Repair cache maintenance
+  safely validates the optional legacy/known `<state>/pscku/v1/sources/locks/`
+  directory (`0700`, owner-only, regular `0600` `source-<valid-id>.lock`
+  entries only) and fails closed on unexpected or insecure entries.
 - **External source integrity.** Signed-manifest v1 verification over exact raw
   bytes with configured full fingerprints; no automatic key fetch, TOFU, or
   unsigned mode; rollback/equivocation/config-change rejection; HTTPS-only
   SSRF-bounded fetching with no redirects and pinned validated addresses;
   contained local-directory references; bounded metadata parsing/limits;
-  offline replay re-verifies state/cache consistency and labels offline/stale.
+  loader-identical location grammar; artifact filename extension allowlist
+  shared with build output validation; offline replay re-verifies state/cache
+  consistency, performs no state/cache/lock writes, and labels offline/stale.
 - **AUR review gate.** Fresh controlled Git workspace (no shell, no hooks/
   submodules/protocols except HTTPS, no credentials, bounded outputs/timeouts,
   exact commit verification, no persistent cache); validation of tree paths/
-  modes/sizes and `.SRCINFO` pkgbase match; complete file/diff/risk presentation
+  modes/sizes and `.SRCINFO` pkgbase match (oversized tree/blob output limit
+  overflows map `verification.failed` with diagnostic
+  `planner.review.unsafe_tree`); complete file/diff/risk presentation
   over stdin+stderr TTY; exact literal `approve` required; durable approval
   record binds exact pkgbase/commit and per-file path/mode/SHA-256; prior
   diffs/warnings bounded and fail-closed; JSON stdout kept envelope-only.
@@ -1560,7 +1618,9 @@ root audit sink and runs pacman against the host's configured pacman policy.
   recorded before execution; `.SRCINFO` build/check dependency diagnostics
   against the provisioned rootfs without auto-install; fixed makepkg args with
   no install/syncdeps/noconfirm/bypass flags; wall-clock timeout/process-group
-  kill; bounded artifact validation; temp cleanup; no installation.
+  kill; bounded artifact validation against the shared extension allowlist
+  (`.pkg.tar` plus `.gz/.bz2/.xz/.zst/.lzo/.lrz/.lz4/.lz/.Z`) with regular-file/
+  no-symlink checks; temp cleanup; no installation.
 - **Offline/security refusals.** Offline official mutations fail
   `offline.refused`; real mutations with `--root` fail
   `policy.root_override_denied`; unsupported external/pacman-repo selections
@@ -1609,6 +1669,20 @@ root audit sink and runs pacman against the host's configured pacman policy.
   discarded (logs are not streamed), temporary output is removed on exit, and
   only artifact metadata (`filename`, `sha256`, `size`) is reported. Build
   success reports metadata only; it never stages artifacts for installation.
+- **Residual temporary artifacts (L1/L2).** Isolated GPG verification uses
+  fresh private `O_EXCL` temporary artifacts in the OS temporary directory: a
+  `0700` verification homedir with `0600` copied public ring/input files (the
+  managed keyring itself remains under `<state>/pscku/v1/keyrings/<id>/`). The
+  build runner writes its compiled cBPF seccomp filter to a fresh `0600`
+  `O_EXCL` temp file there. All are removed after use. This preserves offline
+  zero-write for pscku state/cache/locks, but these temp artifacts are not under
+  state/cache v1 and therefore rely on OS temp-directory privacy/cleanup plus
+  the enforced private modes/no-follow checks. Existing v0.2 limits also
+  remain: no cgroup CPU/memory/PID enforcement beyond
+  namespaces/tmpfs/timeout/artifact caps (cgroup v2 presence is probed only),
+  no persistent Git cache, no external-artifact or AUR installation, seccomp
+  deny-list only for `amd64`/`arm64`, administrator-provisioned build rootfs,
+  and no build log streaming/retention.
 - **No unattended mutations and no `--noconfirm`.** Official non-TTY/piped/
   `--no-input` mutations fail closed; `aur review` and network-enabled builds
   require interactive TTYs; `source remove` and `repair` require typed/explicit
@@ -1662,7 +1736,11 @@ root audit sink and runs pacman against the host's configured pacman policy.
   the new digest/plan.
 - **`policy.root_execution_denied` (exit 5):** do not run pscku with `sudo`.
   Run the CLI as an unprivileged user; only the helper is elevated by sudo.
-  This also applies to `source`, `aur`, and `repair` mutations.
+  This also applies to `source`, `aur`, and `repair` mutations. For an
+  euid-0 read-only invocation, every existing component of accessed config/
+  registry/keyring/state/cache/alternate-root paths must be root-owned, not
+  group/world-writable, and not a symlink; missing descendants are admitted
+  only under already-admitted ancestors.
 - **`config.permission` / `config.unreadable` (exit 3):** ensure config/registry
   files are regular, not group/world-writable, owned by root (system) or your
   UID (user), and not symlinked to unsafe locations.
@@ -1679,9 +1757,11 @@ root audit sink and runs pacman against the host's configured pacman policy.
   changed; `source remove` (with exact-ID confirmation) then `source add`
   restores a fresh state/keyring and resets rollback memory. Cache
   maintenance fails closed if source state is corrupt/insecure.
-- **`environment.lock_busy` (exit 3):** another pscku process holds the
-  per-source lifecycle/commit or state/cache lock; wait and retry. Persistent
-  `source-<id>.lock` files are expected and are not removable stale locks.
+- **`environment.lock_busy` (exit 3):** another pscku process holds a shared
+  per-source lock, cache maintenance/commit lock, build gate, or state/cache
+  lock; wait and retry. Persistent `source-<id>.lock` files under
+  `<state>/pscku/v1/locks/` and cache/state `.lock` files are expected and are
+  not removable stale locks.
 - **`source.unavailable` (exit 3) with `--source external`:** if
   `--no-config` was used, external sources are disabled intentionally; otherwise
   check `source list`, enabled state, manifest URL/transport availability, and

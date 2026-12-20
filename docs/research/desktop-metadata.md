@@ -1,9 +1,6 @@
 # Freedesktop/XFCE Desktop Metadata Research for pscku
 
-**Status:** Research and proposed metadata contract, dated 2026-12-20. No production
-code, package installation, package transaction, or host configuration change was
-performed for this document. Proposed files below are not installed assets and no
-pscku implementation exists in this repository at this baseline.
+**Status:** Research and proposed metadata contract, dated 2026-12-20, historically retained below. **v0.2.0 implementation status:** the v0.2 CLI ships no desktop metadata/assets, `.desktop` entries, icons, AppStream metainfo, D-Bus services, polkit actions, tray/notifications, or GUI/password helpers; it remains a one-shot unprivileged CLI using fixed `/usr/bin/sudo` only. All proposed files and checks below remain deferred design proposals, not installed assets or implemented behavior. No production desktop code, package installation, package transaction, or host configuration change was performed for this research. See [`../usage.md`](../usage.md) for the actual v0.2 CLI surface.
 
 **Scope:** Application identity and reverse-DNS naming, `.desktop` entries and
 actions, icons and theming metadata, XDG base-directory placement, AppStream
@@ -469,7 +466,7 @@ license recommended by AppStream for simple, permissively combinable metadata. [
   <url type="bugtracker">https://example.org/pscku/issues</url>
 
   <releases>
-    <release version="0.1.0" date="2026-12-20">
+    <release version="0.2.0" date="2026-12-20">
       <description>
         <p>Initial release.</p>
       </description>

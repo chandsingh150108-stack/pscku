@@ -1,6 +1,6 @@
 # pscku test strategy
 
-**Status:** Research and design proposal. The repository currently contains only `go.mod` and design-research documents; there is no Go source, test harness, fixture tree, or CI workflow yet. This document proposes the test system; it does not claim those tests exist.  
+**Status:** Research and design proposal, historically retained below. **v0.2.0 partial implementation:** the repository now contains Go source and deterministic tests (unit/contract/regression/v0.2 tests with fake runners, temp dirs, and no root/network/real package transactions) plus a CI workflow running fmt-check, vet, race tests, build, and checksum verification. Opt-in real pacman/privileged/container compatibility suites, broader fuzz/performance/fixture matrices, and the full rollout/CI hardening plan below remain proposals; see [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Date:** 2026-12-20  
 **Scope:** Unit, contract, integration, end-to-end, security, and performance testing for pscku across its planned official-repository, AUR, external-source, desktop, and privilege boundaries.
 
@@ -419,8 +419,8 @@ Additional determinism rules: use `t.Cleanup` for servers, temp helpers, and chi
 
 ## 9. Limitations and open questions
 
-- The repository has no implementation, tests, fixtures, or CI yet; all paths, command examples, env names, and guard snippets are proposals to adapt to the eventual CLI/package structure. Existing design documents explicitly leave some CLI/config names open; security invariants must survive renaming.[27][28][29][30][31]
-- No implementation tests were run for this research task, and no local container runtime (Docker/Podman) was available to validate the proposed container sandbox commands; `bwrap`/`unshare`/`systemd-nspawn` were present but their use in target CI runners depends on kernel/unprivileged-namespace configuration and must be smoke-tested there.
+- At the 2026-12-20 research baseline the repository had no Go source, tests, fixtures, or CI; paths, command examples, env names, and guard snippets here are proposals to adapt to the CLI/package structure. v0.2.0 now has Go source/tests/CI for its narrowed implementation, while the broader suite below remains future work; security invariants survive renaming.[27][28][29][30][31]
+- No tests were run for this research task, and no local container runtime (Docker/Podman) was available to validate the proposed container sandbox commands; `bwrap`/`unshare`/`systemd-nspawn` were present but their use in target CI runners depends on kernel/unprivileged-namespace configuration and must be smoke-tested there.
 - Verifying real pacman behavior in compatibility/privileged suites depends on pinned container images and download-user/permission behavior for pacman 7.x; local fixture details must be validated when those suites are implemented. The baseline verified host was pacman 7.1.0/libalpm 16.0.1; derivative/older pacman versions may differ in flags, output, and sandbox settings.
 - Go 1.23 is the declared module baseline. Newer APIs mentioned as future options (`os.Root`, `T.Context`/`T.Chdir`, `B.Loop`, `httptest.NewTestServer`) are not available without a deliberate toolchain/module bump; any adoption needs compatibility tests and documentation. Go 1.23 may be outside current support windows; CI should still test a current supported Go version alongside the declared minimum.
 - Fuzz execution and `govulncheck` network/database behavior were not exercised here; CI must define explicit network policy, time budgets, artifact retention, and triage ownership for findings. Security tools reduce risk; they do not prove absence of vulnerabilities (`vet` is heuristic, `govulncheck` has reflect/unsafe/call-graph limitations).[9][10]
@@ -428,7 +428,7 @@ Additional determinism rules: use `t.Cleanup` for servers, temp helpers, and chi
 
 ## 10. Sources
 
-All external URLs below were accessed on **2026-12-20** unless otherwise noted. Repository research documents were read on 2026-12-20 and describe planned contracts, not implemented tests.
+All external URLs below were accessed on **2026-12-20** unless otherwise noted. Repository research documents were read on 2026-12-20 and describe planned contracts from that baseline; v0.2.0 tests cover only the narrowed implementation noted in the status header, not every planned contract.
 
 1. Go standard library, `testing` package documentation (T.TempDir, T.Setenv, T.Cleanup, Fuzzing, benchmarks, parallelism restrictions): <https://pkg.go.dev/testing>. Accessed 2026-12-20.
 2. Go command documentation, `cmd/go` (Test packages, Testing flags, `-count=1`, `-shuffle`, `-fuzz`, build/test caching, `testdata` handling): <https://pkg.go.dev/cmd/go>. Accessed 2026-12-20.

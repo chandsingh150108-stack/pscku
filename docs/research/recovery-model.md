@@ -1,10 +1,10 @@
 # pscku crash recovery and failure-reconciliation model
 
-**Status:** Research/design proposal. No recovery controller, journal, doctor command, or tests exist in this repository yet.  
+**Status:** Research/design proposal, historically retained below. **v0.2.0 partial implementation:** durable operation intent/event/checkpoint/consent state helpers (`internal/opsjournal`), unresolved-operation scanning, and confirmation-gated `pscku repair` actions (`--checkpoint`, `--quarantine`, `--release-pins`, `--cache-maintenance`, `--acknowledge-operation`) exist with deterministic tests under state/cache locks. There is no automatic crash recovery/resume controller, no transactional rollback of pacman, no live/interrupted package-transaction reconciliation, and the full fault-injection/scenario matrix below is not implemented/run. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md); the body is design history.
 **Scope:** Failure classes across pscku's download, verification, build, privilege handoff, package transaction, state update, and cleanup stages; what `pacman`/`libalpm` guarantees versus what pscku must record; an intent/journal format and staging protocol; crash-point state machine; idempotent resume; stale-lock policy; reconciliation with the pacman local database; doctor/repair behavior; rollback limits; recovery invariants; and fault-injection test scenarios.  
 **Related documents:** [`transactions.md`](transactions.md) defines transaction states, atomicity limits, and the no-rollback policy; [`pacman-locking.md`](pacman-locking.md) defines lock paths and stale-lock handling; [`privilege-boundary.md`](privilege-boundary.md) defines the validating helper boundary; [`cache-offline.md`](cache-offline.md) defines blob/staging durability; [`aur-workflow.md`](aur-workflow.md) and [`build-sandbox.md`](build-sandbox.md) define build isolation; [`pacman-backend.md`](pacman-backend.md) defines CLI mapping and read-only queries.
 
-**Date verified:** 2026-12-20. This document proposes required behavior; it does not claim implementation. No code was changed, no package was installed, no package transaction or refresh was run, and no host lock, database, or configuration file was modified during this research.
+**Date verified:** 2026-12-20. This document proposes required behavior; v0.2.0 implementation scope is limited to the status header. No code was changed, no package was installed, no package transaction or refresh was run, and no host lock, database, or configuration file was modified during the 2026-12-20 research.
 
 The governing rule is: **pscku can make its own artifacts, journal records, and state files crash-safe with staging and `fsync`; it cannot make pacman's package commit atomic, resumable, or reversible.**
 
@@ -351,7 +351,7 @@ For damaged local DB/filesystem or unbootable systems, direct the administrator 
 - **R13 (privacy/containment):** no secrets in journal/logs/errors; private permissions/ownership verified; untrusted names never become unchecked path components; symlink/temp races rejected.
 - **R14 (durability precondition):** if the state/cache filesystem cannot support required atomic rename, `fsync` (file+dir), ownership checks, and `flock`, pscku refuses mutations rather than silently weakening recovery.
 
-## 14. Fault-injection and fixture test scenarios (proposed; not implemented)
+## 14. Fault-injection and fixture test scenarios (proposal; only the narrowed v0.2 subset is implemented)
 
 All scenarios run with temporary directories, fake `Runner`/`pacman`/`pacman-conf`/helper, injected filesystem/syscall fault seams, fake clock, and deterministic pipes/barriers. Default unit tests must not invoke real package transactions, require root, touch `/var/lib/pacman/db.lck`, contact mirrors/AUR, or sleep; use `go test -race -count=1 -shuffle=on`. Integration tests against real pacman are opt-in only in disposable containers/VMs with temporary `RootDir`/`DBPath`/`CacheDir` [15]. Fixtures record pacman version, locale, command, capture date, and provenance; drift tests check hashes.
 
@@ -386,7 +386,7 @@ All scenarios run with temporary directories, fake `Runner`/`pacman`/`pacman-con
 - **No global snapshot:** pscku cannot provide atomic state+host recovery; backup/snapshot infrastructure (and whether it covers `/`, `/var/lib/pacman`, `/boot`, other mounts) is administrator-owned and out of scope.
 - **Filesystem dependency:** staging/durability/locking require a local filesystem with honest `fsync`, atomic same-fs `rename`, and `flock`; hardware/filesystem bugs, lying caches, or power loss during sync can violate durability and are outside app-level guarantees.
 - **Implementation choices remain open:** exact schema field names, event payloads, retention/pruning policy for terminal operations, doctor CLI flags/exit codes, whether helper audit exposes a correlation ID, and state-root path naming. These must preserve invariants R1–R14 and fail-closed behavior.
-- **No tests exist yet:** all test scenarios are proposed and must be implemented in a future phase with fakes and temporary paths before recovery behavior is claimed.
+- **At the 2026-12-20 research baseline no tests existed yet:** these scenarios were proposed for a future phase. v0.2.0 has deterministic tests for its narrowed opsjournal/repair subset, while the full fault-injection and recovery behavior below remains unimplemented and must not be claimed as verified.
 
 ## 16. Sources
 

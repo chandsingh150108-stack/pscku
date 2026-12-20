@@ -1,6 +1,6 @@
 # pscku official-repository backend: wrapping the pacman CLI
 
-**Status:** Research complete (decision-ready)  
+**Status:** Research complete (decision-ready), dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** official read-only queries (`search`, `info`, `list`, `upgradeable`), `pacman-conf` path resolution, plan previews, and fixed helper-backed official `install`/`remove`/`full-upgrade` execute fixed `/usr/bin/pacman` argv without linking libalpm. Refresh, local `-U`, `--noconfirm`, arbitrary flags/config/root overrides, and the broader command mapping/compatibility recommendations below are not exposed by the v0.2 CLI; official signature/keyring/dependency policy remains pacman's. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** Arch Linux official repositories via `pacman` / `libalpm`; excludes AUR helpers, local package files (`-U`), and build-from-source workflows unless noted.  
 **Date verified:** 2026-12-20
 

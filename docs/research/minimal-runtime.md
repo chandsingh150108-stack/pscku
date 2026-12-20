@@ -1,7 +1,6 @@
 # Minimal runtime architecture for pscku
 
-**Status:** Research complete; recommendation for implementation. No production code or
-host configuration changes are included in this task.  
+**Status:** Research complete (recommendation for implementation), dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** pscku is a one-shot, daemonless `CGO_ENABLED=0` stdlib-only Go CLI using fixed external `/usr/bin/sudo`/helper, `pacman`/`pacman-conf`, `/usr/bin/gpg`, `/usr/bin/git`, and `/usr/bin/bwrap`; `make build` produces the CLI and helper, and no daemon/listener/user service is installed. Desktop/askpass/polkit/telemetry and host package installs remain unimplemented; packaging/runtime budgets and the full verification plan below remain recommendations. No production code or host configuration changes were included in the 2026-12-20 research. See [`../usage.md`](../usage.md) and [`../../CHANGELOG.md`](../../CHANGELOG.md).
 **Scope:** Runtime architecture for `pscku` as a Linux/Arch package manager CLI: runtime
 dependencies, process boundaries, lifecycle, concurrency/resource ownership, startup and
 performance budgets, failure handling, and packaging constraints. Feature behavior and
@@ -549,9 +548,7 @@ context only (host had no `pscku` binary and no `perf`/`strace`/`hyperfine`).
 
 ## Risks, limitations, and deferred decisions
 
-- **No `pscku` implementation exists in the repository at this baseline.** The
-  performance numbers above are host subprocess measurements, not a `pscku` benchmark;
-  all pscku budgets are targets requiring measurement after implementation. The host
+- **At the 2026-12-20 research baseline no `pscku` implementation existed in the repository.** v0.2.0 now contains the narrowed CLI/helper implementation noted in the status header, but the performance numbers above are host subprocess measurements, not a `pscku` benchmark; all pscku budgets are targets requiring measurement against the implementation. The host
   lacks `perf`, `strace`, and `hyperfine`; only a rough Python harness and local Go tools
   were available. Server load/CPU pinning/cold-vs-warm cache were not controlled.
 - **Arch package hardening vs static portability is a real tradeoff.** Arch Go package
