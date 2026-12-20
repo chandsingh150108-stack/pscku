@@ -187,18 +187,28 @@ func TestOfficialNoMatchesAndValidationErrors(t *testing.T) {
 		t.Fatalf("empty term exit = %d, want 2", code)
 	}
 
-	// Explicit external source selection fails closed with structured diagnostic.
-	code, out, _ = e.run("--json", "--source", "external", "search", "foo")
-	if code != 3 {
-		t.Fatalf("external source exit = %d, want 3", code)
+	// Explicit external selection with an empty registry succeeds with no
+	// results for search, and reports package.not_found for a missing info
+	// target without invoking the official runner.
+	code, out, errOut = e.run("--json", "--source", "external", "search", "foo")
+	if code != 0 {
+		t.Fatalf("external source search exit=%d want 0 stderr=%s", code, errOut)
 	}
 	env = decodeEnvelope(t, out)
-	if c := envelopeErrorCode(t, env); c != "source.unavailable" {
-		t.Fatalf("external source code = %s", c)
+	data = env["data"].(map[string]any)
+	if len(data["items"].([]any)) != 0 || len(data["freshness"].([]any)) != 0 {
+		t.Fatalf("empty external search data = %v", data)
 	}
-	diags := env["error"].(map[string]any)["details"].(map[string]any)["diagnostics"].([]any)
-	if len(diags) != 1 || diags[0].(map[string]any)["stage"] != "resolve" {
-		t.Fatalf("external source diagnostics = %v", diags)
+	code, out, _ = e.run("--json", "--source", "external", "info", "foo")
+	if code != 4 {
+		t.Fatalf("external source info exit=%d want 4", code)
+	}
+	env = decodeEnvelope(t, out)
+	if c := envelopeErrorCode(t, env); c != "package.not_found" {
+		t.Fatalf("external source info code = %s", c)
+	}
+	if e.runner.callCount() != before {
+		t.Fatalf("runner invoked for external-only empty registry queries")
 	}
 }
 

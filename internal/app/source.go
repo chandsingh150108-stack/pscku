@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"pscku/internal/errs"
+	"pscku/internal/externalsource"
 	"pscku/internal/jsonout"
 	"pscku/internal/keyring"
 	"pscku/internal/opsjournal"
@@ -57,7 +59,7 @@ func (a *App) ensureSourceTrust(ctx context.Context, inv *invocation, id string,
 	return err
 }
 
-func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []string) outcome {
+func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []string) (out outcome) {
 	if len(operands) < 2 {
 		return outcome{fail: newFailure(errs.CodeUsageMissingArgument, "source add requires <id> and <location>", "run 'pscku source add <id> <https-location|dir> --fingerprint <hex>'", map[string]any{"command": "source.add"}, errs.ExitUsage)}
 	}
@@ -85,11 +87,34 @@ func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []stri
 			return outcome{fail: newFailure(errs.CodeSourceExists, fmt.Sprintf("source %q already exists", id), "choose a different source id or remove the existing entry first", map[string]any{"id": id}, errs.ExitPolicy)}
 		}
 	}
+	if err := inv.p.RequireState(); err != nil {
+		return outcome{fail: mapError(err)}
+	}
+	keyDir, kdErr := inv.p.SourceKeyringDir(id)
+	if kdErr != nil {
+		return outcome{fail: mapError(kdErr)}
+	}
+	_, keyStatErr := os.Lstat(keyDir)
+	keyDirExisted := keyStatErr == nil || !os.IsNotExist(keyStatErr)
+
+	lock, lockErr := externalsource.AcquireSourceLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
+	if lockErr != nil {
+		return outcome{fail: mapError(lockErr)}
+	}
+	defer func() {
+		if relErr := lock.Release(); relErr != nil && out.fail == nil {
+			out = outcome{fail: mapError(relErr)}
+		}
+	}()
+
 	if err := a.ensureSourceTrust(ctx, inv, id, src.Fingerprints); err != nil {
 		return outcome{fail: mapError(err)}
 	}
 	added, err := store.Add(src)
 	if err != nil {
+		if !keyDirExisted {
+			_ = removeOwnedPath(keyDir)
+		}
 		return outcome{fail: mapError(err)}
 	}
 	data := sourceData{Source: added}
@@ -178,7 +203,7 @@ func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, opera
 	}
 }
 
-func (a *App) cmdSourceRemove(ctx context.Context, inv *invocation, operands []string) outcome {
+func (a *App) cmdSourceRemove(ctx context.Context, inv *invocation, operands []string) (out outcome) {
 	if len(operands) == 0 {
 		return outcome{fail: newFailure(errs.CodeUsageMissingArgument, "source remove requires a source id", "run 'pscku source list' to see configured source ids", map[string]any{"command": "source.remove"}, errs.ExitUsage)}
 	}
@@ -227,6 +252,15 @@ func (a *App) cmdSourceRemove(ctx context.Context, inv *invocation, operands []s
 	if !ok {
 		return outcome{fail: newFailure(errs.CodeCancelled, "source removal was cancelled", "", map[string]any{"id": id}, errs.ExitPolicy)}
 	}
+	lock, lockErr := externalsource.AcquireSourceLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
+	if lockErr != nil {
+		return outcome{fail: mapError(lockErr)}
+	}
+	defer func() {
+		if relErr := lock.Release(); relErr != nil && out.fail == nil {
+			out = outcome{fail: mapError(relErr)}
+		}
+	}()
 	if err := a.recordSourceRemoveConsent(inv, id); err != nil {
 		return outcome{fail: mapError(err)}
 	}

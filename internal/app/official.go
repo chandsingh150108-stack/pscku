@@ -12,6 +12,7 @@ import (
 	"pscku/internal/cliargs"
 	"pscku/internal/errs"
 	"pscku/internal/jsonout"
+	"pscku/internal/manifestcatalog"
 	"pscku/internal/officialsearch"
 	"pscku/internal/paths"
 )
@@ -88,16 +89,10 @@ func resolveSourceClasses(inv *invocation) ([]string, string, *appFailure) {
 	sel := inv.opts.EffectiveSource()
 	switch sel {
 	case "external":
-		return nil, sel, newFailure(
-			errs.CodeSourceUnavailable,
-			"external source metadata lookup is unavailable in v0.1",
-			"use --source official or --source aur for read-only metadata queries",
-			map[string]any{
-				"source": "external",
-				"diagnostics": []errs.Diagnostic{
-					*errs.NewErrorDiagnostic(errs.CodeSourceUnavailable, errs.StageResolve, "external metadata adapter is not implemented in v0.1"),
-				},
-			}, -1)
+		if inv.opts.NoConfig {
+			return nil, sel, noConfigExternalFailure()
+		}
+		return []string{"external"}, sel, nil
 	case "official":
 		return []string{"official"}, sel, nil
 	case "aur":
@@ -106,6 +101,15 @@ func resolveSourceClasses(inv *invocation) ([]string, string, *appFailure) {
 	order := []string{"official", "external", "aur"}
 	if inv.eff != nil && len(inv.eff.Sources.Order) > 0 {
 		order = append([]string(nil), inv.eff.Sources.Order...)
+	}
+	if inv.opts.NoConfig {
+		filtered := make([]string, 0, len(order))
+		for _, class := range order {
+			if class != "external" {
+				filtered = append(filtered, class)
+			}
+		}
+		order = filtered
 	}
 	return order, "auto", nil
 }
@@ -196,6 +200,34 @@ func warningFromError(err error) jsonout.Warning {
 	return jsonout.Warning{Code: fail.err.Code, Message: fail.err.Message}
 }
 
+func searchOutcome(items []searchItem, freshness []dataFreshness, warnings []jsonout.Warning) outcome {
+	if items == nil {
+		items = make([]searchItem, 0)
+	}
+	if freshness == nil {
+		freshness = make([]dataFreshness, 0)
+	}
+	data := searchData{Items: items, Freshness: freshness}
+	return outcome{
+		data:     data,
+		warnings: warnings,
+		human: func(w *jsonout.Writer) error {
+			if len(items) == 0 {
+				return w.WriteData("No results.")
+			}
+			rows := make([][]string, 0, len(items))
+			for _, it := range items {
+				desc := ""
+				if it.Description != nil {
+					desc = *it.Description
+				}
+				rows = append(rows, []string{it.Source.ID, it.Name, it.Version, it.Arch, desc})
+			}
+			return w.Table([]string{"SOURCE", "NAME", "VERSION", "ARCH", "DESCRIPTION"}, rows)
+		},
+	}
+}
+
 func (a *App) cmdSearch(ctx context.Context, inv *invocation, terms []string) outcome {
 	if len(terms) == 0 {
 		return outcome{fail: newFailure(errs.CodeUsageMissingArgument, "search requires at least one search term", "supply one to sixteen literal search terms", map[string]any{"field": "term"}, errs.ExitUsage)}
@@ -204,15 +236,17 @@ func (a *App) cmdSearch(ctx context.Context, inv *invocation, terms []string) ou
 	if fail != nil {
 		return outcome{fail: fail}
 	}
-	root, rootFail := a.resolveReadOnlyRoot(inv.opts)
-	if rootFail != nil {
-		return outcome{fail: rootFail}
-	}
 	hasOfficial := containsClass(classes, "official")
+	hasExternal := containsClass(classes, "external")
 	hasAUR := containsClass(classes, "aur")
-	// Validate all selected grammars before any host query.
+	// Validate all selected grammars before any registry, network, or host I/O.
 	if hasOfficial {
 		if _, err := officialsearch.BuildSearchArgs(terms); err != nil {
+			return outcome{fail: mapError(err)}
+		}
+	}
+	if hasExternal {
+		if err := manifestcatalog.ValidateSearchTerms(terms); err != nil {
 			return outcome{fail: mapError(err)}
 		}
 	}
@@ -220,6 +254,19 @@ func (a *App) cmdSearch(ctx context.Context, inv *invocation, terms []string) ou
 		if err := aurmeta.ValidateSearchQueries(terms); err != nil {
 			return outcome{fail: mapError(err)}
 		}
+	}
+	root, rootFail := a.resolveReadOnlyRoot(inv.opts)
+	if rootFail != nil {
+		return outcome{fail: rootFail}
+	}
+
+	if explicit == "external" {
+		warnings := make([]jsonout.Warning, 0)
+		items, freshness, extFail := a.externalSearchContribution(ctx, inv, terms, explicit, &warnings)
+		if extFail != nil {
+			return outcome{fail: extFail}
+		}
+		return searchOutcome(items, freshness, warnings)
 	}
 
 	items := make([]searchItem, 0)
@@ -252,10 +299,13 @@ func (a *App) cmdSearch(ctx context.Context, inv *invocation, terms []string) ou
 				freshness = append(freshness, freshnessFromOfficial(f))
 			}
 		case "external":
-			warnings = append(warnings, jsonout.Warning{
-				Code:    errs.CodeSourceUnavailable,
-				Message: "external source metadata search is unavailable in v0.1; skipped",
-			})
+			extItems, extFresh, extFail := a.externalSearchContribution(ctx, inv, terms, explicit, &warnings)
+			if extFail != nil {
+				return outcome{fail: extFail}
+			}
+			items = append(items, extItems...)
+			freshness = append(freshness, extFresh...)
+			succeeded = true
 		case "aur":
 			if inv.effectiveOffline() {
 				if explicit == "aur" {
@@ -294,25 +344,7 @@ func (a *App) cmdSearch(ctx context.Context, inv *invocation, terms []string) ou
 	if !succeeded && firstErr != nil {
 		return outcome{fail: mapError(firstErr)}
 	}
-	data := searchData{Items: items, Freshness: freshness}
-	return outcome{
-		data:     data,
-		warnings: warnings,
-		human: func(w *jsonout.Writer) error {
-			if len(items) == 0 {
-				return w.WriteData("No results.")
-			}
-			rows := make([][]string, 0, len(items))
-			for _, it := range items {
-				desc := ""
-				if it.Description != nil {
-					desc = *it.Description
-				}
-				rows = append(rows, []string{it.Source.ID, it.Name, it.Version, it.Arch, desc})
-			}
-			return w.Table([]string{"SOURCE", "NAME", "VERSION", "ARCH", "DESCRIPTION"}, rows)
-		},
-	}
+	return searchOutcome(items, freshness, warnings)
 }
 
 func targetResolvedByOfficial(target string, items []officialsearch.InfoItem) bool {
@@ -332,186 +364,12 @@ func targetResolvedByOfficial(target string, items []officialsearch.InfoItem) bo
 	return false
 }
 
-func (a *App) cmdInfo(ctx context.Context, inv *invocation, targets []string) outcome {
-	if len(targets) == 0 {
-		return outcome{fail: newFailure(errs.CodeUsageMissingArgument, "info requires at least one package target", "supply one or more package names or repo/name targets", map[string]any{"field": "target"}, errs.ExitUsage)}
+func infoOutcome(items []infoItem, freshness []dataFreshness, warnings []jsonout.Warning) outcome {
+	if items == nil {
+		items = make([]infoItem, 0)
 	}
-	if len(targets) > 256 {
-		return outcome{fail: newFailure(errs.CodeUsageInvalidArgument, "too many package targets", "supply at most 256 targets", map[string]any{"field": "target", "limit": 256}, errs.ExitUsage)}
-	}
-	classes, explicit, fail := resolveSourceClasses(inv)
-	if fail != nil {
-		return outcome{fail: fail}
-	}
-	root, rootFail := a.resolveReadOnlyRoot(inv.opts)
-	if rootFail != nil {
-		return outcome{fail: rootFail}
-	}
-	hasOfficial := containsClass(classes, "official")
-	hasAUR := containsClass(classes, "aur")
-	for _, target := range targets {
-		qualified := strings.Contains(target, "/")
-		if hasOfficial {
-			if err := officialsearch.ValidateTarget(target); err != nil {
-				return outcome{fail: mapError(err)}
-			}
-		}
-		if hasAUR {
-			if qualified && !hasOfficial {
-				if err := aurmeta.ValidatePackageName(target); err != nil {
-					return outcome{fail: mapError(err)}
-				}
-			} else if !qualified {
-				if err := aurmeta.ValidatePackageName(target); err != nil {
-					return outcome{fail: mapError(err)}
-				}
-			}
-		}
-	}
-
-	itemsByClass := map[string][]infoItem{}
-	freshByClass := map[string][]dataFreshness{}
-	var aurOrder []string
-
-	if explicit == "aur" {
-		if inv.effectiveOffline() {
-			return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable in offline mode", "run without --offline to query AUR metadata", map[string]any{"operation": "aur.info", "offline": true}, errs.ExitConfig)}
-		}
-		svc := &aurmeta.Service{Client: a.deps.AURClient, Now: a.now}
-		result, err := svc.Info(ctx, targets)
-		if err != nil {
-			return outcome{fail: mapError(err)}
-		}
-		for _, it := range result.Items {
-			itemsByClass["aur"] = append(itemsByClass["aur"], infoItem{
-				Name:             it.Name,
-				Version:          it.Version,
-				Arch:             it.Arch,
-				Description:      it.Description,
-				Source:           mapSourceRef(it.Source.Kind, it.Source.ID),
-				Installed:        it.Installed,
-				InstalledVersion: it.InstalledVersion,
-			})
-		}
-		for _, f := range result.Freshness {
-			freshByClass["aur"] = append(freshByClass["aur"], freshnessFromAUR(f))
-		}
-		aurOrder = append(aurOrder, "aur")
-	} else if explicit == "official" {
-		svc, svcFail := a.officialService(inv, root)
-		if svcFail != nil {
-			return outcome{fail: svcFail}
-		}
-		data, err := svc.Info(ctx, targets)
-		if err != nil {
-			return outcome{fail: mapError(err)}
-		}
-		appendOfficialInfo(itemsByClass, freshByClass, data)
-	} else {
-		// Automatic source order (default official, external, aur).
-		var official *officialsearch.InfoData
-		if hasOfficial {
-			svc, svcFail := a.officialService(inv, root)
-			if svcFail != nil {
-				return outcome{fail: svcFail}
-			}
-			data, err := svc.Info(ctx, targets)
-			if err != nil {
-				var notFound *officialsearch.PackageNotFoundError
-				if errors.As(err, &notFound) && hasAUR {
-					missing := make(map[string]struct{}, len(notFound.Targets))
-					for _, m := range notFound.Targets {
-						if strings.Contains(m, "/") {
-							return outcome{fail: mapError(err)}
-						}
-						missing[m] = struct{}{}
-					}
-					remaining := make([]string, 0, len(targets))
-					for _, t := range targets {
-						if _, miss := missing[t]; !miss {
-							remaining = append(remaining, t)
-						}
-					}
-					if len(remaining) > 0 {
-						second, secondErr := svc.Info(ctx, remaining)
-						if secondErr != nil {
-							return outcome{fail: mapError(secondErr)}
-						}
-						official = &second
-					}
-				} else {
-					return outcome{fail: mapError(err)}
-				}
-			} else {
-				official = &data
-			}
-		}
-		if official != nil {
-			appendOfficialInfo(itemsByClass, freshByClass, *official)
-		}
-		var unresolved []string
-		if official == nil {
-			unresolved = append(unresolved, targets...)
-		} else {
-			for _, target := range targets {
-				if !targetResolvedByOfficial(target, official.Items) {
-					unresolved = append(unresolved, target)
-				}
-			}
-		}
-		if hasAUR && len(unresolved) > 0 {
-			if inv.effectiveOffline() {
-				return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable offline for unresolved targets", "run without --offline or select --source official", map[string]any{"operation": "info", "offline": true}, errs.ExitConfig)}
-			}
-			// AUR lookups accept bare package names only; slash targets that
-			// fell through were already rejected above.
-			aurSvc := &aurmeta.Service{Client: a.deps.AURClient, Now: a.now}
-			result, err := aurSvc.Info(ctx, unresolved)
-			if err != nil {
-				return outcome{fail: mapError(err)}
-			}
-			for _, it := range result.Items {
-				itemsByClass["aur"] = append(itemsByClass["aur"], infoItem{
-					Name:             it.Name,
-					Version:          it.Version,
-					Arch:             it.Arch,
-					Description:      it.Description,
-					Source:           mapSourceRef(it.Source.Kind, it.Source.ID),
-					Installed:        it.Installed,
-					InstalledVersion: it.InstalledVersion,
-				})
-			}
-			for _, f := range result.Freshness {
-				freshByClass["aur"] = append(freshByClass["aur"], freshnessFromAUR(f))
-			}
-			aurOrder = append(aurOrder, "aur")
-		}
-		_ = aurOrder
-	}
-
-	items := make([]infoItem, 0)
-	freshness := make([]dataFreshness, 0)
-	warnings := make([]jsonout.Warning, 0)
-	sawExternal := false
-	for _, class := range classes {
-		switch class {
-		case "official":
-			items = append(items, itemsByClass["official"]...)
-			freshness = append(freshness, freshByClass["official"]...)
-		case "external":
-			if !sawExternal {
-				sawExternal = true
-				if explicit == "auto" {
-					warnings = append(warnings, jsonout.Warning{Code: errs.CodeSourceUnavailable, Message: "external source metadata lookup is unavailable in v0.1; skipped"})
-				}
-			}
-		case "aur":
-			items = append(items, itemsByClass["aur"]...)
-			freshness = append(freshness, freshByClass["aur"]...)
-		}
-	}
-	if len(items) == 0 && explicit != "auto" {
-		return outcome{fail: newFailure(errs.CodePackageNotFound, "requested package metadata was not found", "verify package names and repositories", nil, errs.ExitNotFound)}
+	if freshness == nil {
+		freshness = make([]dataFreshness, 0)
 	}
 	data := infoData{Items: items, Freshness: freshness}
 	return outcome{
@@ -536,6 +394,278 @@ func (a *App) cmdInfo(ctx context.Context, inv *invocation, targets []string) ou
 			return w.Table([]string{"SOURCE", "NAME", "VERSION", "ARCH", "INSTALLED", "DESCRIPTION"}, rows)
 		},
 	}
+}
+
+func (a *App) cmdInfo(ctx context.Context, inv *invocation, targets []string) outcome {
+	if len(targets) == 0 {
+		return outcome{fail: newFailure(errs.CodeUsageMissingArgument, "info requires at least one package target", "supply one or more package names or repo/name targets", map[string]any{"field": "target"}, errs.ExitUsage)}
+	}
+	if len(targets) > 256 {
+		return outcome{fail: newFailure(errs.CodeUsageInvalidArgument, "too many package targets", "supply at most 256 targets", map[string]any{"field": "target", "limit": 256}, errs.ExitUsage)}
+	}
+	classes, explicit, fail := resolveSourceClasses(inv)
+	if fail != nil {
+		return outcome{fail: fail}
+	}
+	hasOfficial := containsClass(classes, "official")
+	hasAUR := containsClass(classes, "aur")
+	// Validate targets before any root/registry/network/host I/O.
+	if explicit == "external" {
+		if err := manifestcatalog.ValidateInfoTargets(targets); err != nil {
+			return outcome{fail: mapError(err)}
+		}
+	} else {
+		for _, target := range targets {
+			qualified := strings.Contains(target, "/")
+			if hasOfficial {
+				if err := officialsearch.ValidateTarget(target); err != nil {
+					return outcome{fail: mapError(err)}
+				}
+			}
+			if hasAUR {
+				if qualified && !hasOfficial {
+					if err := aurmeta.ValidatePackageName(target); err != nil {
+						return outcome{fail: mapError(err)}
+					}
+				} else if !qualified {
+					if err := aurmeta.ValidatePackageName(target); err != nil {
+						return outcome{fail: mapError(err)}
+					}
+				}
+			}
+		}
+	}
+	root, rootFail := a.resolveReadOnlyRoot(inv.opts)
+	if rootFail != nil {
+		return outcome{fail: rootFail}
+	}
+
+	switch explicit {
+	case "external":
+		return a.infoExternal(ctx, inv, targets, root)
+	case "official":
+		svc, svcFail := a.officialService(inv, root)
+		if svcFail != nil {
+			return outcome{fail: svcFail}
+		}
+		data, err := svc.Info(ctx, targets)
+		if err != nil {
+			return outcome{fail: mapError(err)}
+		}
+		itemsByClass := map[string][]infoItem{}
+		freshByClass := map[string][]dataFreshness{}
+		appendOfficialInfo(itemsByClass, freshByClass, data)
+		items := append([]infoItem(nil), itemsByClass["official"]...)
+		freshness := append([]dataFreshness(nil), freshByClass["official"]...)
+		if len(items) == 0 {
+			return outcome{fail: newFailure(errs.CodePackageNotFound, "requested package metadata was not found", "verify package names and repositories", nil, errs.ExitNotFound)}
+		}
+		return infoOutcome(items, freshness, nil)
+	case "aur":
+		if inv.effectiveOffline() {
+			return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable in offline mode", "run without --offline to query AUR metadata", map[string]any{"operation": "aur.info", "offline": true}, errs.ExitConfig)}
+		}
+		svc := &aurmeta.Service{Client: a.deps.AURClient, Now: a.now}
+		result, err := svc.Info(ctx, targets)
+		if err != nil {
+			return outcome{fail: mapError(err)}
+		}
+		items := make([]infoItem, 0, len(result.Items))
+		for _, it := range result.Items {
+			items = append(items, infoItem{
+				Name:             it.Name,
+				Version:          it.Version,
+				Arch:             it.Arch,
+				Description:      it.Description,
+				Source:           mapSourceRef(it.Source.Kind, it.Source.ID),
+				Installed:        it.Installed,
+				InstalledVersion: it.InstalledVersion,
+			})
+		}
+		freshness := make([]dataFreshness, 0, len(result.Freshness))
+		for _, f := range result.Freshness {
+			freshness = append(freshness, freshnessFromAUR(f))
+		}
+		if len(items) == 0 {
+			return outcome{fail: newFailure(errs.CodePackageNotFound, "requested package metadata was not found", "verify package names and repositories", nil, errs.ExitNotFound)}
+		}
+		return infoOutcome(items, freshness, nil)
+	default:
+		return a.infoAuto(ctx, inv, targets, classes, root)
+	}
+}
+
+func bareUnresolvedTargets(unresolved []string) []string {
+	out := make([]string, 0, len(unresolved))
+	for _, target := range unresolved {
+		if !strings.Contains(target, "/") {
+			out = append(out, target)
+		}
+	}
+	return out
+}
+
+func removeResolvedTargets(unresolved, resolved []string) []string {
+	if len(resolved) == 0 {
+		return unresolved
+	}
+	done := make(map[string]struct{}, len(resolved))
+	for _, target := range resolved {
+		done[target] = struct{}{}
+	}
+	out := make([]string, 0, len(unresolved))
+	for _, target := range unresolved {
+		if _, ok := done[target]; !ok {
+			out = append(out, target)
+		}
+	}
+	return out
+}
+
+func filterUnresolvedByOfficial(unresolved []string, items []officialsearch.InfoItem) []string {
+	out := make([]string, 0, len(unresolved))
+	for _, target := range unresolved {
+		if !targetResolvedByOfficial(target, items) {
+			out = append(out, target)
+		}
+	}
+	return out
+}
+
+func (a *App) infoAuto(ctx context.Context, inv *invocation, targets, classes []string, root string) outcome {
+	unresolved := append([]string(nil), targets...)
+	itemsByClass := map[string][]infoItem{}
+	freshByClass := map[string][]dataFreshness{}
+	warnings := make([]jsonout.Warning, 0)
+	var autoFailure *appFailure
+	installedCache := &installedLookup{}
+
+	for _, class := range classes {
+		if len(unresolved) == 0 {
+			break
+		}
+		switch class {
+		case "official":
+			svc, svcFail := a.officialService(inv, root)
+			if svcFail != nil {
+				return outcome{fail: svcFail, warnings: warnings}
+			}
+			data, err := svc.Info(ctx, unresolved)
+			if err != nil {
+				var notFound *officialsearch.PackageNotFoundError
+				if !errors.As(err, &notFound) || notFound == nil {
+					return outcome{fail: mapError(err), warnings: warnings}
+				}
+				missing := make(map[string]struct{}, len(notFound.Targets))
+				for _, m := range notFound.Targets {
+					if strings.Contains(m, "/") {
+						return outcome{fail: mapError(err), warnings: warnings}
+					}
+					missing[m] = struct{}{}
+				}
+				resolvedTargets := make([]string, 0, len(unresolved))
+				for _, target := range unresolved {
+					if _, miss := missing[target]; !miss {
+						resolvedTargets = append(resolvedTargets, target)
+					}
+				}
+				if len(resolvedTargets) > 0 {
+					second, secondErr := svc.Info(ctx, resolvedTargets)
+					if secondErr != nil {
+						return outcome{fail: mapError(secondErr), warnings: warnings}
+					}
+					appendOfficialInfo(itemsByClass, freshByClass, second)
+					unresolved = removeResolvedTargets(unresolved, resolvedTargets)
+				}
+				continue
+			}
+			appendOfficialInfo(itemsByClass, freshByClass, data)
+			unresolved = filterUnresolvedByOfficial(unresolved, data.Items)
+		case "external":
+			bare := bareUnresolvedTargets(unresolved)
+			if len(bare) == 0 {
+				continue
+			}
+			result, loadFail := a.loadExternalCatalog(ctx, inv)
+			if loadFail != nil {
+				return outcome{fail: loadFail, warnings: warnings}
+			}
+			diags := result.catalog.Diagnostics()
+			if len(diags) > 0 {
+				warnings = append(warnings, externalWarningsFromDiagnostics(diags)...)
+				if autoFailure == nil {
+					autoFailure = externalFailureFromDiagnostics(diags)
+				}
+			}
+			freshByClass["external"] = append(freshByClass["external"], freshnessSliceFromCatalog(result.catalog.Freshness())...)
+			resolvable := make([]string, 0, len(bare))
+			for _, target := range bare {
+				if len(result.catalog.Lookup(target)) > 0 {
+					resolvable = append(resolvable, target)
+				}
+			}
+			if len(resolvable) > 0 {
+				installed, instFail := a.installedPackages(ctx, inv, root, installedCache)
+				if instFail != nil {
+					return outcome{fail: instFail, warnings: warnings}
+				}
+				res, err := result.catalog.Info(resolvable, installed)
+				if err != nil {
+					return outcome{fail: mapError(err), warnings: warnings}
+				}
+				itemsByClass["external"] = append(itemsByClass["external"], infoItemsFromCatalog(res.Items)...)
+				unresolved = removeResolvedTargets(unresolved, resolvable)
+			}
+		case "aur":
+			bare := bareUnresolvedTargets(unresolved)
+			if len(bare) == 0 {
+				continue
+			}
+			if inv.effectiveOffline() {
+				return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable offline for unresolved targets", "run without --offline or select --source official", map[string]any{"operation": "info", "offline": true}, errs.ExitConfig), warnings: warnings}
+			}
+			svc := &aurmeta.Service{Client: a.deps.AURClient, Now: a.now}
+			result, err := svc.Info(ctx, bare)
+			if err != nil {
+				if autoFailure == nil {
+					autoFailure = mapError(err)
+				}
+				continue
+			}
+			for _, it := range result.Items {
+				itemsByClass["aur"] = append(itemsByClass["aur"], infoItem{
+					Name:             it.Name,
+					Version:          it.Version,
+					Arch:             it.Arch,
+					Description:      it.Description,
+					Source:           mapSourceRef(it.Source.Kind, it.Source.ID),
+					Installed:        it.Installed,
+					InstalledVersion: it.InstalledVersion,
+				})
+			}
+			for _, f := range result.Freshness {
+				freshByClass["aur"] = append(freshByClass["aur"], freshnessFromAUR(f))
+			}
+			unresolved = removeResolvedTargets(unresolved, bare)
+		}
+	}
+
+	items := make([]infoItem, 0)
+	freshness := make([]dataFreshness, 0)
+	for _, class := range classes {
+		items = append(items, itemsByClass[class]...)
+		freshness = append(freshness, freshByClass[class]...)
+	}
+	if len(unresolved) > 0 {
+		if autoFailure != nil {
+			return outcome{fail: autoFailure, warnings: warnings}
+		}
+		return outcome{
+			fail:     newFailure(errs.CodePackageNotFound, "one or more requested package targets were not found", "verify package names and repositories", map[string]any{"targets": append([]string(nil), unresolved...)}, errs.ExitNotFound),
+			warnings: warnings,
+		}
+	}
+	return infoOutcome(items, freshness, warnings)
 }
 
 func appendOfficialInfo(itemsByClass map[string][]infoItem, freshByClass map[string][]dataFreshness, data officialsearch.InfoData) {

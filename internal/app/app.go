@@ -15,7 +15,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"pscku/internal/aur"
@@ -26,6 +28,8 @@ import (
 	"pscku/internal/doctor"
 	"pscku/internal/elevation"
 	"pscku/internal/errs"
+	"pscku/internal/externalsource"
+	"pscku/internal/httpsfetch"
 	"pscku/internal/jsonout"
 	"pscku/internal/keyring"
 	"pscku/internal/officialsearch"
@@ -34,6 +38,7 @@ import (
 	"pscku/internal/pacmanconf"
 	"pscku/internal/paths"
 	"pscku/internal/repair"
+	"pscku/internal/sigverify"
 	"pscku/internal/sourceregistry"
 	"pscku/internal/tty"
 )
@@ -75,6 +80,14 @@ type Deps struct {
 
 	SyncDatabases    map[string]officialsearch.SyncDBMetadata
 	SystemConfigPath string
+
+	// ExternalServices constructs the verified external-source loader for one
+	// read-only invocation. RunMain wires the production HTTPS fetcher, GPG
+	// verifier, and verified cache; tests inject fakes.
+	ExternalServices func(p paths.Paths, offline bool, now func() time.Time, validate func(context.Context, string, string) (bool, error)) (externalsource.Loader, error)
+	// InstalledPackages supplies exact installed package versions for external
+	// info. When nil, the read-only official package list service is used.
+	InstalledPackages func(ctx context.Context, root string) (map[string]string, error)
 
 	Doctor *doctor.Doctor
 }
@@ -131,6 +144,15 @@ func RunMain(ctx context.Context, argv []string) int {
 		Elevation:        elev,
 		KeyringRunner:    keyring.ExecRunner{},
 		SystemConfigPath: config.SystemConfigPath,
+		ExternalServices: func(p paths.Paths, offline bool, now func() time.Time, validate func(context.Context, string, string) (bool, error)) (externalsource.Loader, error) {
+			return externalsource.New(externalsource.Options{
+				Fetcher:        externalsource.NewHTTPSFetcher(httpsfetch.Config{}),
+				Verifier:       sigverify.NewGPGVerifier(),
+				CacheRoot:      p.CacheDir,
+				Now:            now,
+				ValidateSource: validate,
+			})
+		},
 	}
 	return New(deps).Run(ctx, argv)
 }
@@ -197,13 +219,21 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	}
 
 	// Side-effect-free euid-0 gate before config loading for
-	// mutating/build/state-writing commands.
-	if isMutatingCommand(res.Command, opts) && a.deps.Euid() == 0 {
-		return a.emit(res.Command, opts, nil, outcome{fail: newFailure(
-			errs.CodePolicyRootExecutionDenied,
-			"refusing to orchestrate a mutating pscku operation as root",
-			"run pscku as an unprivileged user; the fixed helper is the only root component",
-			map[string]any{"command": res.Command}, -1)})
+	// mutating/build/state-writing commands and read-only invocations that
+	// would access non-root-owned or group/world-writable paths.
+	if a.deps.Euid() == 0 {
+		if isMutatingCommand(res.Command, opts) {
+			return a.emit(res.Command, opts, nil, outcome{fail: newFailure(
+				errs.CodePolicyRootExecutionDenied,
+				"refusing to orchestrate a mutating pscku operation as root",
+				"run pscku as an unprivileged user; the fixed helper is the only root component",
+				map[string]any{"command": res.Command}, -1)})
+		}
+		if isRootReadOnlyCommand(res.Command, opts) {
+			if fail := a.rootReadOnlyAdmission(res.Command, opts); fail != nil {
+				return a.emit(res.Command, opts, nil, outcome{fail: fail})
+			}
+		}
 	}
 
 	var eff *config.Effective
@@ -512,6 +542,154 @@ func newFailure(code, message, hint string, details map[string]any, exit int) *a
 	}
 }
 
+func isRootReadOnlyCommand(command string, opts cliargs.Options) bool {
+	switch command {
+	case "search", "info", "list", "upgradeable", "source.list",
+		"aur.search", "aur.info", "doctor":
+		return true
+	case "install", "remove", "upgrade":
+		return opts.DryRun
+	}
+	return false
+}
+
+// rootReadOnlyAdmission enforces the side-effect-free euid-0 read-only path
+// admission gate before config loading or command I/O. Every accessed
+// config/registry/state/cache/alternate-root path (or its nearest existing
+// ancestor when absent) must be root-owned without group/world write bits.
+func (a *App) rootReadOnlyAdmission(command string, opts cliargs.Options) *appFailure {
+	if a.deps.Euid() != 0 {
+		return nil
+	}
+	p, _ := paths.Resolve(a.deps.LookupEnv)
+	var checked []string
+	add := func(path string) {
+		if path != "" {
+			checked = append(checked, path)
+		}
+	}
+	if !opts.NoConfig {
+		switch {
+		case opts.ConfigSet && opts.Config != "":
+			add(admissionAbsPath(opts.Config))
+		default:
+			if v, ok := a.deps.LookupEnv("PSCKU_CONFIG"); ok && v != "" {
+				add(admissionAbsPath(v))
+			} else {
+				add(p.SystemConfig)
+				if p.ConfigAvailable && p.UserConfig != "" {
+					add(p.UserConfig)
+				}
+			}
+		}
+	}
+	needRegistry := false
+	needState := false
+	needCache := false
+	switch command {
+	case "source.list":
+		needRegistry = true
+	case "doctor":
+		needRegistry = true
+		needState = true
+		needCache = true
+	case "search", "info":
+		sel := opts.EffectiveSource()
+		if !opts.NoConfig && (sel == "external" || sel == "auto") {
+			needRegistry = true
+			needState = true
+			needCache = true
+		}
+	case "install", "remove", "upgrade":
+		needState = true
+		needCache = true
+	}
+	if needRegistry && p.ConfigAvailable && p.SourcesRegistry != "" {
+		add(p.SourcesRegistry)
+		add(p.ConfigDir)
+	}
+	if needState && p.StateAvailable {
+		add(p.StateRoot)
+		add(p.StateV1Dir)
+		add(p.StateSourcesDir)
+		add(p.StateKeyringsDir)
+		add(p.StateLocksDir)
+	}
+	if needCache && p.CacheAvailable {
+		add(p.CacheRoot)
+		add(p.CacheDir)
+		add(p.CacheBlobsDir)
+	}
+	if opts.RootSet && opts.Root != "" {
+		add(opts.Root)
+	}
+	for _, path := range checked {
+		if !rootAdmitsPath(path) {
+			return newFailure(
+				errs.CodePolicyRootExecutionDenied,
+				"refusing to read non-root-owned or group/world-writable paths as root",
+				"run pscku as an unprivileged user; root read-only access requires root-owned, non-writable config/registry/state/cache/root paths",
+				map[string]any{"command": command}, -1)
+		}
+	}
+	return nil
+}
+
+func admissionAbsPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return filepath.Join(wd, path)
+	}
+	return path
+}
+
+func rootAdmitsPath(path string) bool {
+	clean := filepath.Clean(path)
+	if clean == "" || clean == "." {
+		return false
+	}
+	if !filepath.IsAbs(clean) {
+		clean = admissionAbsPath(clean)
+		if !filepath.IsAbs(clean) {
+			return false
+		}
+	}
+	cur := clean
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			return rootOwnedNonWritable(info)
+		}
+		if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func rootOwnedNonWritable(info os.FileInfo) bool {
+	if info == nil || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	if st.Uid != 0 {
+		return false
+	}
+	return info.Mode().Perm()&0o022 == 0
+}
+
 func mapCLIError(err *cliargs.Error) *appFailure {
 	if err == nil {
 		return newFailure(errs.CodeRuntimeError, "an unexpected internal error occurred", "", nil, errs.ExitRuntime)
@@ -562,6 +740,9 @@ func mapError(err error) *appFailure {
 			err:  jsonout.Error{Code: ce.Code, Message: ce.Message, Details: ce.Details, Hint: hintFromDetails(aurErr.Details)},
 			exit: exit,
 		}
+	}
+	if fail := mapExternalError(err); fail != nil {
+		return fail
 	}
 	if fail := mapPlannerError(err); fail != nil {
 		return fail

@@ -99,6 +99,10 @@ func TestSourceRegistryAddListEnableDisableRemove(t *testing.T) {
 	if err != nil || !kinfo.IsDir() || kinfo.Mode().Perm() != 0o700 {
 		t.Fatalf("keyring dir stat = %v, %v", kinfo, err)
 	}
+	lockFile := filepath.Join(e.root, "state", "pscku", "v1", "locks", "source-example.lock")
+	if info, err := os.Lstat(lockFile); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatalf("source lock stat = %v, %v", info, err)
+	}
 
 	// Duplicate id fails closed before further keyring work.
 	gpgCalls := len(e.gpg.calls)
@@ -218,6 +222,9 @@ func TestSourceRegistryAddListEnableDisableRemove(t *testing.T) {
 	}
 	if _, err := os.Lstat(keyDir); !os.IsNotExist(err) {
 		t.Fatalf("managed keyring still present: %v", err)
+	}
+	if info, err := os.Lstat(lockFile); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("persistent source lock must remain after remove: %v, %v", info, err)
 	}
 	if _, err := os.Lstat(stateFile); !os.IsNotExist(err) {
 		t.Fatalf("source state still present: %v", err)
