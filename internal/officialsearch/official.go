@@ -319,7 +319,7 @@ var (
 	repoNameRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	versionRE      = regexp.MustCompile(`^[A-Za-z0-9@._+~:-]{1,255}$`)
 	archRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	searchHeaderRE = regexp.MustCompile(`^([^/\s]+)/([^\s]+)\s+([^\s]+)(?:\s+\[installed(?::[^\]\r\n]*)?\])?$`)
+	searchHeaderRE = regexp.MustCompile(`^([^/\s]+)/([^\s]+)\s+([^\s]+)(?:\s+\[installed(?::[^\]\r\n]*)?\])?(?:\s+\([^()\r\n]+\))?$`)
 )
 
 func containsControl(s string) bool {
