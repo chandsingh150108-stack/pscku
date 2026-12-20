@@ -1,0 +1,837 @@
+// Package app implements the pscku v0.1 CLI application on top of the
+// verified internal packages. It wires argument parsing, configuration and
+// path resolution, read-only official/AUR metadata queries, gated official
+// package mutations, the durable source registry, doctor diagnostics, repair,
+// and deterministic human/JSON output.
+//
+// All process interaction is injectable through Deps so tests can use fakes
+// and temporary directories without invoking pacman, sudo, gpg, git, makepkg,
+// or a real terminal.
+package app
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"pscku/internal/aur"
+	"pscku/internal/aurmeta"
+	"pscku/internal/buildinfo"
+	"pscku/internal/cliargs"
+	"pscku/internal/config"
+	"pscku/internal/doctor"
+	"pscku/internal/elevation"
+	"pscku/internal/errs"
+	"pscku/internal/jsonout"
+	"pscku/internal/keyring"
+	"pscku/internal/officialsearch"
+	"pscku/internal/opsjournal"
+	"pscku/internal/pacman"
+	"pscku/internal/pacmanconf"
+	"pscku/internal/paths"
+	"pscku/internal/repair"
+	"pscku/internal/sourceregistry"
+	"pscku/internal/tty"
+)
+
+// ElevationRunner is the fixed elevation boundary used for real package
+// mutations. *elevation.Client satisfies it.
+type ElevationRunner interface {
+	Run(ctx context.Context, req elevation.Request, streams elevation.Streams) (elevation.Result, error)
+}
+
+// Deps is the injectable dependency set for an App. Zero-valued function
+// fields use conservative production lookups only in fields where that is
+// safe; external runners (Runner, AURClient, Elevation, KeyringRunner) are
+// never defaulted inside New so tests and unconfigured builds fail closed
+// instead of spawning real tools. RunMain supplies the real runners.
+type Deps struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+
+	// StdinFile and StderrFile are the terminal streams handed to the fixed
+	// elevation boundary for real interactive mutations.
+	StdinFile  *os.File
+	StderrFile *os.File
+
+	TTY tty.TTYState
+
+	LookupEnv func(string) (string, bool)
+	Euid      func() int
+	Now       func() time.Time
+
+	Runner        pacman.Runner
+	AURClient     aurmeta.Client
+	Elevation     ElevationRunner
+	KeyringRunner keyring.Runner
+
+	PacmanConfig     *pacmanconf.Config
+	LoadPacmanConfig func() (*pacmanconf.Config, error)
+
+	SyncDatabases    map[string]officialsearch.SyncDBMetadata
+	SystemConfigPath string
+
+	Doctor *doctor.Doctor
+}
+
+// App is the testable pscku CLI application.
+type App struct {
+	deps             Deps
+	pacmanInjected   bool
+	systemConfigPath string
+}
+
+// New constructs an App from injected dependencies.
+func New(deps Deps) *App {
+	if deps.LookupEnv == nil {
+		deps.LookupEnv = os.LookupEnv
+	}
+	if deps.Euid == nil {
+		deps.Euid = os.Geteuid
+	}
+	if deps.Now == nil {
+		deps.Now = time.Now
+	}
+	return &App{
+		deps:             deps,
+		pacmanInjected:   deps.PacmanConfig != nil || deps.LoadPacmanConfig != nil,
+		systemConfigPath: deps.SystemConfigPath,
+	}
+}
+
+// RunMain is the production wrapper using the process standard streams,
+// environment, effective UID, real terminal state, fixed sudo elevator, and
+// real pacman/AUR/keyring runners.
+func RunMain(ctx context.Context, argv []string) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	detected := tty.DetectTTY()
+	var elev ElevationRunner
+	if client, err := elevation.NewClient(elevation.ElevatorSudo); err == nil {
+		elev = client
+	}
+	deps := Deps{
+		Stdin:            os.Stdin,
+		Stdout:           os.Stdout,
+		Stderr:           os.Stderr,
+		StdinFile:        os.Stdin,
+		StderrFile:       os.Stderr,
+		TTY:              detected,
+		LookupEnv:        os.LookupEnv,
+		Euid:             os.Geteuid,
+		Now:              time.Now,
+		Runner:           pacman.ExecRunner{},
+		AURClient:        aur.New(aur.DefaultBaseURL),
+		Elevation:        elev,
+		KeyringRunner:    keyring.ExecRunner{},
+		SystemConfigPath: config.SystemConfigPath,
+	}
+	return New(deps).Run(ctx, argv)
+}
+
+type appFailure struct {
+	err  jsonout.Error
+	exit int
+}
+
+type outcome struct {
+	data     any
+	warnings []jsonout.Warning
+	human    func(*jsonout.Writer) error
+	fail     *appFailure
+}
+
+type invocation struct {
+	app  *App
+	opts cliargs.Options
+	eff  *config.Effective
+	p    paths.Paths
+}
+
+func (inv *invocation) effectiveOffline() bool {
+	if inv == nil {
+		return false
+	}
+	if inv.opts.Offline {
+		return true
+	}
+	return inv.eff != nil && inv.eff.Network.Offline
+}
+
+// Run parses argv, executes the selected command, and returns the process exit
+// status. Help/version/usage outcomes never load configuration.
+func (a *App) Run(ctx context.Context, argv []string) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, parseErr := cliargs.ParseWithTerminals(argv, a.deps.TTY.Stdin, a.deps.TTY.Stdout)
+	if parseErr != nil {
+		command := ""
+		opts := cliargs.Options{}
+		if res != nil {
+			opts = res.Options
+			command = res.Command
+		}
+		return a.emit(command, opts, nil, outcome{fail: mapCLIError(parseErr)})
+	}
+	opts := res.Options
+	switch res.Outcome {
+	case cliargs.OutcomeHelp:
+		return a.emit("help", opts, nil, helpOutcome(res.Help))
+	case cliargs.OutcomeVersion:
+		return a.emit("version", opts, nil, versionOutcome())
+	}
+	if res.Command == "" {
+		return a.emit("", opts, nil, outcome{fail: newFailure(errs.CodeUsageNoCommand, "no command was specified", "run 'pscku --help' for usage", nil, -1)})
+	}
+
+	// Side-effect-free euid-0 gate before config loading for
+	// mutating/build/state-writing commands.
+	if isMutatingCommand(res.Command, opts) && a.deps.Euid() == 0 {
+		return a.emit(res.Command, opts, nil, outcome{fail: newFailure(
+			errs.CodePolicyRootExecutionDenied,
+			"refusing to orchestrate a mutating pscku operation as root",
+			"run pscku as an unprivileged user; the fixed helper is the only root component",
+			map[string]any{"command": res.Command}, -1)})
+	}
+
+	var eff *config.Effective
+	var preWarnings []jsonout.Warning
+	isSource := strings.HasPrefix(res.Command, "source.")
+	if !isSource {
+		// Pre-config mutation gates: alternate root, offline, non-TTY, and
+		// missing elevation boundary are refused before config/planner reads.
+		if isPackageMutation(res.Command) && !opts.DryRun {
+			if fail := a.preConfigPackageMutationGate(opts); fail != nil {
+				return a.emit(res.Command, opts, nil, outcome{fail: fail})
+			}
+			if a.deps.Elevation == nil {
+				return a.emit(res.Command, opts, nil, outcome{fail: newFailure(
+					errs.CodeElevationUnavailable,
+					"fixed helper elevation boundary is not configured",
+					"real package mutations require the fixed pscku helper elevation client",
+					map[string]any{"command": res.Command}, -1)})
+			}
+		}
+		loaded, err := a.loadConfig(opts)
+		if err != nil {
+			return a.emit(res.Command, opts, nil, outcome{fail: mapError(err)})
+		}
+		eff = loaded
+		for _, warning := range eff.Warnings {
+			preWarnings = append(preWarnings, jsonout.Warning{Code: warning.Code, Message: warning.Message})
+		}
+		if isPackageMutation(res.Command) && !opts.DryRun && invEffectiveOffline(opts, eff) {
+			return a.emit(res.Command, opts, eff, outcome{fail: newFailure(
+				errs.CodeOfflineRefused,
+				"real package mutations are refused in offline mode",
+				"run online, or use --dry-run with cached metadata",
+				map[string]any{"operation": res.Command, "offline": true}, -1)})
+		}
+	}
+
+	p, _ := paths.Resolve(a.deps.LookupEnv)
+	inv := &invocation{app: a, opts: opts, eff: eff, p: p}
+
+	var out outcome
+	switch res.Command {
+	case "search":
+		out = a.cmdSearch(ctx, inv, res.Operands)
+	case "info":
+		out = a.cmdInfo(ctx, inv, res.Operands)
+	case "list":
+		out = a.cmdList(ctx, inv, res.Operands)
+	case "upgradeable":
+		out = a.cmdUpgradeable(ctx, inv, res.Operands)
+	case "install", "remove", "upgrade":
+		out = a.cmdPackageMutation(ctx, inv, res.Command, res.Operands)
+	case "source.add":
+		out = a.cmdSourceAdd(ctx, inv, res.Operands)
+	case "source.list":
+		out = a.cmdSourceList(ctx, inv, res.Operands)
+	case "source.remove":
+		out = a.cmdSourceRemove(ctx, inv, res.Operands)
+	case "source.enable":
+		out = a.cmdSourceEnableDisable(ctx, inv, res.Operands, true)
+	case "source.disable":
+		out = a.cmdSourceEnableDisable(ctx, inv, res.Operands, false)
+	case "aur.search":
+		out = a.cmdAURSearch(ctx, inv, res.Operands)
+	case "aur.info":
+		out = a.cmdAURInfo(ctx, inv, res.Operands)
+	case "aur.review":
+		out = a.cmdAURReview(ctx, inv, res.Operands)
+	case "aur.build":
+		out = a.cmdAURBuild(ctx, inv, res.Operands)
+	case "aur.install":
+		out = a.cmdAURInstall(ctx, inv, res.Operands)
+	case "doctor":
+		out = a.cmdDoctor(ctx, inv, res.Operands)
+	case "repair":
+		out = a.cmdRepair(ctx, inv)
+	default:
+		out = outcome{fail: newFailure(errs.CodeUsageUnknownCommand, "unknown command", "run 'pscku --help'", map[string]any{"command": res.Command}, -1)}
+	}
+	if len(preWarnings) > 0 {
+		out.warnings = append(preWarnings, out.warnings...)
+	}
+	return a.emit(res.Command, opts, eff, out)
+}
+
+func invEffectiveOffline(opts cliargs.Options, eff *config.Effective) bool {
+	if opts.Offline {
+		return true
+	}
+	return eff != nil && eff.Network.Offline
+}
+
+func isPackageMutation(command string) bool {
+	switch command {
+	case "install", "remove", "upgrade":
+		return true
+	}
+	return false
+}
+
+func isMutatingCommand(command string, opts cliargs.Options) bool {
+	switch command {
+	case "install", "remove", "upgrade":
+		return !opts.DryRun
+	case "source.add", "source.remove", "source.enable", "source.disable",
+		"aur.review", "aur.build", "aur.install", "repair":
+		return true
+	}
+	return false
+}
+
+func (a *App) preConfigPackageMutationGate(opts cliargs.Options) *appFailure {
+	if opts.RootSet {
+		return newFailure(
+			errs.CodePolicyRootOverrideDenied,
+			"real package mutations cannot use --root",
+			"run without --root; alternate-root planning is read-only with --dry-run and --root is never forwarded to the helper",
+			map[string]any{"option": "--root", "root": opts.Root}, -1)
+	}
+	if opts.Offline {
+		return newFailure(
+			errs.CodeOfflineRefused,
+			"real package mutations are refused in offline mode",
+			"run online, or use --dry-run with cached metadata",
+			map[string]any{"option": "--offline", "offline": true}, -1)
+	}
+	env := a.ttyEnv(opts)
+	if err := env.CheckRealMutation(); err != nil {
+		return mapError(err)
+	}
+	return nil
+}
+
+func (a *App) ttyEnv(opts cliargs.Options) *tty.Environment {
+	return &tty.Environment{
+		Stdin:   a.deps.Stdin,
+		Stdout:  a.writerOut(),
+		Stderr:  a.deps.Stderr,
+		TTY:     a.deps.TTY,
+		NoInput: opts.NoInput,
+	}
+}
+
+func (a *App) writerOut() io.Writer {
+	if a.deps.Stdout == nil {
+		return io.Discard
+	}
+	return a.deps.Stdout
+}
+
+func (a *App) writerErr() io.Writer {
+	if a.deps.Stderr == nil {
+		return io.Discard
+	}
+	return a.deps.Stderr
+}
+
+func (a *App) loadConfig(opts cliargs.Options) (*config.Effective, error) {
+	co := config.Options{NoConfig: opts.NoConfig}
+	if opts.ConfigSet {
+		co.ConfigPath = opts.Config
+	}
+	if opts.ProfileSet {
+		co.Profile = opts.Profile
+	}
+	if opts.Offline {
+		v := true
+		co.Offline = &v
+	}
+	if opts.NoColor {
+		v := config.ColorNever
+		co.Color = &v
+	} else if opts.ColorSet {
+		v := opts.Color
+		co.Color = &v
+	}
+	if opts.Quiet {
+		v := config.VerbosityQuiet
+		co.Verbosity = &v
+	} else if opts.Verbose {
+		v := config.VerbosityVerbose
+		co.Verbosity = &v
+	}
+	deps := config.Deps{
+		LookupEnv:        a.deps.LookupEnv,
+		Euid:             a.deps.Euid,
+		SystemConfigPath: a.systemConfigPath,
+	}
+	return config.Load(co, deps)
+}
+
+func (a *App) buildWriterOptions(opts cliargs.Options, eff *config.Effective) jsonout.Options {
+	colorMode := config.ColorAuto
+	verbosity := config.VerbosityNormal
+	if eff != nil {
+		colorMode = eff.UI.Color
+		verbosity = eff.UI.Verbosity
+	}
+	if opts.NoColor {
+		colorMode = config.ColorNever
+	} else if opts.ColorSet {
+		colorMode = opts.Color
+	}
+	if opts.Quiet {
+		verbosity = config.VerbosityQuiet
+	} else if opts.Verbose {
+		verbosity = config.VerbosityVerbose
+	}
+	noColorEnv := false
+	if v, ok := a.deps.LookupEnv("NO_COLOR"); ok && v != "" {
+		noColorEnv = true
+	}
+	termDumb := false
+	if v, ok := a.deps.LookupEnv("TERM"); ok && v == "dumb" {
+		termDumb = true
+	}
+	var color jsonout.ColorMode
+	switch colorMode {
+	case config.ColorAlways:
+		color = jsonout.ColorAlways
+	case config.ColorNever:
+		color = jsonout.ColorNever
+	default:
+		color = jsonout.ColorAuto
+	}
+	return jsonout.Options{
+		JSON:        opts.JSON,
+		Quiet:       verbosity == config.VerbosityQuiet,
+		Verbose:     verbosity == config.VerbosityVerbose,
+		NoColor:     opts.JSON || opts.NoColor || colorMode == config.ColorNever,
+		Color:       color,
+		StdoutIsTTY: a.deps.TTY.Stdout,
+		StderrIsTTY: a.deps.TTY.Stderr,
+		NoColorEnv:  noColorEnv,
+		TermDumb:    termDumb,
+	}
+}
+
+func (a *App) emit(command string, opts cliargs.Options, eff *config.Effective, out outcome) int {
+	w := jsonout.New(a.writerOut(), a.writerErr(), a.buildWriterOptions(opts, eff))
+	if out.fail != nil {
+		exit := out.fail.exit
+		if exit == 0 {
+			exit = errs.ExitRuntime
+		}
+		_ = w.EmitError(command, out.fail.err, out.warnings...)
+		return exit
+	}
+	if out.human != nil && !w.JSONMode() {
+		_ = out.human(w)
+	}
+	if err := w.EmitSuccess(command, out.data, out.warnings...); err != nil {
+		return errs.ExitRuntime
+	}
+	return errs.ExitSuccess
+}
+
+func helpOutcome(topic *cliargs.HelpTopic) outcome {
+	t := ""
+	text := ""
+	if topic != nil {
+		t = topic.Topic
+		text = topic.Text
+	}
+	data := struct {
+		Topic string `json:"topic"`
+		Text  string `json:"text"`
+	}{Topic: t, Text: text}
+	return outcome{
+		data: data,
+		human: func(w *jsonout.Writer) error {
+			return w.WriteData(text)
+		},
+	}
+}
+
+func versionOutcome() outcome {
+	info := buildinfo.Info()
+	data := info.Data()
+	return outcome{
+		data: data,
+		human: func(w *jsonout.Writer) error {
+			return w.WriteData(buildinfo.Text())
+		},
+	}
+}
+
+// --- failure construction and error mapping ---------------------------------
+
+func newFailure(code, message, hint string, details map[string]any, exit int) *appFailure {
+	ce := errs.NewErrorWithDetails(code, message, details)
+	if exit < 0 {
+		exit = errs.ExitCode(ce)
+	}
+	if exit == 0 {
+		exit = errs.ExitRuntime
+	}
+	return &appFailure{
+		err: jsonout.Error{
+			Code:    ce.Code,
+			Message: ce.Message,
+			Details: ce.Details,
+			Hint:    hint,
+		},
+		exit: exit,
+	}
+}
+
+func mapCLIError(err *cliargs.Error) *appFailure {
+	if err == nil {
+		return newFailure(errs.CodeRuntimeError, "an unexpected internal error occurred", "", nil, errs.ExitRuntime)
+	}
+	details := cloneDetails(err.Details)
+	return newFailure(err.Code, err.Message, err.Hint, details, err.ExitCode)
+}
+
+func cloneDetails(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// mapError converts any error from the verified packages or process boundary
+// into a deterministic canonical failure without echoing raw child output,
+// environment data, or credentials.
+func mapError(err error) *appFailure {
+	if err == nil {
+		return nil
+	}
+	var cliErr *cliargs.Error
+	if errors.As(err, &cliErr) {
+		return mapCLIError(cliErr)
+	}
+	var errsErr *errs.Error
+	if errors.As(err, &errsErr) {
+		return &appFailure{
+			err: jsonout.Error{
+				Code:    errsErr.Code,
+				Message: errsErr.Message,
+				Details: cloneDetails(errsErr.Details),
+				Hint:    errsErr.Hint,
+			},
+			exit: errs.ExitCode(errsErr),
+		}
+	}
+	var aurErr *aurmeta.Error
+	if errors.As(err, &aurErr) {
+		exit := aurErr.ExitStatus
+		if exit == 0 {
+			exit = errs.ExitForCode(aurErr.ErrorCode)
+		}
+		ce := errs.NewErrorWithDetails(aurErr.ErrorCode, aurErr.Message, cloneDetails(aurErr.Details))
+		return &appFailure{
+			err:  jsonout.Error{Code: ce.Code, Message: ce.Message, Details: ce.Details, Hint: hintFromDetails(aurErr.Details)},
+			exit: exit,
+		}
+	}
+	if fail := mapPlannerError(err); fail != nil {
+		return fail
+	}
+	var cfgErr *config.Error
+	if errors.As(err, &cfgErr) {
+		details := map[string]any{}
+		if cfgErr.Path != "" {
+			details["field"] = cfgErr.Path
+		}
+		if cfgErr.Source != "" {
+			details["source"] = cfgErr.Source
+		}
+		code := cfgErr.Code
+		if code == "" {
+			code = errs.CodeConfigUnreadable
+		}
+		return newFailure(code, cfgErr.Message, cfgErr.Hint, details, errs.ExitForCode(code))
+	}
+	var regErr *sourceregistry.Error
+	if errors.As(err, &regErr) {
+		code := regErr.Code()
+		message := registryMessage(code)
+		return newFailure(code, message, registryHint(code), nil, regErr.ExitCode())
+	}
+	var krErr *keyring.Error
+	if errors.As(err, &krErr) {
+		return newFailure(
+			errs.CodeVerificationFailed,
+			"source key material validation failed",
+			"supply a valid explicit public key file matching every --fingerprint; secret/private keys, malformed, missing, expired, or revoked keys are refused",
+			map[string]any{"reason": keyringFailureReason(krErr)},
+			errs.ExitPolicy)
+	}
+	var repErr *repair.Error
+	if errors.As(err, &repErr) {
+		msg := repErr.Message
+		if msg == "" {
+			msg = "repair operation failed"
+		}
+		return newFailure(repErr.Code, msg, "", nil, repErr.ExitCode)
+	}
+	var ttyErr *tty.Error
+	if errors.As(err, &ttyErr) {
+		code := string(ttyErr.Code)
+		if code == "" {
+			code = errs.CodeCancelled
+		}
+		msg := ttyErrorMessage(code)
+		hint := ""
+		if code == errs.CodeConsentRequired || code == errs.CodeReviewRequired {
+			hint = "run on an interactive TTY without --no-input and type the requested confirmation explicitly"
+		}
+		details := map[string]any{}
+		if ttyErr.Reason != "" {
+			details["reason"] = ttyErr.Reason
+		}
+		return newFailure(code, msg, hint, details, errs.ExitForCode(code))
+	}
+	var opErr *opsjournal.Error
+	if errors.As(err, &opErr) {
+		code := string(opErr.Code)
+		if !errs.IsCanonicalCode(code) {
+			code = errs.CodeRuntimeError
+		}
+		message := "durable pscku state operation failed"
+		if code == errs.CodeStateUnresolvedOperation {
+			message = "prior unresolved operations require explicit repair acknowledgment/resolution"
+		}
+		return newFailure(code, message, "", nil, errs.ExitForCode(code))
+	}
+	var elevErr *elevation.Error
+	if errors.As(err, &elevErr) {
+		code := elevErr.Code
+		if code == "" {
+			code = errs.CodeElevationUnavailable
+		}
+		exit := elevErr.Exit
+		if exit == 0 {
+			exit = errs.ExitForCode(code)
+		}
+		details := map[string]any{}
+		if elevErr.ProcessExit != 0 {
+			details["helper_exit_code"] = elevErr.ProcessExit
+		}
+		return newFailure(code, elevationErrorMessage(code), "", details, exit)
+	}
+	if fail := mapOfficialSearchError(err); fail != nil {
+		return fail
+	}
+	if errors.Is(err, paths.ErrStateUnavailable) || errors.Is(err, paths.ErrConfigUnavailable) {
+		return newFailure(errs.CodeEnvironmentStateUnavailable, "required pscku state/config directory is unavailable", "ensure HOME or the XDG base directories are set to private absolute paths", nil, errs.ExitConfig)
+	}
+	if errors.Is(err, paths.ErrInvalidOffline) {
+		return newFailure(errs.CodeConfigEnvValue, "invalid PSCKU_OFFLINE value", "use true, false, 1, or 0", nil, errs.ExitConfig)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return newFailure(errs.CodeCancelled, "operation was canceled", "", nil, errs.ExitPolicy)
+	}
+	return newFailure(errs.CodeRuntimeError, "an unexpected internal error occurred", "", nil, errs.ExitRuntime)
+}
+
+// mapPlannerError is assigned by mutate.go during package initialization.
+var mapPlannerError = func(err error) *appFailure { return nil }
+
+func hintFromDetails(details map[string]any) string {
+	if h, ok := details["hint"].(string); ok {
+		return h
+	}
+	return ""
+}
+
+func registryMessage(code string) string {
+	switch code {
+	case errs.CodeSourceExists:
+		return "the configured source already exists"
+	case errs.CodeSourceNotFound:
+		return "the requested source was not found"
+	case errs.CodePolicySourceUnsupported:
+		return "the source kind is recognized but unsupported in v1"
+	case errs.CodeUsageInvalidArgument:
+		return "invalid source registry argument"
+	case errs.CodeConfigSyntax, errs.CodeConfigDuplicateKey, errs.CodeConfigUnknownKey,
+		errs.CodeConfigLimit, errs.CodeConfigRange, errs.CodeConfigType,
+		errs.CodeConfigSchemaMissing, errs.CodeConfigSchemaUnsupported:
+		return "the source registry is invalid or corrupt"
+	case errs.CodeConfigUnreadable, errs.CodeConfigPermission:
+		return "the source registry is unreadable or has unsafe permissions"
+	case errs.CodeIOError:
+		return "the source registry could not be persisted"
+	default:
+		return "source registry operation failed"
+	}
+}
+
+func registryHint(code string) string {
+	switch code {
+	case errs.CodeSourceExists:
+		return "choose a different source id or remove the existing entry first"
+	case errs.CodeSourceNotFound:
+		return "run 'pscku source list' to see configured source ids"
+	case errs.CodePolicySourceUnsupported:
+		return "v1 accepts only signed manifest sources with at least one fingerprint"
+	}
+	return ""
+}
+
+func keyringFailureReason(err *keyring.Error) string {
+	switch {
+	case errors.Is(err, keyring.ErrFingerprintMismatch):
+		return "fingerprint_mismatch"
+	case errors.Is(err, keyring.ErrSecretKey):
+		return "secret_key_rejected"
+	case errors.Is(err, keyring.ErrMalformedKey), errors.Is(err, keyring.ErrInvalidKey):
+		return "malformed_key"
+	case errors.Is(err, keyring.ErrExpiredKey):
+		return "expired_key"
+	case errors.Is(err, keyring.ErrRevokedKey):
+		return "revoked_key"
+	case errors.Is(err, keyring.ErrDisabledKey):
+		return "disabled_key"
+	case errors.Is(err, keyring.ErrKeyringNotFound):
+		return "keyring_not_found"
+	case errors.Is(err, keyring.ErrKeyFileTooLarge), errors.Is(err, keyring.ErrKeyFileTooMany):
+		return "key_file_limit"
+	case errors.Is(err, keyring.ErrSymlink), errors.Is(err, keyring.ErrInsecurePath):
+		return "insecure_key_material_path"
+	case errors.Is(err, keyring.ErrNoRunner):
+		return "keyring_runner_unavailable"
+	default:
+		return "key_verification_failed"
+	}
+}
+
+func ttyErrorMessage(code string) string {
+	switch code {
+	case errs.CodeConsentRequired:
+		return "interactive confirmation on a TTY is required"
+	case errs.CodeCancelled:
+		return "operation was cancelled"
+	case errs.CodeReviewRequired:
+		return "interactive AUR review approval is required"
+	case errs.CodeChoiceRequired:
+		return "an interactive provider choice is required"
+	case errs.CodePolicyUnattendedUnsupported:
+		return "non-interactive package mutations are not supported in v1"
+	default:
+		return "interactive prompt could not be completed"
+	}
+}
+
+func elevationErrorMessage(code string) string {
+	switch code {
+	case errs.CodeHelperRejected:
+		return "the privileged helper rejected the request"
+	case errs.CodeElevationDenied:
+		return "system elevation authentication or policy denied the request"
+	case errs.CodeElevationUnavailable:
+		return "the fixed pscku helper or system elevator is unavailable"
+	case errs.CodePolicyUnattendedUnsupported:
+		return "an interactive TTY is required for elevation"
+	case errs.CodePolicyRootExecutionDenied:
+		return "refusing to elevate from a root pscku process"
+	case errs.CodeCancelled:
+		return "elevation was cancelled"
+	case errs.CodeTransactionFailed:
+		return "package transaction failed"
+	case errs.CodeEnvironmentLockBusy:
+		return "package manager or helper is busy"
+	default:
+		return "elevation failed"
+	}
+}
+
+func mapOfficialSearchError(err error) *appFailure {
+	if err == nil {
+		return nil
+	}
+	var notFound *officialsearch.PackageNotFoundError
+	if errors.As(err, &notFound) {
+		details := map[string]any{}
+		if len(notFound.Targets) > 0 {
+			details["targets"] = append([]string(nil), notFound.Targets...)
+		}
+		return newFailure(errs.CodePackageNotFound, "one or more requested official package targets were not found", "verify package and repository names", details, errs.ExitNotFound)
+	}
+	if errors.Is(err, officialsearch.ErrInvalidTarget) {
+		return newFailure(errs.CodeUsageInvalidTarget, "invalid package target", "supply a valid package name or repo/name target", nil, errs.ExitUsage)
+	}
+	if errors.Is(err, officialsearch.ErrInvalidArgument) {
+		return newFailure(errs.CodeUsageInvalidArgument, "invalid search query or argument", "supply valid literal search terms and package targets", nil, errs.ExitUsage)
+	}
+	if errors.Is(err, officialsearch.ErrRunnerRequired) {
+		return newFailure(errs.CodeEnvironmentMissingTool, "official package query runner is not configured", "use RunMain or inject a pacman runner", nil, errs.ExitConfig)
+	}
+	if errors.Is(err, officialsearch.ErrInvalidOutput) {
+		return newFailure(errs.CodeRuntimeError, "official package query returned malformed output", "verify the local pacman installation and locale", nil, errs.ExitRuntime)
+	}
+	var cmdErr *officialsearch.CommandError
+	if errors.As(err, &cmdErr) {
+		details := map[string]any{}
+		if cmdErr.ExitCode != 0 {
+			details["exit_code"] = cmdErr.ExitCode
+		}
+		return newFailure(errs.CodeRuntimeError, "official package query failed", "check that pacman and its local databases are available", details, errs.ExitRuntime)
+	}
+	if errors.Is(err, officialsearch.ErrCommandFailed) {
+		return newFailure(errs.CodeRuntimeError, "official package query failed", "check that pacman and its local databases are available", nil, errs.ExitRuntime)
+	}
+	return nil
+}
+
+func (a *App) now() time.Time {
+	if a.deps.Now != nil {
+		return a.deps.Now()
+	}
+	return time.Now()
+}
+
+func (a *App) loadPacmanConfig() (*pacmanconf.Config, error) {
+	if a.deps.PacmanConfig != nil {
+		return a.deps.PacmanConfig, nil
+	}
+	if a.deps.LoadPacmanConfig != nil {
+		return a.deps.LoadPacmanConfig()
+	}
+	return pacmanconf.Load("/etc/pacman.conf")
+}
+
+func cloneSyncDB(in map[string]officialsearch.SyncDBMetadata) map[string]officialsearch.SyncDBMetadata {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]officialsearch.SyncDBMetadata, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
