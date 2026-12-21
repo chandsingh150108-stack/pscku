@@ -54,7 +54,7 @@ Fixed scope for the release and migration:
   normative resolution appendix
   [`docs/design/orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md).
 - New release notes `docs/release/v0.5.0.md` and a new top CHANGELOG section
-  `## [0.5.0]` (created by the release finalization task).
+  `## [0.5.0]` (created and finalized for v0.5.0).
 - Non-goals: no `--recursive`, no `--no-save`, no `--noconfirm`, no helper
   action or wire-format change, no logging switch/schema change, no new
   installer/rollback behavior, no push/publish/deploy/sign/credential access.
@@ -665,7 +665,7 @@ Section 9.
 | `docs/research/remove-orphans.md:3` | v0.2 status line | v0.5 status line; body lines `4-381` byte-preserved; see Section 7.1. |
 | `docs/research/remove-orphans.md:4-381` | historical body | **Unchanged** byte-for-byte. |
 | `CHANGELOG.md:1-8` and new section above line 10 | current v0.4 line | current v0.5.0 pointer + new `## [0.5.0]`; old entries unchanged; see Section 10. |
-| `docs/release/v0.5.0.md` | created by the release finalization task | new file with `0.5.0`/`0.5.0-dev` metadata and observed results; not created by the doc-contract corrections; see Section 12. |
+| `docs/release/v0.5.0.md` | created and finalized for v0.5.0 | new file with `0.5.0`/`0.5.0-dev` metadata and observed results; not created by the doc-contract corrections; see Section 12. |
 
 ## 3. Version-sensitive tests and intentional fixtures
 
@@ -746,7 +746,7 @@ specific test is intentionally rewritten to test current-version output:
 
 | Current section / lines | Required v0.5.0 edits |
 | --- | --- |
-| Title/intro `1-24` | Change title to v0.5 usage guide; update implemented version to **v0.5.0**; describe new `remove --orphans` (`--include-foreign`, `--include-optional`, `--keep`) with snapshot parsed from fixed `-Qii`/`-Slq` queries (not direct `desc` parsing or plain `-Q`) and unchanged helper/logging schema; point to all four v0.5 design docs including the normative audit-resolution appendix and to `release/v0.5.0.md` (created by the release finalization task); keep historical release note links and “does not claim test results” disclaimer. |
+| Title/intro `1-24` | Change title to v0.5 usage guide; update implemented version to **v0.5.0**; describe new `remove --orphans` (`--include-foreign`, `--include-optional`, `--keep`) with snapshot parsed from fixed `-Qii`/`-Slq` queries (not direct `desc` parsing or plain `-Q`) and unchanged helper/logging schema; point to all four v0.5 design docs including the normative audit-resolution appendix and to `release/v0.5.0.md` (created and finalized for v0.5.0); keep historical release note links and “does not claim test results” disclaimer. |
 | Contents `26-43` | Update security heading anchor if renamed to v0.5 (see below); add/update orphan/remove anchors; ensure all internal anchors resolve. |
 | Requirements/build `44-86` | Replace any direct local desc-file requirement with read-only acquisition: state snapshot parsed from exact `pacman -Qii --color never` then `pacman -Slq --color never` stdout (not direct local `desc` parsing or plain `-Q`; no shell/operands/`--`/refresh/config/root/dbpath overrides), strict host config via `pacmanconf.LoadStrict` (`HoldPkg` resolved/compiled with the orphan fnmatch subset; syntax/validation `config.syntax`, missing/unreadable loader `config.unreadable`), and read-only preflight of DBPath/local DB/sync DBs/`ALPM_DB_VERSION` with exact sync-DB/marker/local error mappings; no new external tools/network/helper; note no persistent Git/artifact/orphan cache or state; no production config path override seam. |
 | Building/testing/release metadata `87-149` | Update compiled default to `0.5.0` (`110-112`), release-script fallback to `0.5.0-dev` (`119,125`), tag `v0.5.0` and `PSCKU_VERSION=0.5.0` examples (`126-135`); update CI assertion line (`135`); current release notes link to `release/v0.5.0.md` (`137`); add v0.5 orphan contract links including the normative appendix; keep historical release note links unchanged and explicitly note no verification claim. |

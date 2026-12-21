@@ -641,7 +641,7 @@ no orphan candidates; nothing to remove
 10. **Appendix link:** release plan refers to this appendix as the normative
     resolution record (not optional/nonexistent), and records the corresponding
     revisions to all four v0.5 planning docs.
-11. **Finalization pending:** `docs/release/v0.5.0.md`, the top
-    `CHANGELOG.md` `[0.5.0]` section, release tests, and the version tag are
-    separate finalization work and are not created or claimed by this
-    doc-contract correction pass.
+11. **Finalization completed for v0.5.0:** `docs/release/v0.5.0.md`, the
+    top `CHANGELOG.md` `[0.5.0]` section, release tests, and the annotated
+    `v0.5.0` tag were created and finalized for v0.5.0; the release notes
+    record the observed verification on the final docs-only tagged tree.
