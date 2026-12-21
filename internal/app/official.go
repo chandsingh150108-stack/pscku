@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"pscku/internal/aurcache"
 	"pscku/internal/aurmeta"
 	"pscku/internal/cliargs"
 	"pscku/internal/errs"
@@ -213,19 +214,58 @@ func searchOutcome(items []searchItem, freshness []dataFreshness, warnings []jso
 		warnings: warnings,
 		human: func(w *jsonout.Writer) error {
 			if len(items) == 0 {
-				return w.WriteData("No results.")
-			}
-			rows := make([][]string, 0, len(items))
-			for _, it := range items {
-				desc := ""
-				if it.Description != nil {
-					desc = *it.Description
+				if err := w.WriteData("No results."); err != nil {
+					return err
 				}
-				rows = append(rows, []string{it.Source.ID, it.Name, it.Version, it.Arch, desc})
+			} else {
+				rows := make([][]string, 0, len(items))
+				for _, it := range items {
+					desc := ""
+					if it.Description != nil {
+						desc = *it.Description
+					}
+					rows = append(rows, []string{it.Source.ID, it.Name, it.Version, it.Arch, desc})
+				}
+				if err := w.Table([]string{"SOURCE", "NAME", "VERSION", "ARCH", "DESCRIPTION"}, rows); err != nil {
+					return err
+				}
 			}
-			return w.Table([]string{"SOURCE", "NAME", "VERSION", "ARCH", "DESCRIPTION"}, rows)
+			return writeAURFreshnessNote(w, freshness)
 		},
 	}
+}
+
+func isOfflineMetadataUnavailable(err error) bool {
+	var am *aurmeta.Error
+	if errors.As(err, &am) && am != nil {
+		return am.ErrorCode == errs.CodeOfflineMetadataUnavailable
+	}
+	var ac *aurcache.Error
+	if errors.As(err, &ac) && ac != nil {
+		return ac.Code == errs.CodeOfflineMetadataUnavailable
+	}
+	return false
+}
+
+// isAutoAURFatal reports whether an AUR class error in auto mode must fail the
+// whole command instead of becoming a warning: cancellation, cache commit or
+// touch failures, unsafe cache layout, and cache limit/accounting errors.
+func isAutoAURFatal(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ac *aurcache.Error
+	if errors.As(err, &ac) && ac != nil {
+		return true
+	}
+	var am *aurmeta.Error
+	if errors.As(err, &am) && am != nil && am.ErrorCode == errs.CodeCancelled {
+		return true
+	}
+	return false
 }
 
 func (a *App) cmdSearch(ctx context.Context, inv *invocation, terms []string) outcome {
@@ -307,17 +347,23 @@ func (a *App) cmdSearch(ctx context.Context, inv *invocation, terms []string) ou
 			freshness = append(freshness, extFresh...)
 			succeeded = true
 		case "aur":
-			if inv.effectiveOffline() {
-				if explicit == "aur" {
-					return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable in offline mode", "run without --offline to query AUR metadata", map[string]any{"operation": "aur.search", "offline": true}, errs.ExitConfig)}
-				}
-				warnings = append(warnings, jsonout.Warning{Code: errs.CodeSourceUnavailable, Message: "AUR metadata cache is unavailable offline; skipped"})
-				continue
+			svc, svcFail := a.aurMetadataService(inv)
+			if svcFail != nil {
+				return outcome{fail: svcFail}
 			}
-			svc := &aurmeta.Service{Client: a.deps.AURClient, Now: a.now}
 			result, err := svc.Search(ctx, terms)
 			if err != nil {
 				if explicit == "aur" {
+					return outcome{fail: mapError(err)}
+				}
+				if inv.effectiveOffline() {
+					if isOfflineMetadataUnavailable(err) {
+						warnings = append(warnings, jsonout.Warning{Code: errs.CodeSourceUnavailable, Message: "AUR metadata cache is unavailable offline; skipped"})
+						continue
+					}
+					return outcome{fail: mapError(err)}
+				}
+				if isAutoAURFatal(err) {
 					return outcome{fail: mapError(err)}
 				}
 				warnings = append(warnings, warningFromError(err))
@@ -377,21 +423,27 @@ func infoOutcome(items []infoItem, freshness []dataFreshness, warnings []jsonout
 		warnings: warnings,
 		human: func(w *jsonout.Writer) error {
 			if len(items) == 0 {
-				return w.WriteData("No results.")
-			}
-			rows := make([][]string, 0, len(items))
-			for _, it := range items {
-				desc := ""
-				if it.Description != nil {
-					desc = *it.Description
+				if err := w.WriteData("No results."); err != nil {
+					return err
 				}
-				installed := ""
-				if it.Installed && it.InstalledVersion != nil {
-					installed = *it.InstalledVersion
+			} else {
+				rows := make([][]string, 0, len(items))
+				for _, it := range items {
+					desc := ""
+					if it.Description != nil {
+						desc = *it.Description
+					}
+					installed := ""
+					if it.Installed && it.InstalledVersion != nil {
+						installed = *it.InstalledVersion
+					}
+					rows = append(rows, []string{it.Source.ID, it.Name, it.Version, it.Arch, installed, desc})
 				}
-				rows = append(rows, []string{it.Source.ID, it.Name, it.Version, it.Arch, installed, desc})
+				if err := w.Table([]string{"SOURCE", "NAME", "VERSION", "ARCH", "INSTALLED", "DESCRIPTION"}, rows); err != nil {
+					return err
+				}
 			}
-			return w.Table([]string{"SOURCE", "NAME", "VERSION", "ARCH", "INSTALLED", "DESCRIPTION"}, rows)
+			return writeAURFreshnessNote(w, freshness)
 		},
 	}
 }
@@ -462,10 +514,10 @@ func (a *App) cmdInfo(ctx context.Context, inv *invocation, targets []string) ou
 		}
 		return infoOutcome(items, freshness, nil)
 	case "aur":
-		if inv.effectiveOffline() {
-			return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable in offline mode", "run without --offline to query AUR metadata", map[string]any{"operation": "aur.info", "offline": true}, errs.ExitConfig)}
+		svc, svcFail := a.aurMetadataService(inv)
+		if svcFail != nil {
+			return outcome{fail: svcFail}
 		}
-		svc := &aurmeta.Service{Client: a.deps.AURClient, Now: a.now}
 		result, err := svc.Info(ctx, targets)
 		if err != nil {
 			return outcome{fail: mapError(err)}
@@ -621,12 +673,21 @@ func (a *App) infoAuto(ctx context.Context, inv *invocation, targets, classes []
 			if len(bare) == 0 {
 				continue
 			}
-			if inv.effectiveOffline() {
-				return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable offline for unresolved targets", "run without --offline or select --source official", map[string]any{"operation": "info", "offline": true}, errs.ExitConfig), warnings: warnings}
+			svc, svcFail := a.aurMetadataService(inv)
+			if svcFail != nil {
+				return outcome{fail: svcFail, warnings: warnings}
 			}
-			svc := &aurmeta.Service{Client: a.deps.AURClient, Now: a.now}
 			result, err := svc.Info(ctx, bare)
 			if err != nil {
+				if inv.effectiveOffline() {
+					if isOfflineMetadataUnavailable(err) {
+						return outcome{fail: newFailure(errs.CodeOfflineMetadataUnavailable, "AUR metadata cache is unavailable offline for unresolved targets", "run without --offline or select --source official", map[string]any{"operation": "info", "offline": true}, errs.ExitConfig), warnings: warnings}
+					}
+					return outcome{fail: mapError(err), warnings: warnings}
+				}
+				if isAutoAURFatal(err) {
+					return outcome{fail: mapError(err), warnings: warnings}
+				}
 				if autoFailure == nil {
 					autoFailure = mapError(err)
 				}

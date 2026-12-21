@@ -21,10 +21,13 @@ import (
 	"time"
 
 	"pscku/internal/aur"
+	"pscku/internal/aurcache"
 	"pscku/internal/aurgit"
 	"pscku/internal/aurmeta"
 	"pscku/internal/buildinfo"
 	"pscku/internal/buildsandbox"
+	"pscku/internal/cachemanage"
+	"pscku/internal/cacherefs"
 	"pscku/internal/cliargs"
 	"pscku/internal/config"
 	"pscku/internal/doctor"
@@ -34,6 +37,7 @@ import (
 	"pscku/internal/httpsfetch"
 	"pscku/internal/jsonout"
 	"pscku/internal/keyring"
+	"pscku/internal/locks"
 	"pscku/internal/officialsearch"
 	"pscku/internal/opsjournal"
 	"pscku/internal/pacman"
@@ -252,7 +256,8 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	var eff *config.Effective
 	var preWarnings []jsonout.Warning
 	isSource := strings.HasPrefix(res.Command, "source.")
-	if !isSource {
+	isCache := strings.HasPrefix(res.Command, "cache.")
+	if !isSource && !isCache {
 		// Pre-config mutation gates: alternate root, offline, non-TTY, and
 		// missing elevation boundary are refused before config/planner reads.
 		if isPackageMutation(res.Command) && !opts.DryRun {
@@ -352,7 +357,7 @@ func isMutatingCommand(command string, opts cliargs.Options) bool {
 	case "install", "remove", "upgrade":
 		return !opts.DryRun
 	case "source.add", "source.remove", "source.enable", "source.disable",
-		"aur.review", "aur.build", "aur.install", "repair":
+		"aur.review", "aur.build", "aur.install", "repair", "cache.prune":
 		return true
 	}
 	return false
@@ -558,7 +563,7 @@ func newFailure(code, message, hint string, details map[string]any, exit int) *a
 func isRootReadOnlyCommand(command string, opts cliargs.Options) bool {
 	switch command {
 	case "search", "info", "list", "upgradeable", "source.list",
-		"aur.search", "aur.info", "doctor":
+		"aur.search", "aur.info", "doctor", "cache.status", "cache.verify":
 		return true
 	case "install", "remove", "upgrade":
 		return opts.DryRun
@@ -570,18 +575,38 @@ func isRootReadOnlyCommand(command string, opts cliargs.Options) bool {
 // admission gate before config loading or command I/O. Every accessed
 // config/registry/state/cache/alternate-root path (or its nearest existing
 // ancestor when absent) must be root-owned without group/world write bits.
+// cache status/verify inspect only the existing cache paths they read and
+// never config or state paths; cache.* commands skip config loading entirely.
 func (a *App) rootReadOnlyAdmission(command string, opts cliargs.Options) *appFailure {
 	if a.deps.Euid() != 0 {
 		return nil
 	}
 	p, _ := paths.Resolve(a.deps.LookupEnv)
+	for _, path := range a.rootReadOnlyPaths(p, command, opts) {
+		if !rootAdmitsPath(path) {
+			return newFailure(
+				errs.CodePolicyRootExecutionDenied,
+				"refusing to read non-root-owned or group/world-writable paths as root",
+				"run pscku as an unprivileged user; root read-only access requires root-owned, non-writable config/registry/state/cache/root paths",
+				map[string]any{"command": command}, -1)
+		}
+	}
+	return nil
+}
+
+// rootReadOnlyPaths returns the exact path set checked by root read-only
+// admission for command. cache status/verify inspect only existing cache paths
+// and never config or state paths; AUR metadata reads add the cache path set
+// plus config paths only when config is loaded.
+func (a *App) rootReadOnlyPaths(p paths.Paths, command string, opts cliargs.Options) []string {
 	var checked []string
 	add := func(path string) {
 		if path != "" {
 			checked = append(checked, path)
 		}
 	}
-	if !opts.NoConfig {
+	cacheReadCommand := command == "cache.status" || command == "cache.verify"
+	if !cacheReadCommand && !opts.NoConfig {
 		switch {
 		case opts.ConfigSet && opts.Config != "":
 			add(admissionAbsPath(opts.Config))
@@ -599,7 +624,11 @@ func (a *App) rootReadOnlyAdmission(command string, opts cliargs.Options) *appFa
 	needRegistry := false
 	needState := false
 	needCache := false
+	addAURCache := false
+	sel := opts.EffectiveSource()
 	switch command {
+	case "cache.status", "cache.verify":
+		addAURCache = true
 	case "source.list":
 		needRegistry = true
 	case "doctor":
@@ -607,12 +636,16 @@ func (a *App) rootReadOnlyAdmission(command string, opts cliargs.Options) *appFa
 		needState = true
 		needCache = true
 	case "search", "info":
-		sel := opts.EffectiveSource()
 		if !opts.NoConfig && (sel == "external" || sel == "auto") {
 			needRegistry = true
 			needState = true
 			needCache = true
 		}
+		if sel == "aur" || sel == "auto" {
+			addAURCache = true
+		}
+	case "aur.search", "aur.info":
+		addAURCache = true
 	case "install", "remove", "upgrade":
 		needState = true
 		needCache = true
@@ -633,19 +666,60 @@ func (a *App) rootReadOnlyAdmission(command string, opts cliargs.Options) *appFa
 		add(p.CacheDir)
 		add(p.CacheBlobsDir)
 	}
+	if addAURCache {
+		addAURCacheReadPaths(add, p)
+	}
 	if opts.RootSet && opts.Root != "" {
 		add(opts.Root)
 	}
-	for _, path := range checked {
-		if !rootAdmitsPath(path) {
-			return newFailure(
-				errs.CodePolicyRootExecutionDenied,
-				"refusing to read non-root-owned or group/world-writable paths as root",
-				"run pscku as an unprivileged user; root read-only access requires root-owned, non-writable config/registry/state/cache/root paths",
-				map[string]any{"command": command}, -1)
-		}
+	return checked
+}
+
+// addAURCacheReadPaths appends the exact existing cache path set consulted by
+// cache status/verify and cache-backed AUR metadata reads. It never adds
+// config or state paths and never creates anything.
+func addAURCacheReadPaths(add func(string), p paths.Paths) {
+	if !p.CacheAvailable || p.CacheDir == "" {
+		return
 	}
-	return nil
+	add(p.CacheBase)
+	add(p.CacheRoot)
+	add(p.CacheDir)
+	add(p.CacheBlobsDir)
+	add(p.CacheEntriesDir)
+	if p.CacheEntriesDir != "" {
+		add(filepath.Join(p.CacheEntriesDir, "aur-rpc"))
+	}
+	add(p.CacheTmpDir)
+	add(p.CacheQuarantineDir)
+	add(p.CacheLocksDir)
+	add(filepath.Join(p.CacheDir, ".lock"))
+	add(p.WorkspaceRoot)
+	add(p.CacheGitDir)
+	addExistingCacheLockPaths(add, p.CacheLocksDir)
+}
+
+// addExistingCacheLockPaths appends existing lock entries under the cache
+// locks directory without following symlinks or creating anything.
+func addExistingCacheLockPaths(add func(string), locksDir string) {
+	if locksDir == "" {
+		return
+	}
+	info, err := os.Lstat(locksDir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	entries, err := os.ReadDir(locksDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		add(filepath.Join(locksDir, name))
+	}
 }
 
 func admissionAbsPath(path string) string {
@@ -719,6 +793,273 @@ func rootOwnedNonWritable(info os.FileInfo) bool {
 	return info.Mode().Perm()&0o022 == 0
 }
 
+func aurCacheOperation(op string) string {
+	switch op {
+	case "aur.search", "aur.info":
+		return op
+	case "search":
+		return "aur.search"
+	case "info":
+		return "aur.info"
+	default:
+		return "aur.search"
+	}
+}
+
+// mapCacheLibraryError defensively maps typed cache/AUR-cache errors surfaced
+// outside the dedicated handlers. It never preempts the existing AUR meta,
+// repair, or external-source mappings, and it never includes raw causes,
+// query terms, targets, or filesystem content.
+func mapCacheLibraryError(err error) *appFailure {
+	if err == nil {
+		return nil
+	}
+	var am *aurmeta.Error
+	if errors.As(err, &am) {
+		return nil
+	}
+	var rep *repair.Error
+	if errors.As(err, &rep) {
+		return nil
+	}
+	var ext *externalsource.Error
+	if errors.As(err, &ext) {
+		return nil
+	}
+	var cm *cachemanage.Error
+	if errors.As(err, &cm) && cm != nil {
+		return mapCacheManageError(cm)
+	}
+	var ac *aurcache.Error
+	if errors.As(err, &ac) && ac != nil {
+		return mapAURCacheError(ac)
+	}
+	var cr *cacherefs.Error
+	if errors.As(err, &cr) && cr != nil {
+		return mapCacheRefsError(cr)
+	}
+	var busy *locks.BusyError
+	if errors.As(err, &busy) && busy != nil {
+		return newFailure(
+			errs.CodeEnvironmentLockBusy,
+			"pscku lock is busy",
+			"wait for the concurrent pscku operation to finish and retry",
+			map[string]any{"reason": "lock_busy"},
+			errs.ExitConfig)
+	}
+	var unavail *locks.UnavailableError
+	if errors.As(err, &unavail) && unavail != nil {
+		return newFailure(
+			errs.CodeEnvironmentPermission,
+			"pscku lock path is unavailable or unsafe",
+			"ensure the configured private directory is owned by your user and is not a symlink",
+			map[string]any{"reason": "lock_unavailable"},
+			errs.ExitConfig)
+	}
+	return nil
+}
+
+func mapAURCacheError(e *aurcache.Error) *appFailure {
+	if e == nil {
+		return nil
+	}
+	code := e.Code
+	if !errs.IsCanonicalCode(code) {
+		code = errs.CodeRuntimeError
+	}
+	op := aurCacheOperation(e.Operation)
+	reason := boundedAURReason(e.Reason)
+	details := map[string]any{"operation": op}
+	if reason != "" {
+		details["reason"] = reason
+	}
+	switch code {
+	case errs.CodeCacheLimit:
+		limit := boundedAURReason(e.Limit)
+		limitDetails := map[string]any{
+			"operation":      op,
+			"limit":          limit,
+			"cap_bytes":      int64(e.CapBytes),
+			"required_bytes": int64(e.RequiredBytes),
+		}
+		return newFailure(
+			errs.CodeCacheLimit,
+			"AUR metadata cache limit exceeded",
+			"reduce the AUR query or prune disposable AUR cache entries before retrying",
+			limitDetails,
+			errs.ExitRuntime)
+	case errs.CodeOfflineMetadataUnavailable:
+		return newFailure(
+			code,
+			"AUR metadata cache is unavailable offline",
+			"run without --offline to fetch AUR metadata",
+			map[string]any{"operation": op, "offline": true},
+			errs.ExitConfig)
+	case errs.CodeEnvironmentPermission:
+		return newFailure(
+			code,
+			"AUR metadata cache path is unsafe or inaccessible",
+			"ensure the disposable AUR cache directory is private and owned by your user; symlinks, foreign ownership, and non-private modes are refused",
+			details, errs.ExitConfig)
+	case errs.CodeEnvironmentLockBusy:
+		return newFailure(
+			code,
+			"AUR metadata cache lock is busy",
+			"wait for the concurrent pscku cache operation to finish and retry",
+			details, errs.ExitConfig)
+	case errs.CodeEnvironmentStateUnavailable:
+		return newFailure(
+			code,
+			"AUR metadata cache directory is unavailable",
+			"ensure HOME or XDG_CACHE_HOME is set to a private absolute path",
+			details, errs.ExitConfig)
+	case errs.CodeIOError:
+		return newFailure(
+			code,
+			"AUR metadata cache operation failed",
+			"check disposable cache filesystem availability and retry",
+			details, errs.ExitRuntime)
+	case errs.CodeCacheCorrupt:
+		return newFailure(
+			code,
+			"AUR metadata cache content is corrupt",
+			"run pscku cache verify or prune the disposable AUR cache",
+			details, errs.ExitRuntime)
+	case errs.CodeCancelled:
+		return newFailure(
+			code,
+			"AUR metadata operation was cancelled",
+			"",
+			details, errs.ExitPolicy)
+	case errs.CodeUpstreamFailed:
+		return newFailure(
+			code,
+			"AUR upstream metadata request failed",
+			"retry when the AUR upstream is reachable",
+			details, errs.ExitRuntime)
+	case errs.CodeUsageInvalidArgument:
+		return newFailure(
+			code,
+			"AUR metadata cache request is invalid",
+			"supply valid AUR search terms or package targets",
+			details, errs.ExitUsage)
+	default:
+		return newFailure(
+			errs.CodeRuntimeError,
+			"AUR metadata cache operation failed",
+			"",
+			details, errs.ExitRuntime)
+	}
+}
+
+func mapCacheManageError(e *cachemanage.Error) *appFailure {
+	if e == nil {
+		return nil
+	}
+	code := e.Code
+	if !errs.IsCanonicalCode(code) {
+		code = errs.CodeRuntimeError
+	}
+	details := e.Details()
+	message := "cache operation failed"
+	hint := ""
+	exit := errs.ExitForCode(code)
+	switch code {
+	case errs.CodeCacheCorrupt:
+		if e.Operation == "cache.prune" {
+			message = "cache prune failed: cache scan could not complete safely"
+			hint = "repair or remove unsafe/corrupt disposable cache content and retry; no state was modified"
+		} else {
+			message = "cache verification failed: cache content is corrupt or unsafe"
+			hint = "inspect bounded findings with --verbose and repair or prune the disposable cache"
+		}
+	case errs.CodeCacheLimit:
+		message = "cache operation exceeded a fixed limit"
+		hint = "reduce disposable cache content and retry"
+		exit = errs.ExitRuntime
+	case errs.CodeEnvironmentPermission:
+		message = "cache path is unsafe or inaccessible"
+		hint = "ensure the configured cache and state paths are private directories owned by your user"
+		exit = errs.ExitConfig
+	case errs.CodeEnvironmentLockBusy:
+		message = "cache lock is busy"
+		hint = "wait for the concurrent pscku operation to finish and retry"
+		exit = errs.ExitConfig
+	case errs.CodeEnvironmentStateUnavailable:
+		message = "required pscku cache or state directory is unavailable"
+		hint = "ensure HOME or the XDG base directories are set to private absolute paths"
+		exit = errs.ExitConfig
+	case errs.CodeIOError:
+		message = "cache operation failed"
+		hint = "check disposable cache filesystem availability and retry"
+		exit = errs.ExitRuntime
+	case errs.CodeStateCorrupt:
+		message = "durable pscku state is corrupt"
+		hint = "inspect durable pscku state; cache maintenance never rewrites corrupt state"
+		exit = errs.ExitRuntime
+	case errs.CodeCancelled:
+		message = "cache operation was cancelled"
+		exit = errs.ExitPolicy
+	case errs.CodeUsageInvalidArgument:
+		message = "invalid cache operation argument"
+		exit = errs.ExitUsage
+	default:
+		code = errs.CodeRuntimeError
+		exit = errs.ExitRuntime
+	}
+	return newFailure(code, message, hint, details, exit)
+}
+
+func mapCacheRefsError(e *cacherefs.Error) *appFailure {
+	if e == nil {
+		return nil
+	}
+	code := e.Code
+	if !errs.IsCanonicalCode(code) {
+		code = errs.CodeRuntimeError
+	}
+	details := map[string]any{}
+	if e.Operation != "" {
+		details["operation"] = boundedAURReason(e.Operation)
+	}
+	if e.Reason != "" {
+		details["reason"] = boundedAURReason(e.Reason)
+	}
+	message := "durable pscku state reference snapshot failed"
+	hint := ""
+	exit := errs.ExitForCode(code)
+	switch code {
+	case errs.CodeStateCorrupt:
+		message = "durable pscku state is corrupt"
+		hint = "inspect durable pscku state; cache maintenance never rewrites corrupt state"
+		exit = errs.ExitRuntime
+	case errs.CodeIOError:
+		message = "durable pscku state reference snapshot failed"
+		hint = "check durable state filesystem availability and retry"
+		exit = errs.ExitRuntime
+	case errs.CodeEnvironmentLockBusy:
+		message = "durable pscku state lock is busy"
+		hint = "wait for the concurrent pscku operation to finish and retry"
+		exit = errs.ExitConfig
+	case errs.CodeEnvironmentPermission:
+		message = "durable pscku state path is unsafe or inaccessible"
+		hint = "ensure the durable state directory is a private directory owned by your user"
+		exit = errs.ExitConfig
+	case errs.CodeEnvironmentStateUnavailable:
+		message = "required pscku state directory is unavailable"
+		hint = "ensure HOME or XDG_STATE_HOME is set to a private absolute path"
+		exit = errs.ExitConfig
+	case errs.CodeCancelled:
+		message = "durable pscku state reference snapshot was cancelled"
+		exit = errs.ExitPolicy
+	default:
+		code = errs.CodeRuntimeError
+		message = "durable pscku state reference snapshot failed"
+		exit = errs.ExitRuntime
+	}
+	return newFailure(code, message, hint, details, exit)
+}
+
 func mapCLIError(err *cliargs.Error) *appFailure {
 	if err == nil {
 		return newFailure(errs.CodeRuntimeError, "an unexpected internal error occurred", "", nil, errs.ExitRuntime)
@@ -757,6 +1098,14 @@ func mapError(err error) *appFailure {
 			},
 			exit: errs.ExitCode(errsErr),
 		}
+	}
+	if fail := mapCacheLibraryError(err); fail != nil {
+		return fail
+	}
+	var aurMetaErr *aurmeta.Error
+	if errors.As(err, &aurMetaErr) && aurMetaErr != nil && aurMetaErr.ErrorCode != errs.CodeCancelled &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return newFailure(errs.CodeCancelled, "operation was canceled", "", nil, errs.ExitPolicy)
 	}
 	if fail := mapAURError(err); fail != nil {
 		return fail
@@ -853,8 +1202,8 @@ func mapError(err error) *appFailure {
 	if fail := mapOfficialSearchError(err); fail != nil {
 		return fail
 	}
-	if errors.Is(err, paths.ErrStateUnavailable) || errors.Is(err, paths.ErrConfigUnavailable) {
-		return newFailure(errs.CodeEnvironmentStateUnavailable, "required pscku state/config directory is unavailable", "ensure HOME or the XDG base directories are set to private absolute paths", nil, errs.ExitConfig)
+	if errors.Is(err, paths.ErrStateUnavailable) || errors.Is(err, paths.ErrConfigUnavailable) || errors.Is(err, paths.ErrCacheUnavailable) {
+		return newFailure(errs.CodeEnvironmentStateUnavailable, "required pscku state/config/cache directory is unavailable", "ensure HOME or the XDG base directories are set to private absolute paths", nil, errs.ExitConfig)
 	}
 	if errors.Is(err, paths.ErrInvalidOffline) {
 		return newFailure(errs.CodeConfigEnvValue, "invalid PSCKU_OFFLINE value", "use true, false, 1, or 0", nil, errs.ExitConfig)
