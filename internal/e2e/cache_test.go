@@ -776,8 +776,8 @@ func TestCacheBinaryE1HelpVersionUsage(t *testing.T) {
 			if errOut != "" {
 				t.Fatalf("%v stderr = %q", tc.args, errOut)
 			}
-			if len(data) != 2 || data["name"] != "pscku" || data["version"] != "0.4.0" {
-				t.Fatalf("%v version data = %v, want pscku/0.4.0", tc.args, data)
+			if len(data) != 2 || data["name"] != "pscku" || data["version"] != "0.5.0" {
+				t.Fatalf("%v version data = %v, want pscku/0.5.0", tc.args, data)
 			}
 			if warnings := env["warnings"].([]any); len(warnings) != 0 {
 				t.Fatalf("%v version warnings = %v", tc.args, warnings)
@@ -790,7 +790,7 @@ func TestCacheBinaryE1HelpVersionUsage(t *testing.T) {
 			{"--config", filepath.Join(b.root, "missing-config.json"), "version"},
 		} {
 			code, out, errOut := b.run(args...)
-			if code != 0 || errOut != "" || out != "pscku 0.4.0\n" {
+			if code != 0 || errOut != "" || out != "pscku 0.5.0\n" {
 				t.Fatalf("human %v exit=%d out=%q stderr=%q", args, code, out, errOut)
 			}
 			cacheAssertNoSecrets(t, out, errOut)
@@ -1715,7 +1715,7 @@ func TestCacheBinaryE5HygieneAndRegression(t *testing.T) {
 
 		code, out, errOut := b.run("--json", "version")
 		_, data := requireSuccessEnvelope(t, code, out, errOut, "version")
-		if data["name"] != "pscku" || data["version"] != "0.4.0" || errOut != "" {
+		if data["name"] != "pscku" || data["version"] != "0.5.0" || errOut != "" {
 			t.Fatalf("v0.2 journey version data = %v stderr=%q", data, errOut)
 		}
 		code, out, errOut = b.run("--json", "help")

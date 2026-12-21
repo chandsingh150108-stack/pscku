@@ -396,8 +396,8 @@ func TestV04LogsBinaryE1HelpVersionGrammar(t *testing.T) {
 			}
 			logsE2EAssertSuccessWarningsEmpty(t, env)
 			logsE2EAssertKeys(t, "version data", data, "name", "version")
-			if data["name"] != "pscku" || data["version"] != "0.4.0" {
-				t.Fatalf("%v version data = %v, want pscku/0.4.0", args, data)
+			if data["name"] != "pscku" || data["version"] != "0.5.0" {
+				t.Fatalf("%v version data = %v, want pscku/0.5.0", args, data)
 			}
 			logsE2EAssertNoSecrets(t, fmt.Sprint(args), out, errOut)
 		}
@@ -407,7 +407,7 @@ func TestV04LogsBinaryE1HelpVersionGrammar(t *testing.T) {
 			{"--config", filepath.Join(b.root, "missing-config.json"), "version"},
 		} {
 			code, out, errOut := b.run(args...)
-			if code != 0 || out != "pscku 0.4.0\n" || errOut != "" {
+			if code != 0 || out != "pscku 0.5.0\n" || errOut != "" {
 				t.Fatalf("human %v exit=%d out=%q stderr=%q", args, code, out, errOut)
 			}
 			logsE2EAssertNoSecrets(t, fmt.Sprint(args), out, errOut)

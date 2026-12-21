@@ -69,7 +69,7 @@ func repairLogAssertBase(t *testing.T, rec map[string]any, event, level string) 
 	if rec["event"] != event || rec["level"] != level {
 		t.Fatalf("event/level = %v/%v, want %s/%s: %v", rec["event"], rec["level"], event, level, rec)
 	}
-	if rec["app_version"] != "0.4.0" || rec["component"] != "cli" || rec["invocation_id"] != logsTestInvocationID {
+	if rec["app_version"] != "0.5.0" || rec["component"] != "cli" || rec["invocation_id"] != logsTestInvocationID {
 		t.Fatalf("envelope = %v", rec)
 	}
 }

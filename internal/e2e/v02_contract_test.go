@@ -32,8 +32,8 @@ const (
 	v02ContractRawSecret     = "v02-contract-raw-secret-564738291"
 	v02ContractURLPassword   = "v02-contract-url-pass-445566"
 	v02ContractURLToken      = "v02-contract-url-token-778899"
-	v02ContractDefaultSemver = "0.4.0"
-	v02ContractDevVersion    = "0.4.0-dev"
+	v02ContractDefaultSemver = "0.5.0"
+	v02ContractDevVersion    = "0.5.0-dev"
 )
 
 const v02ContractShimScript = `#!/bin/sh
@@ -548,7 +548,7 @@ func v02ContractRegistryWithSource(id, location string) string {
 // and help ignore malformed/missing config and environment settings without
 // writing config/state, that human and JSON version schemas match the
 // documented defaults, and that the release script's untagged fallback is
-// 0.4.0-dev.
+// 0.5.0-dev.
 func TestV02ContractVersionHelpNoConfigLoadSchemaAndDevFallback(t *testing.T) {
 	bin := v02ContractBuildBinary(t, "")
 	t.Run("compiled default version schema", func(t *testing.T) {
@@ -732,7 +732,7 @@ func TestV02ContractVersionHelpNoConfigLoadSchemaAndDevFallback(t *testing.T) {
 		v02ContractAssertUnchanged(t, e.root, before)
 	})
 
-	t.Run("release script untagged fallback is 0.4.0-dev", func(t *testing.T) {
+	t.Run("release script untagged fallback is 0.5.0-dev", func(t *testing.T) {
 		v02ContractCheckReleaseScriptFallback(t)
 	})
 }

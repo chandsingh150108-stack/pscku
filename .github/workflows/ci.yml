@@ -44,13 +44,13 @@ jobs:
 
       - name: Build
         env:
-          PSCKU_VERSION: 0.4.0
+          PSCKU_VERSION: 0.5.0
         run: make build
 
       - name: Verify version
         run: |
-          ./dist/pscku version | grep -Eq '^pscku 0\.4\.0( |$)'
-          ./dist/pscku --json version | grep -F '"name":"pscku","version":"0.4.0"'
+          ./dist/pscku version | grep -Eq '^pscku 0\.5\.0( |$)'
+          ./dist/pscku --json version | grep -F '"name":"pscku","version":"0.5.0"'
 
       - name: Verify checksums
         run: cd dist && sha256sum -c SHA256SUMS

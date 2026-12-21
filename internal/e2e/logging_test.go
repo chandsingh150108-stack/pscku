@@ -225,7 +225,7 @@ func TestV04LoggingBinaryE4StructuredLoggingFlow(t *testing.T) {
 			logsE2EAssertKeys(t, fmt.Sprintf("log line %d", i+1), rec, wantKeys...)
 			if rec["schema_version"] != "1" || rec["redaction_version"] != "1" ||
 				rec["event"] != wantEvents[i] || rec["level"] != "INFO" ||
-				rec["app_version"] != "0.4.0" || rec["component"] != "cli" ||
+				rec["app_version"] != "0.5.0" || rec["component"] != "cli" ||
 				rec["operation"] != wantOps[i] || rec["seq"] != float64(i+1) ||
 				rec["target_count"] != float64(1) {
 				t.Fatalf("generated log record %d = %v", i+1, rec)

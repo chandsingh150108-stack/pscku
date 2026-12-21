@@ -925,7 +925,7 @@ func TestLogSessionLazyFactoryConfigEligibilityAndFailures(t *testing.T) {
 		e.deps.NewLogger = logsTestLoggerFactory(&cfg, &opBuf, &auditBuf, &calls)
 		_, inv := logsNewSessionTestApp(t, e)
 		inv.logSession().commandStart("repair", 1)
-		if calls != 1 || cfg.AppVersion != "0.4.0" {
+		if calls != 1 || cfg.AppVersion != "0.5.0" {
 			t.Fatalf("calls=%d appVersion=%q", calls, cfg.AppVersion)
 		}
 		if cfg.InvocationID != "" {
