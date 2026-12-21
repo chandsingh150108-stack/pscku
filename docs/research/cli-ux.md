@@ -1,6 +1,6 @@
 # CLI user-experience design research for pscku
 
-**Status:** Research and design proposal, dated 2026-12-20, historically retained below. **v0.2.0 partial implementation:** the CLI implements a narrowed command/option grammar, help/version short-circuits, `pscku.output.v1` JSON envelope, stdout/stderr separation, TTY-only mutation/review/consent gates, prompts, exit-code families, and structured sanitized errors for the commands in [`../usage.md`](../usage.md). Desktop/password/askpass helpers, pager/localization/completion, streaming output, and the full proposed taxonomy/flows below are not implemented (v0.2 uses fixed sudo/helper only). See [`../../CHANGELOG.md`](../../CHANGELOG.md) for the implemented scope; the body is research history, not implemented behavior.
+**Status:** Research and design proposal, dated 2026-12-20, historically retained below. **v0.3.0 partial implementation:** the CLI implements a narrowed command/option grammar (including the `cache status|verify|prune` group), help/version short-circuits, `pscku.output.v1` JSON envelope, stdout/stderr separation, TTY-only mutation/review/consent/prune gates, default-No prompts, exit-code families, and structured sanitized errors for the commands in [`../usage.md`](../usage.md). v0.3 adds cache lifecycle human/output templates and JSON shapes, zero-write read-only/offline behavior, euid-0 no-cache-write for online AUR metadata, cache-prune preview-drift cancellation, and the AUR cached/offline freshness note; normative v0.3 CLI/UX rules are in [`../design/cache-cli-test-v0.3.md`](../design/cache-cli-test-v0.3.md) and [`../design/cache-offline-v0.3.md`](../design/cache-offline-v0.3.md), amended by [`../design/cache-audit-resolutions.md`](../design/cache-audit-resolutions.md). Desktop/password/askpass helpers, pager/localization/completion, streaming output, and the full proposed taxonomy/flows below are not implemented (v0.3 uses fixed sudo/helper only). See [`../../CHANGELOG.md`](../../CHANGELOG.md) for the implemented scope; the body is research history, not implemented behavior.
 
 **Scope:** Command and flag structure, discoverability/help, human versus
 machine-readable output, TTY and non-TTY behavior, prompts and non-interactive
@@ -582,7 +582,7 @@ explicit offline mode and visible staleness [cache-offline](cache-offline.md).
 ### Flow A — Interactive discovery, preview, and install
 
 ```sh
-# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.3 grammar).
 pscku search firefox
 pscku info firefox
 pscku --dry-run install firefox     # show resolved plan, no transaction/root
@@ -597,7 +597,7 @@ transaction. If the user declines, exit nonzero (`5`) with no mutation.
 ### Flow B — Read-only automation with JSON
 
 ```sh
-# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.3 grammar).
 set -eu
 pscku --json upgradeable > upgrades.json
 jq -r '.data.items[] | "\(.name) \(.current_version) -> \(.candidate_version)"' upgrades.json
@@ -612,7 +612,7 @@ documented staleness fields in the result.
 ### Flow C — Non-interactive plan then explicit consent
 
 ```sh
-# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.3 grammar).
 pscku --json --dry-run install firefox > plan.json
 # ... review plan.json in automation/approval policy ...
 pscku --no-input --yes --json install -- firefox > result.json
@@ -629,7 +629,7 @@ kept on stderr.
 ### Flow D — Script error handling by category
 
 ```sh
-# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.3 grammar).
 set +e
 pscku --json info -- "$target" > out.json 2> err.log
 rc=$?
@@ -651,7 +651,7 @@ separately. Machine parsers never have to parse localized pacman text.
 ### Flow E — AUR review/build/install separation
 
 ```sh
-# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.2 grammar).
+# Illustrative CLI example (proposal; see docs/usage.md for the narrowed v0.3 grammar).
 pscku aur info some-pkg
 pscku aur review some-pkg          # interactive file/diff review and approval
 pscku --no-input --json aur build some-pkg

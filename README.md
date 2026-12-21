@@ -1,43 +1,48 @@
 # pscku
 
-pscku is an unprivileged Arch Linux package workflow CLI, currently at **v0.2.0**.
-It provides read-only queries of official repositories, AUR metadata, and
-verified external signed-manifest sources; AUR review approval and sandboxed
-builds without installation; gated official package mutations through one fixed
-privileged helper; a strict external-source registry and public-key workflow;
-local diagnostics; and pscku-owned repair.
+pscku is an unprivileged Arch Linux package workflow CLI, currently at **v0.3.0**.
+It provides read-only queries of official repositories, cached advisory AUR
+metadata, and verified external signed-manifest sources; AUR review approval and
+sandboxed builds without installation; gated official package mutations through
+one fixed privileged helper; a strict external-source registry and public-key
+workflow; local diagnostics; pscku-owned repair; and explicit lifecycle commands
+for its disposable user cache.
 
 The design documents in [`docs/design/`](docs/design/) and
 [`docs/research/`](docs/research/) describe the broader v1 design and note the
-v0.2 implementation subset in their status headers. This README,
+v0.3 implementation subset in their status headers. This README,
 [`docs/usage.md`](docs/usage.md), [`CHANGELOG.md`](CHANGELOG.md), and
-[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) describe the behavior
-actually present in v0.2.0; where they differ, the v0.2 limitations below
-apply.
+[`docs/release/v0.3.0.md`](docs/release/v0.3.0.md) describe the behavior actually
+present in v0.3.0; where they differ, the v0.3 limitations below apply.
 
-## v0.2 supported surface
+## v0.3 supported surface
 
-| Area | Commands | v0.2 behavior |
+| Area | Commands | v0.3 behavior |
 | --- | --- | --- |
 | Information | `version`, `help` | Print version or help without loading configuration. |
 | Official metadata | `search`, `info`, `list`, `upgradeable` | Read-only queries over the host's configured official pacman repositories and local package databases. No database refresh and no elevation. |
 | Official mutations | `install`, `remove`, `upgrade` | Read-only planning with `--dry-run`; otherwise interactive-TTY-only execution through the fixed helper. Official repositories only. |
 | External source registry | `source add`, `source list`, `source remove`, `source enable`, `source disable` | Strict local registry and managed public-key operations, with shared persistent per-source locks used by lifecycle commands and online external commits, trust cleanup on failed add, and exact-ID-confirmed removal of registry entry, durable state, and keyring. |
 | External metadata | `search`, `info` with `--source external` or `--source auto` | Read-only, verified signed-manifest metadata (`pscku.manifest.v1`) through the configured registry. Search/info expose package identity only (`description: null`); online loads verify detached OpenPGP signatures, persist `pscku.source.state.v1` state plus content-addressed manifest/signature blobs, reject revision rollback/equivocation, and support offline cached replay and online transport-fallback labels. No artifact download or installation. |
-| AUR metadata | `aur search`, `aur info` | Read-only, live AUR RPC v5 metadata lookups. Advisory only; no cache, no PKGBUILD execution, offline queries fail `offline.metadata_unavailable`. |
-| AUR review and build | `aur review`, `aur build` | `aur review` fetches an exact commit into a fresh controlled workspace, renders files/diff/risks over interactive stdin+stderr TTYs, requires typing `approve`, and writes durable `pscku.aur.approval.v1` records at `<state>/pscku/v1/approvals/<approval-key>.json`. `aur build` requires a matching approval, resolves `.SRCINFO` build/check dependencies against an administrator-provisioned rootfs, and runs fixed `/usr/bin/bwrap` with seccomp, namespaces, tmpfs limits, timeout, and a fresh output directory. Network is disabled unless per-invocation `--allow-network` receives interactive TTY confirmation recorded as `AUR_BUILD_NETWORK` consent. Success reports validated artifact metadata only (`filename`, `sha256`, `size`); temporary output is cleaned up and nothing is installed. |
+| AUR metadata | `aur search`, `aur info`; global `search`/`info` with AUR source or class | Read-only, advisory AUR RPC v5 metadata backed by a disposable normalized cache: online reuse within a fixed 300-second TTL, live refresh on miss/expiry/clock rollback, transport-only fallback to a valid stale entry (`offline:false, stale:true`), and strict offline replay of valid cached entries (`offline:true, stale:true`). Missing/corrupt offline entries fail `offline.metadata_unavailable`. Empty/error results are never cached; `aur review`/`aur build` never use this cache. |
+| Cache lifecycle | `cache status`, `cache verify`, `cache prune [--dry-run]` | `cache status` and `cache verify` are read-only, zero-write inspections of the disposable pscku cache; `cache verify` reports bounded findings as `cache.corrupt` (exit 1). `cache prune --dry-run` is a zero-write, no-prompt preview; real `cache prune` requires interactive stdin+stderr TTYs, prompts default **No**, accepts no `--yes`, refuses euid 0 (including `--dry-run`), and removes only allowlisted temp/quarantine/corrupt cache metadata and orphan/unreferenced blobs plus LRU-evicted AUR entries to the fixed 256 MiB class cap. Cache commands never load config/profile/offline env, never touch network, pacman, state, approvals, keyrings, or workspaces. |
+| AUR review and build | `aur review`, `aur build` | `aur review` fetches an exact commit into a fresh controlled workspace, renders files/diff/risks over interactive stdin+stderr TTYs, requires typing `approve`, and writes durable `pscku.aur.approval.v1` records at `<state>/pscku/v1/approvals/<approval-key>.json`. `aur build` requires a matching approval, resolves `.SRCINFO` build/check dependencies against an administrator-provisioned rootfs, and runs fixed `/usr/bin/bwrap` with seccomp, namespaces, tmpfs limits, timeout, and a fresh output directory. Network is disabled unless per-invocation `--allow-network` receives interactive TTY confirmation recorded as `AUR_BUILD_NETWORK` consent. Success reports validated artifact metadata only (`filename`, `sha256`, `size`); temporary output is cleaned up and nothing is installed. Neither reads nor falls back to cached AUR metadata; offline review/build fail `source.unavailable`. |
 | AUR/external installation | `aur install`, external artifacts | Not available. `aur install` fails closed with `policy.verified_staging_unavailable`; external manifests/tools do not download or install artifacts. Official-only mutations remain the only install path. |
 | Diagnostics | `doctor` | Local, read-only, offline checks of host, tools, config, pacman paths/lock, registry, state, permissions, helper path, and elevation tool presence. |
-| Recovery | `repair` | Idempotent, confirmation-gated maintenance of pscku-owned state and cache only; cache maintenance protects manifest/signature blobs referenced by `pscku.source.state.v1` records and safely validates the optional legacy/known source-locks directory. |
+| Recovery | `repair` | Idempotent, confirmation-gated maintenance of pscku-owned state and cache only; `--cache-maintenance` protects manifest/signature blobs referenced by `pscku.source.state.v1` records and blobs referenced by valid AUR cache entries, accepts legacy and new `entries/aur-rpc` records, safely validates the optional legacy/known source-locks directory, never evicts AUR entries to the cap, and recomputes `usage.json`. |
 
 See [`docs/usage.md`](docs/usage.md) for exact operands, options, examples,
 JSON shapes, source-selection decision rules, manifest/state/approval schemas,
-and fail-closed behavior.
+cache layouts and counters, privacy rules, and fail-closed behavior.
 
 ## Safety posture
 
 - **Unprivileged orchestration.** pscku never installs setuid/setgid binaries
-  and refuses mutating commands when invoked with euid 0.
+  and refuses mutating commands when invoked with euid 0. Under euid 0, AUR
+  metadata commands run in no-cache-write mode: after root read-only admission,
+  they may reuse a valid cached entry and return live fetched data, but never
+  create cache/state/lock directories, lock files, temp files, entries, blobs,
+  touches, or commits.
 - **One fixed privileged boundary.** The only privileged pscku component is the
   fixed root-owned, non-setuid helper at `/usr/lib/pscku/pscku-helper`. Its
   closed grammar accepts only `install`, `remove`, and `full-upgrade`, validates
@@ -49,13 +54,16 @@ and fail-closed behavior.
 - **Interactive mutations only.** Real official `install`, `remove`, and
   `upgrade` operations require interactive `stdin` and `stderr` TTYs and refuse
   `--no-input` or non-TTY execution with `policy.unattended_unsupported` (exit
-  5). There is no unattended mutation mode and no `--noconfirm` option.
+  5). There is no unattended mutation mode and no `--noconfirm` option. Real
+  `cache prune` likewise requires interactive stdin+stderr TTYs without
+  `--no-input`, prints a read-only preview, and prompts default **No**; it never
+  accepts `--yes`.
 - **Plan revalidation and preserved prompts.** `--dry-run` prints a plan and
   `plan_digest` without elevation or durable mutation. Real execution prints
   the plan on stderr, confirms unless `--yes` is given, re-resolves and
   re-validates the plan digest immediately before elevation, and leaves pacman's
   own prompts intact. `--yes` skips only pscku's confirmation prompt and is not
-  accepted by `aur`, `source remove`, or `repair`.
+  accepted by `aur`, `source remove`, `repair`, or `cache prune`.
 - **Verified external sources.** External `manifest` sources are strict
   `pscku.sources.v1` entries bound to full OpenPGP fingerprints; detached
   `.sig` verification covers the exact raw manifest bytes through fixed
@@ -66,28 +74,40 @@ and fail-closed behavior.
   same-revision different bytes are rejected. Manifest v1 is identity-only
   (no descriptions or dependency metadata); artifacts are never downloaded or
   installed, and `pacman-repo` sources are rejected.
-- **AUR review and build caution.** AUR metadata is advisory only. `aur review`
-  and `aur build` run only as an unprivileged user with network access and a
-  fresh temporary Git workspace (no persistent Git cache). Review approval binds
+- **AUR review and build caution.** AUR metadata is advisory only, cached or
+  live. Cached metadata never establishes review, approval, build eligibility,
+  an installation source, or trust; `aur review`, `aur build`, and `aur install`
+  never read, write, or fall back to the AUR metadata cache. `aur review` and
+  `aur build` run only as an unprivileged user with network access and a fresh
+  temporary Git workspace (no persistent Git cache). Review approval binds
   `pkgbase`, exact commit, and every reviewed file's path, mode, and SHA-256;
   any later change requires re-review. Builds require a matching approval,
   fixed `/usr/bin/bwrap`, and an administrator-provisioned read-only rootfs at
   `/usr/lib/pscku/buildroot` containing `makepkg`, `makepkg.conf`, and the
   required build/check dependencies. Builds never auto-install dependencies,
   never install packages, and never stream child logs.
-- **Fixed system elevator.** The v0.2 CLI uses only fixed `/usr/bin/sudo --`
+- **Fixed system elevator.** The v0.3 CLI uses only fixed `/usr/bin/sudo --`
   followed by the fixed helper path. Authentication stays with the host's sudo
   policy; pscku performs no password/askpass/GUI prompt handling and has no
   fallback elevator or configurable helper path.
 - **Fail closed.** Strict JSON configuration, source registry, manifest, state,
-  and approval parsing; private file permissions; no-symlink checks for
-  registry/keyring/state/approval/cache paths (configuration follows a symlink
-  only after checking its target); root read-only admission checks every existing
-  path component is root-owned, not group/world-writable, and not a symlink
-  (missing descendants are admitted only under already-admitted ancestors);
-  offline mutation refusal; and structured errors are used throughout. `--json`
-  keeps stdout to exactly one `pscku.output.v1` envelope; diagnostics, warnings,
-  prompts, and mutation child output go to stderr.
+  AUR snapshot/entry, and approval parsing; private file permissions;
+  no-symlink checks for registry/keyring/state/approval/cache paths
+  (configuration follows a symlink only after checking its target); root
+  read-only admission checks every existing path component is root-owned, not
+  group/world-writable, and not a symlink (missing descendants are admitted only
+  under already-admitted ancestors); offline mutation refusal; and structured
+  errors are used throughout. `--json` keeps stdout to exactly one
+  `pscku.output.v1` envelope; diagnostics, warnings, prompts, and mutation child
+  output go to stderr.
+- **Disposable advisory cache.** The AUR metadata cache is disposable user data;
+  deleting the cache (or pruning AUR entries) never changes approvals, consents,
+  source rollback state, pins, or package state. It uses fixed non-configurable
+  bounds: 256 MiB metadata-class cap, 8 MiB per entry (record plus snapshot
+  blob), 16 KiB entry record, 300-second online TTL, 60-second `last_used_at`
+  touch interval, 10,000-entry/16-depth lifecycle scans, 1 GiB verify read
+  budget, and 256 findings per verify result. No `pscku.config.v1` keys are
+  added.
 
 ## Build and test
 
@@ -107,17 +127,17 @@ make clean       # remove dist/ only
 `dist/SHA256SUMS`. The release script never pushes, publishes, deploys, or reads
 credentials.
 
-Build metadata: the compiled-in Go default version is `0.2.0`, while
+Build metadata: the compiled-in Go default version is `0.3.0`, while
 `scripts/build-release.sh` injects the resolved version. `PSCKU_VERSION` (with
 any leading `v` stripped) overrides everything; otherwise the script runs
 `git describe --tags --match 'v[0-9]*' --dirty` and uses its stripped output if
 available (so untagged or modified trees may report a described or `-dirty`
 version); if no matching tag/describe output exists it falls back to
-`0.2.0-dev`. To ensure `pscku --version` reports exactly `0.2.0`, build from a
-clean tree at a `v0.2.0` tag or set `PSCKU_VERSION=0.2.0`:
+`0.3.0-dev`. To ensure `pscku --version` reports exactly `0.3.0`, build from a
+clean tree at a `v0.3.0` tag or set `PSCKU_VERSION=0.3.0`:
 
 ```sh
-PSCKU_VERSION=0.2.0 make build
+PSCKU_VERSION=0.3.0 make build
 ./dist/pscku --version
 ```
 
@@ -154,7 +174,7 @@ three supported actions and validated package operands. See
 for setup steps, audit behavior, verification, and build-rootfs provisioning
 expectations.
 
-## v0.2 limitations at a glance
+## v0.3 limitations at a glance
 
 - Official-repository `install`, `remove`, and `upgrade` only; AUR/external
   packages and built artifacts are never selected as mutation targets.
@@ -164,12 +184,36 @@ expectations.
   only. Artifacts are not downloaded, cached, or installed, and `pacman-repo`
   sources remain unsupported. Manifest v1 has no descriptions or dependency
   metadata (`description` is `null`).
-- AUR metadata `aur search`/`aur info` is live and uncached; offline queries fail
-  `offline.metadata_unavailable`. AUR review/build use fresh temporary Git
-  workspaces with **no persistent Git cache**, so offline review/build fail with
-  `source.unavailable`.
+- AUR metadata `aur search`/`aur info` is backed by a **disposable, advisory,
+  normalized cache** only: online entries are reused for up to 300 seconds and
+  offline replay of valid entries is supported, but cached metadata is never
+  durable state, review, approval, build eligibility, or an install source.
+  Empty/error results are never cached. `aur review`/`aur build` still use fresh
+  temporary Git workspaces with **no persistent Git cache**, so offline
+  review/build fail with `source.unavailable`; there is no cached AUR
+  repository, artifact cache, or offline review/build.
 - `aur review`/`aur build` require network access to resolve/fetch exact AUR
-  commits; there is no cached AUR repository or metadata fallback.
+  commits; cached AUR metadata never satisfies `review.required` or changes
+  approval hashes.
+- Cache lifecycle is explicit and not configurable: `cache status` and
+  `cache verify` are read-only zero-write; `cache prune` requires interactive
+  confirmation (default **No**) and is refused for euid 0 even with `--dry-run`.
+  There is no `cache clear`, no `--yes` for prune, no configurable cache budget
+  or eviction policy, and no new `pscku.config.v1` keys. `cache` commands never
+  load config/profile/offline env and never touch network, pacman, state,
+  approvals, or workspaces.
+- The AUR cache key is a SHA-256 digest of a low-entropy query term: keys avoid
+  plaintext terms in filenames/metadata but are not cryptographic secrecy against
+  an attacker who can read the cache and brute-force candidate terms. Cached
+  snapshots contain returned package names, pkgbases, versions, and descriptions
+  (for info, queried names may equal returned names so the target list can be
+  inferred); snapshots never store the request URL, headers, raw body, or raw
+  query encoding. Entry metadata, filenames, lock names, quarantine reasons,
+  lifecycle outputs, verify findings, and offline/cache/transport errors never
+  echo raw query terms, raw target lists, request URLs, headers, or raw upstream
+  bodies. Immediate command success/errors may include v0.2-compatible validated
+  operands or returned names (for example `package.not_found` missing validated
+  targets and `choice.required` candidates/returned names).
 - Sandbox isolation is fixed to `/usr/bin/bwrap` with namespaces, capability
   drop, no-new-privs/session/parent-death flags, a seccomp **deny-list**, private
   tmpfs mounts, a wall-clock timeout, and artifact size/count caps. Seccomp
@@ -185,22 +229,21 @@ expectations.
   after metadata validation and reporting.
 - No unattended package mutations, no `--noconfirm`, no password/askpass/GUI
   integration, no configurable helper/elevator path, and no desktop
-  notifications. `--yes` is not accepted for `aur`, `source remove`, or
-  `repair`.
+  notifications. `--yes` is not accepted for `aur`, `source remove`, `repair`,
+  or `cache prune`.
 - `make` does not install binaries, configure sudoers, install a helper, or
   create the build rootfs.
 - pscku-owned state/cache locks are advisory `flock` locks and assume a local
-  filesystem; no network-filesystem lock semantics are claimed. The shared
-  per-source lock is `<state>/pscku/v1/locks/source-<id>.lock`; online external
-  commits also take the exclusive cache maintenance lock
-  `<cache>/pscku/v1/.lock`. There is no rollback, no general cache GC/budget
-  command beyond `repair --cache-maintenance`, and no helper installer.
+  filesystem; no network-filesystem lock semantics are claimed. Persistent locks
+  are never unlinked; read-only commands (`cache status`, `cache verify`,
+  offline replay, `cache prune --dry-run`) never create cache roots,
+  directories, or lock files.
 - Isolated GPG verification homedir/input files and the compiled seccomp cBPF
   filter are fresh private `0700`/`0600` `O_EXCL` temporary artifacts in the OS
   temporary directory, removed after use. They are intentionally not under
   state/cache v1 so offline verification performs no pscku state/cache/lock
-  writes, but they rely on private modes and OS temp cleanup. Existing limits
-  remain: no cgroup CPU/memory/PID enforcement, no persistent Git cache, no
+  writes, but they rely on private modes and OS temp cleanup. Remaining limits
+  include no cgroup CPU/memory/PID enforcement, no persistent Git cache, no
   external-artifact or AUR installation, seccomp deny-list only on
   `amd64`/`arm64`, administrator-provisioned build rootfs, and no build log
   streaming/retention.
@@ -209,15 +252,21 @@ expectations.
 
 ## Documentation
 
-- [`docs/usage.md`](docs/usage.md): complete command/option reference, JSON
-  envelope and freshness rules, external-source manifest/state schemas,
-  AUR review/build workflows, configuration, paths, helper setup, repair, and
-  troubleshooting.
-- [`CHANGELOG.md`](CHANGELOG.md): v0.2.0 component and limitation summary plus
-  the preserved v0.1.0 history.
+- [`docs/usage.md`](docs/usage.md): complete command/option reference, cache
+  commands and layouts, JSON envelope and freshness rules, external-source
+  manifest/state schemas, AUR review/build workflows, configuration, paths,
+  helper setup, repair, privacy rules, and troubleshooting.
+- [`CHANGELOG.md`](CHANGELOG.md): v0.3.0 component, error-code, behavior-change,
+  compatibility, and limitation summary plus preserved v0.1.0/v0.2.0 history.
+- [`docs/release/v0.3.0.md`](docs/release/v0.3.0.md): v0.3.0 release notes and
+  recorded verification details.
 - [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md): v0.2.0 release notes and
   recorded verification details.
 - [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md): v0.1.0 release notes.
+- [`docs/design/cache-offline-v0.3.md`](docs/design/cache-offline-v0.3.md),
+  [`docs/design/cache-cli-test-v0.3.md`](docs/design/cache-cli-test-v0.3.md),
+  and [`docs/design/cache-audit-resolutions.md`](docs/design/cache-audit-resolutions.md):
+  normative v0.3 cache/AUR/offline contracts and audit resolutions.
 - [`docs/design/security-model.md`](docs/design/security-model.md) and
   [`docs/design/cli-contract.md`](docs/design/cli-contract.md): broader design
-  contracts and rationale, with status headers describing v0.2 qualifications.
+  contracts and rationale, with status headers describing v0.3 qualifications.

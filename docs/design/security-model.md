@@ -1,42 +1,78 @@
 # pscku security model
 
 **Status:** Planning / design contract, dated 2026-12-20, with a narrowed
-**v0.2.0** implementation now present in Go packages and tests. This document
+**v0.3.0** implementation now present in Go packages and tests. This document
 remains the security requirements reference; `README.md`, `docs/usage.md`, and
-release notes define the v0.2 implemented scope and fail-closed/deferred
+release notes define the v0.3 implemented scope and fail-closed/deferred
 surfaces. The security test inventory below remains a v1 requirements checklist,
-with the implemented package tests covering the narrowed surface. Additive
-v0.2 deviations/limitations to note here: AUR metadata and Git workspaces have
-no persistent cache (offline `aur review`/`build` fail
-`source.unavailable`; offline AUR metadata queries fail
-`offline.metadata_unavailable`); sandbox build logs are not streamed and
-temporary output/artifacts are removed after metadata reporting; the seccomp
-filter is a deny-list compiled only for `amd64`/`arm64`; there is no cgroup
-CPU/memory/PID enforcement beyond namespaces/tmpfs/timeout/artifact caps
-(cgroup v2 presence is only probed); external signed manifests are metadata-only
-(no artifact download/install) and `aur install` remains fail-closed; state and
-cache locks are advisory `flock` locks assuming a local filesystem.
+with the implemented package tests covering the narrowed surface and the v0.3
+cache/AUR/offline matrix in
+[`cache-offline-v0.3.md`](cache-offline-v0.3.md),
+[`cache-cli-test-v0.3.md`](cache-cli-test-v0.3.md), and the authoritative
+[`cache-audit-resolutions.md`](cache-audit-resolutions.md). Additive v0.3
+deviations/limitations to note here: AUR `search`/`info` metadata uses a
+disposable advisory normalized snapshot cache with fixed 300 s online TTL,
+60 s deferred touch interval, 256 MiB class cap, 8 MiB entry (record+blob) cap,
+16 KiB entry-record cap, 10,000-entry/16-depth lifecycle scan, 1 GiB verify
+read budget, and 256 verify findings (no new config keys); online transport-only
+failure may fall back to an existing valid stale entry, while offline replay of
+valid cached entries is read-only zero-write and missing/corrupt entries fail
+`offline.metadata_unavailable`; euid-0 online AUR metadata runs in
+no-cache-write mode; `cache status`/`cache verify` and `cache prune --dry-run`
+are zero-write and never quarantine or create cache/state/lock files; real
+`cache prune` requires interactive stdin+stderr TTYs, previews and defaults
+**No**, accepts no `--yes`, refuses euid 0 including `--dry-run`, aborts
+`plan_changed` before deletion on preview drift, and deletes only allowlisted
+temp/quarantine/corrupt cache metadata, unreferenced non-state-protected
+canonical `0400` orphan blobs, and LRU-evicted valid AUR entries to cap;
+ordinary reads/offline replay/verify never quarantine; additive error codes
+`cache.corrupt` and `cache.limit` map to exit `1` (repair keeps
+`state.corrupt`); `aur review`/`build`/`install` never use this cache; Git
+workspaces remain fresh temporary directories with no persistent cache
+(offline `aur review`/`build` fail `source.unavailable`); cache keys hash
+low-entropy terms (not cryptographic secrecy), snapshots contain returned
+names/pkgbases/versions/descriptions (for `info` queried names may equal
+returned names so target lists are inferable), and raw request terms/targets/
+URLs/headers/raw bodies never appear in entry metadata, paths, findings,
+lifecycle outputs, quarantine reasons, or cache/offline/transport errors.
+Remaining v0.3 limitations: sandbox build logs are not streamed and temporary
+output/artifacts are removed after metadata reporting; the seccomp filter is a
+deny-list compiled only for `amd64`/`arm64`; there is no cgroup CPU/memory/PID
+enforcement beyond namespaces/tmpfs/timeout/artifact caps (cgroup v2 presence is
+only probed); external signed manifests are metadata-only (no artifact
+download/install) and `aur install` remains fail-closed; state and cache locks
+are advisory `flock` locks assuming a local filesystem.
 
-**v0.2.0 implementation notes (bugfix-verified):** active per-source locks are
-shared at `<state>/pscku/v1/locks/source-<id>.lock` by `source add`/`remove`/
-`enable`/`disable` and online external state/cache commits; online commits also
-acquire the exclusive cache maintenance lock `<cache>/pscku/v1/.lock` shared
-with `repair --cache-maintenance`. Repair cache maintenance safely validates an
-optional legacy/known `<state>/pscku/v1/sources/locks/` directory (private
-`0700`, owner-only, regular single-link `0600` `source-<valid-id>.lock` entries
-only) and fails closed on unexpected/insecure entries. Source locations mirror
-the external loader grammar (remote `https://` host + non-root file path, no
-trailing `/` or empty/dot segments, <=2048 bytes; local clean absolute non-root
-directory, no trailing `/` or empty/`.`/`..` components, <=4096 bytes).
-Manifest filenames and build artifact validation share the allowlist
-`.pkg.tar` plus `.gz/.bz2/.xz/.zst/.lzo/.lrz/.lz4/.lz/.Z`. Oversized Git
-tree/blob output (`ls-tree`/`cat-file` limit overflow) maps
+**v0.3.0 implementation notes:** the v0.3 cache contract is defined by
+[`cache-offline-v0.3.md`](cache-offline-v0.3.md) and
+[`cache-cli-test-v0.3.md`](cache-cli-test-v0.3.md), amended by the authoritative
+[`cache-audit-resolutions.md`](cache-audit-resolutions.md) (R1-R7). Cache files
+use strict v0.3 entry/snapshot validation, fd-bound read-only views, atomic
+temp+fsync+rename+dir-fsync publication, universal temp naming
+`tmp/pscku-tmp-<32hex>`, persistent lock validation with at most one inner
+lock under the maintenance lock, read-only existing-lock acquisition for
+read-only commands, and state-reference protection shared by prune/repair.
+Read-only commands never create cache roots, directories, lock files, temp
+files, or quarantine. Cache prune's real execution may create a missing `.lock`
+only inside an existing private cache root; dry-run never creates it.
+
+**v0.2.0 implementation notes (historical, bugfix-verified):** active per-source
+locks are shared at `<state>/pscku/v1/locks/source-<id>.lock` by
+`source add`/`remove`/`enable`/`disable` and online external state/cache
+commits; online commits also acquire the exclusive cache maintenance lock
+`<cache>/pscku/v1/.lock` shared with `repair --cache-maintenance`. Source
+`location` validation mirrors the external loader grammar (remote `https://`
+host + non-root file path, no trailing `/` or empty/dot segments, <=2048 bytes;
+local clean absolute non-root directory, no trailing `/` or empty/`.`/`..`
+components, <=4096 bytes). Manifest filenames and build artifact validation
+share the allowlist `.pkg.tar` plus `.gz/.bz2/.xz/.zst/.lzo/.lrz/.lz4/.lz/.Z`.
+Oversized Git tree/blob output (`ls-tree`/`cat-file` limit overflow) maps
 `verification.failed` with diagnostic `planner.review.unsafe_tree`. Root
 read-only admission checks every existing path component (including `/`) for
 root ownership, no group/world write bits, and no symlink; missing descendants
 are admitted only under already-admitted ancestors.
 
-**Residual v0.2 temporary-artifact limitation (L1/L2):** external detached-
+**Residual v0.3 temporary-artifact limitation (L1/L2):** external detached-
 signature verification copies the managed public keyring into a fresh private
 GPG homedir (`0700` directory, `0600` `O_EXCL` ring file) and writes
 manifest/signature inputs (`0600` `O_EXCL`) under the OS temporary directory;
@@ -44,7 +80,7 @@ the build runner writes its compiled cBPF seccomp filter to a fresh `0600`
 `O_EXCL` temp file there; all are removed after use. They are intentionally not
 placed under state/cache v1 so offline verification remains zero-write for
 pscku state, cache, and locks; they rely on private modes/O_EXCL and OS temp
-cleanup. Existing v0.2 limits remain: no cgroup CPU/memory/PID enforcement
+cleanup. Existing v0.3 limits remain: no cgroup CPU/memory/PID enforcement
 beyond namespaces/tmpfs/timeout/artifact caps (cgroup v2 presence probed only),
 no persistent Git cache, no external-artifact or AUR installation, seccomp
 deny-list only for `amd64`/`arm64`, administrator-provisioned rootfs, and no
@@ -755,16 +791,31 @@ does one of these is a security defect, not a compatibility trade-off.
   existing mismatched/invalid record -> `verification.failed` (exit 5) with
   diagnostic `planner.review.invalid_approval`.
 - **INT-09 — Cache is untrusted.** Recompute declared SHA-256 and exact size while
-  streaming downloads; reject short/overlong/mismatched/truncated bodies before
-  publishing. Store immutable blobs by verified digest and metadata separately.
-  Re-verify cached artifacts before use. Ordinary read/verify may atomically
-  quarantine only the specific corrupt blob/metadata it just verified under short
-  resource+state locks with a reason record (narrow allowed exception; no bulk
-  cleanup, no usage rewrite, no confirmation). Bulk maintenance is only `pscku
-  repair --cache-maintenance` under the exclusive cache maintenance lock + TTY
-  confirmation (owned temp/orphan cleanup, usage recompute, corrupt pscku cache
-  quarantine). Neither path touches pacman cache/DB/locks/package files; corrupt
-  bytes are never passed to pacman, the builder, or a future installer.
+  streaming downloads or reading cached bytes; reject short/overlong/mismatched/
+  truncated bodies before publishing. Store immutable blobs by verified digest
+  and metadata separately; cache presence is never proof of authenticity,
+  review, approval, or install eligibility. Re-verify cached bytes before use
+  via one validated fd/time-of-check-to-use path (`O_NOFOLLOW`, fstat exact
+  type/owner/mode/single-link/no special bits, hash/decode same fd; no path
+  reopen). AUR cache entries/snapshots are strict-schema bounded records with
+  16 KiB record, 8 MiB combined entry, and 256 MiB class limits; only
+  successful non-empty snapshots are cached, never empty/negative/error/partial
+  results. Ordinary cache reads, offline replay, `cache status`, `cache verify`,
+  and `cache prune --dry-run` never quarantine, modify, or delete cache entries/
+  blobs and never write cache/state; content corruption with valid layout is an
+  online miss/refetch or offline `offline.metadata_unavailable`, while unsafe
+  layout fails `environment.permission`. Explicit cache lifecycle is `pscku
+  cache prune` (interactive stdin+stderr TTY confirmation default **No**, no
+  `--yes`, euid-0 refusal including `--dry-run`, preview-drift `plan_changed`
+  abort, closed allowlists and state-reference protection, LRU eviction of only
+  valid AUR entries to cap, zero-write `--dry-run`) and `pscku repair
+  --cache-maintenance` under the exclusive cache maintenance lock + TTY
+  confirmation (quarantine corrupt cache entries/blobs, accept legacy+new AUR
+  entries, protect valid AUR-entry/source-state referenced blobs, recompute
+  usage, never evict to cap). Neither path touches pacman cache/DB/locks/package
+  files or durable state/approvals/consents/keyrings/workspaces/git/`usage.json`;
+  corrupt bytes are never passed to pacman, the builder, or a future installer.
+  `aur review`/`build`/`install` never read or fall back to cached AUR metadata.
 - **INT-10 — No trust transfer across privilege boundary.** Unprivileged
   verification may inform planning only. pacman re-verifies under its live admin
   policy at transaction time. Local/AUR/external artifacts cannot be installed
@@ -868,7 +919,12 @@ does one of these is a security defect, not a compatibility trade-off.
   under `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700` directories, `0600`
   files, no symlinks); verification uses a fresh private OS-temporary `0700`
   homedir with `0600` `O_EXCL` copies removed after use; root never reads/adopts
-  them.
+  them. Disposable cache roots/directories are `0700`, entry/lock/temp files
+  `0600`, canonical blobs exact `0400`, all euid-owned, regular single-link, no
+  special bits/symlinks; new AUR entries live only under
+  `entries/aur-rpc/<64hex-key>.json` and snapshot blobs under the shared
+  `blobs/sha256` store. Read-only cache commands/offline replay never create
+  these paths or locks.
 - **STATE-02 — Strict, frozen configuration and external registry.** Load only
   `/etc/pscku/config.json`, `$XDG_CONFIG_HOME/pscku/config.json`, or an explicitly
   selected file, never cwd/repository config. Open once, permitting a symlink only
@@ -923,17 +979,27 @@ does one of these is a security defect, not a compatibility trade-off.
   memory is lost; `source remove` requires explicit destructive confirmation and
   never silently resets. Any unresolved `PARTIAL` or `UNKNOWN_NEEDS_REVIEW`
   operation continues to block new mutations until explicit recorded
-  resolution/repair. Ordinary read/verify may atomically quarantine only the
-  specific corrupt blob/metadata it just verified under short resource+state
-  locks with a reason record (narrow allowed exception; no bulk cleanup, no
-  usage rewrite, no confirmation). `pscku repair --cache-maintenance` under the
-  exclusive cache maintenance lock + TTY confirmation is the only bulk
-  maintenance action (known owned temp/orphan cleanup, usage recompute, corrupt
-  pscku cache quarantine). v1 `pscku repair` state/journal actions are idempotent
-  pscku-owned state only (checkpoint rebuild, corrupt state preservation/
-  quarantine, recorded resolution); neither repair form ever modifies pacman
-  cache/DB/lock/package/root files, and the root helper never deletes pacman
-  `db.lck`.
+  resolution/repair. Ordinary cache reads, offline replay, `cache status`,
+  `cache verify`, and `cache prune --dry-run` never quarantine or modify cache
+  entries/blobs and never write cache/state; a corrupt/missing entry is an
+  online cache miss/refetch or offline `offline.metadata_unavailable`, and
+  unsafe layout fails `environment.permission`. Explicit cache lifecycle is
+  `pscku cache prune` (interactive stdin+stderr TTY confirmation default **No**,
+  no `--yes`, euid-0 refusal including `--dry-run`, zero-write `--dry-run`,
+  preview-drift `plan_changed` abort before deletion, closed allowlists for
+  temp/quarantine/corrupt cache metadata/orphan blobs and LRU eviction of valid
+  AUR entries to the 256 MiB cap under state-reference protection) and
+  `pscku repair --cache-maintenance` under the exclusive cache maintenance lock
+  + TTY confirmation (confirmation-gated quarantine of corrupt cache entries/
+  blobs, acceptance of legacy+new AUR entries, protection of valid AUR-entry/
+  source-state referenced blobs, usage recompute; never evicts to the cap).
+  v1 `pscku repair` state/journal actions are idempotent pscku-owned state only
+  (checkpoint rebuild, corrupt state preservation/quarantine, recorded
+  resolution); neither repair/prune ever modifies pacman cache/DB/lock/package/
+  root files or durable state/approvals/consents/keyrings/workspaces/git/
+  `usage.json` (prune creates a missing cache `.lock` only inside an existing
+  private cache root for real execution), and the root helper never deletes
+  pacman `db.lck`.
 - **STATE-06 — Locking hierarchy and scope.** Use OS `flock` locks on private
   local files for pscku-owned coordination. Global maintenance, state,
   cache-resource/blob/budget locks are short and MUST NOT be held across
@@ -947,16 +1013,26 @@ does one of these is a security defect, not a compatibility trade-off.
   the outer mutation gate held from the pre-launch pin/intent section through
   pacman child exit and the short post-run reconciliation section; the build gate
   is held across a build; cache/state locks may nest only in those short boundary
-  sections. Fixed acyclic order: transaction gate -> cache shared -> one inner
-  state/resource lock; never acquire transaction/build gates while holding
-  cache/state/source-refresh locks, never hold transaction and build gates
-  together, and never nest long operations beyond the documented source-refresh
-  exception. Durable pin/lease records protect referenced artifacts across child
-  lifetime and GC observes them; do not rely on inherited fds. Never unlink an
-  active lock, auto-break stale locks, or touch pacman `db.lck`. Use
-  bounded/fail-fast waits and typed `busy`/lock-unavailable errors; writable locks
-  on NFS/SMB or filesystems lacking required semantics are unsupported and fail
-  closed.
+  sections. v0.3 lock ordering permits `[Maint(Shared|Exclusive)]` followed by
+  at most one inner entry/blob/state lock (entry/blob exclusive; state shared
+  only for read-only snapshots; state exclusive for state writers/repair), with
+  per-source refresh lock always acquired before exclusive cache maintenance and
+  never inside it. Cache maintenance lock is acquired first; state lock is
+  released before cache scanning/deletion; no cache/state lock is held across
+  network I/O, prompts, or long scans. Read-only paths (`cache status`/`verify`,
+  offline replay, `cache prune --dry-run`, pre-confirm preview) use existing
+  lock files only and never create directories/locks; real prune/repair may
+  create a missing cache `.lock` only inside an existing private cache root,
+  and prune never creates the state lock. Fixed acyclic order: transaction gate
+  -> cache maintenance -> at most one inner state/resource lock; never acquire
+  transaction/build gates while holding cache/state/source-refresh locks, never
+  hold transaction and build gates together, and never nest long operations
+  beyond the documented source-refresh exception. Durable pin/lease records
+  protect referenced artifacts across child lifetime and GC observes them; do
+  not rely on inherited fds. Never unlink an active lock, auto-break stale locks,
+  or touch pacman `db.lck`. Use bounded/fail-fast waits (default 2 s) and typed
+  `busy`/lock-unavailable errors; writable locks on NFS/SMB or filesystems
+  lacking required semantics are unsupported and fail closed.
 - **STATE-07 — Pacman authority.** Never create, modify, `flock` as authority on,
   release, or delete pacman's `<DBPath>/db.lck`, sync/local databases, keyring, or
   cache files outside pacman's protocol. pscku's per-`DBPath` transaction gate is
@@ -1060,7 +1136,22 @@ does one of these is a security defect, not a compatibility trade-off.
   and are treated as public to the session. Cache/state/logs may reveal installed
   software, queries, and build activity; keep them local, private from other
   local users, and support purge/clear actions that include rotations and pending
-  diagnostics without deleting separate approval/rollback state.
+  diagnostics without deleting separate approval/rollback state. v0.3 AUR cache
+  privacy: raw request terms, raw target lists, request URLs, query strings,
+  headers, and raw upstream packets never appear in entry metadata, filenames,
+  lock names, snapshot metadata/request fields, quarantine reasons, lifecycle
+  outputs (`status`/`verify`/`prune`), verify findings, cache/store errors,
+  transport errors, or warnings. Normalized snapshots inherently contain
+  returned `name`, `pkgbase`, `version`, and `description` values; for `info`,
+  queried names may equal returned names/pkgbases so the target list can be
+  inferred. Immediate command success/errors may include v0.2-compatible
+  validated operands/returned names (for example `package.not_found` and
+  `choice.required`), but offline/cache/transport error details/messages never
+  echo query terms/targets/URLs or raw transport text. Quarantine reasons are
+  bounded categories/details with no cached content/terms/targets/response
+  bodies. Cache keys are SHA-256 of low-entropy query terms: they avoid
+  plaintext terms in filenames/metadata but are not cryptographic secrecy
+  against an attacker who can read the cache and brute-force candidate terms.
 - **LOG-08 — Bounded error/diagnostic output and canonical diagnostic shape.**
   Error messages contain stable codes plus sanitized bounded detail; never
   `err.Error()` raw if it may include paths/URLs/headers/secrets, and never dump
@@ -1112,12 +1203,26 @@ does one of these is a security defect, not a compatibility trade-off.
   with no silent override. Cached metadata/artifacts remain usable only for
   read-only views and are labeled offline/stale with age and revision/source
   identity when integrity/source state still verify; stale or missing data blocks
-  new plans and fails explicitly. No partial resolution or mutation is allowed
-  offline.
+  new plans and fails explicitly. AUR `search`/`info` offline replay is read-only
+  zero-write, makes zero network/client calls, labels `offline:true, stale:true`
+  (TTL irrelevant, `revision:null`, age `null` on rollback), and fails
+  `offline.metadata_unavailable` (exit 3, details `operation` and
+  `offline:true`, no terms/targets) on a missing/corrupt entry; auto offline
+  search keeps warning `source.unavailable` on miss/corruption, and auto offline
+  info keeps unresolved-target `offline.metadata_unavailable` details. Cache
+  commands never load config/profile/offline env, reject `--offline`, and make
+  no network calls. No partial resolution or mutation is allowed offline.
 - **NET-06 — AUR politeness and scope.** Send explicit user agent, use documented
   RPC/Git endpoints with encoded path/query parameters, enforce response/count
-  limits and backoff, and never cache application errors as successful empty
-  results. AUR metadata/cache/snapshot is never approval.
+  limits and backoff, and never cache application errors, empty results, or
+  partial results as successful/negative entries. AUR metadata/cache/snapshot is
+  never approval, review, build eligibility, or install authority. Online cache
+  reuse is bounded by a fixed 300 s TTL; only transport-only failures (DNS/
+  connect/refused/reset/unreachable/timeout/EOF/body-read before JSON) may fall
+  back to an existing valid stale entry (`offline:false, stale:true`) without
+  rewrite/touch; non-2xx/API/RPC/parse/schema/TLS/integrity/limit/validation/
+  cancellation failures never fall back and never write cache entries.
+  `aur review`/`build`/`install` never read or use cached AUR metadata.
 
 ### 6.9 Package installation, hooks, and build/install artifacts
 
@@ -1183,16 +1288,17 @@ does one of these is a security defect, not a compatibility trade-off.
 ## 7. Module responsibility mapping
 
 The names below are logical modules from the planning architecture; the current
-v0.2.0 Go package layout under `internal/` and `cmd/` follows these module names
-for the narrowed implemented surface.
+v0.3.0 Go package layout under `internal/` and `cmd/` follows these module names
+for the narrowed implemented surface (including cacheentry/aurcache/
+cachemanage/cacherefs support for the v0.3 cache contract).
 
 | Module | Security responsibilities | Must not own / assume |
 | --- | --- | --- |
 | `backend` | Official-repository adapter (`pacman`/`pacman-conf` argv runners), plan/snapshot revalidation (including root/DB/cache/lock identity), elevation client request construction, the fixed root-owned non-setuid helper at `/usr/lib/pscku/pscku-helper` (closed grammar/action set, authoritative revalidation, fixed argv/env/cwd/stdio mapping, fail-closed audit at `/var/log/pscku/helper-audit.jsonl`), pacman policy/signature enforcement delegation, transaction outcome/manual-effect recording, per-DBPath transaction gate. | AUR/network/Git parsers, GUI/password/askpass/`zenity`/`kdialog`/`sudo -S` handling, archive extraction, user-config/registry trust, root orchestration, reading user config/state/logs as root, arbitrary pacman flags/`--noconfirm`, paths/URLs/`-U`, setuid, direct fallback to sudo pacman, local package install v1, missing helper stdio redirection. |
-| `aurbuild` | AUR RPC/Git clients, bounded `.SRCINFO` pure parser, review/diff/approval state transitions (`pscku.aur.approval.v1` with `files[{path,mode,sha256}]` and mode `100644|100755`), safe tree materialization, build workspace lifecycle, fixed `bwrap` sandbox policy/preflight, recognized `aur.build.backend` (`bwrap|nspawn|podman` schema enum; default `bwrap`; recognized non-bwrap `nspawn`/`podman` unsupported in v1 -> `sandbox.unavailable` exit 3; invalid enum/type/unknown key -> config errors exit 3), `aur.build.network` (default false; effective true `policy.refused` exit 5), and `aur.build.install_after_build` (default false; effective true `policy.install_after_build_unsupported` exit 5), fixed admin-provisioned rootfs containing required build/check deps, unmet deps fail `build.failed`/details `planner.build.dependency_unmet` exit `1`, sanitized `makepkg` environment/argv, per-build `--allow-network` explicit interactive TTY approval/audit, artifact validation; future-install stays blocked `policy.verified_staging_unavailable`. | Root operations or installation, sourcing `PKGBUILD` for metadata, host `makepkg`/plain chroot/fakeroot/unsandboxed or backend-fallback, `makepkg --install`/`--syncdeps`/`install_after_build` execution, auto-installing AUR build deps, trusting AUR metadata/cache as approval, storing build secrets, claiming advisory hook scanning is a security control. |
+| `aurbuild` | AUR RPC/Git clients, disposable advisory normalized AUR metadata cache service (fixed TTL/caps, canonical keys/batches, transport-only stale fallback, read-only offline zero-write replay, euid-0 no-cache-write, no negative/error caching), bounded `.SRCINFO` pure parser, review/diff/approval state transitions (`pscku.aur.approval.v1` with `files[{path,mode,sha256}]` and mode `100644|100755`), safe tree materialization, build workspace lifecycle, fixed `bwrap` sandbox policy/preflight, recognized `aur.build.backend` (`bwrap|nspawn|podman` schema enum; default `bwrap`; recognized non-bwrap `nspawn`/`podman` unsupported in v1 -> `sandbox.unavailable` exit 3; invalid enum/type/unknown key -> config errors exit 3), `aur.build.network` (default false; effective true `policy.refused` exit 5), and `aur.build.install_after_build` (default false; effective true `policy.install_after_build_unsupported` exit 5), fixed admin-provisioned rootfs containing required build/check deps, unmet deps fail `build.failed`/details `planner.build.dependency_unmet` exit `1`, sanitized `makepkg` environment/argv, per-build `--allow-network` explicit interactive TTY approval/audit, artifact validation; future-install stays blocked `policy.verified_staging_unavailable`. | Root operations or installation, sourcing `PKGBUILD` for metadata, host `makepkg`/plain chroot/fakeroot/unsandboxed or backend-fallback, `makepkg --install`/`--syncdeps`/`install_after_build` execution, auto-installing AUR build deps, trusting AUR metadata/cache as approval or letting review/build/install use the metadata cache, storing build secrets, claiming advisory hook scanning is a security control. |
 | `archive` | Bounded archive/package/database parsing and unprivileged safe extraction; fd-relative no-follow containment; link/type/mode/xattr rejection; URL/origin/SSRF checks for artifact intake; checksum/digest/size and detached-manifest signature verification via fixed `/usr/bin/gpg` with private homedir/sanitized env/strict `--status-fd`; explicit `--key-file` public-key import into `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`; registry schema validation accepting only `kind=manifest` and rejecting `pacman-repo` `policy.source_unsupported`; quarantine of corrupt intake; fail closed when manifest lacks required dependency metadata. | Executing extracted code or package hooks/scriptlets, privileged extraction, trusting metadata after signature alone, using pathname checks as containment, weakening pacman verification, GPGME/cgo dependency, reading user gpg config/agent, inferring external dependencies from unverified bytes, hook-security claims, accepting `pacman-repo` in v1. |
 | `desktop` | Dormant/deferred/future only: no v1 CLI notification surface; future explicitly enabled sanitized session detection/allowlisted helper environments excluding elevation/askpass/credential vars and safe output escaping. | Any v1 CLI notification/hook surface, password/askpass/`zenity`/`kdialog`/`sudo -S`/elevation helpers, `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`, authorization or security-policy decisions, reading/writing secrets/logs, choosing helper/elevation binary from env/PATH, automatic backend fallback, browser/network logic. |
-| `state` | Strict config load/freeze and admission checks (system base + documented user/profile overrides), strict `$XDG_CONFIG_HOME/pscku/sources.json` registry (manifest-only, `pacman-repo` rejected) and keyring handling at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, private cache/state/workspace root ownership/modes, atomic durable writes, generation/source revision/approval/pin/consent storage (`$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` retained with operation evidence, no cache GC), lock hierarchy (short cache/state/resource locks with per-source refresh lock exception, per-DBPath transaction gate, build gate, pins/leases), unresolved-operation block and idempotent pscku-state repair plus explicit `pscku repair --cache-maintenance` under exclusive cache lock/TTY confirmation, structured allowlisted user logging/redaction/diagnostics/telemetry-off, config/cache/state path safety. | Storing secrets, editing pacman databases/locks/config/keyring, escalating privileges, trusting or reading user state/config/registry/logs from root/helper, weakening code-fixed security settings through config, treating cache as trust, touching `db.lck`, automatic cache cleanup outside `pscku repair --cache-maintenance`, cache-GC'ing consent records. |
+| `state` | Strict config load/freeze and admission checks (system base + documented user/profile overrides), strict `$XDG_CONFIG_HOME/pscku/sources.json` registry (manifest-only, `pacman-repo` rejected) and keyring handling at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, private cache/state/workspace root ownership/modes, atomic durable writes (blob durable before entry; universal `tmp/pscku-tmp-<32hex>`), generation/source revision/approval/pin/consent storage (`$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` retained with operation evidence, no cache GC), lock hierarchy (shared/exclusive maintenance then at most one inner entry/blob/state lock, per-source refresh lock before exclusive maintenance, per-DBPath transaction gate, build gate, pins/leases; read-only existing-lock-only acquisition), unresolved-operation block and idempotent pscku-state repair, explicit `pscku repair --cache-maintenance` (quarantine/usage recompute/state-reference protection, never LRU evict) plus explicit `pscku cache status|verify|prune` lifecycle (zero-write read/verify/dry-run; interactive default-No confirmation, euid-0 refusal, closed allowlists, LRU eviction to fixed cap, preview-drift abort), structured allowlisted user logging/redaction/diagnostics/telemetry-off, config/cache/state path safety. | Storing secrets, editing pacman databases/locks/config/keyring, escalating privileges, trusting or reading user state/config/registry/logs from root/helper, weakening code-fixed security settings through config, treating cache as trust/approval, touching `db.lck`, automatic cache cleanup outside explicit `cache prune`/`repair --cache-maintenance`, cache-GC'ing consent records, quarantining on ordinary read/verify. |
 
 ### Requirements-to-module matrix
 
@@ -1231,11 +1337,11 @@ for the narrowed implemented surface.
 | T-17 | **Desktop/session/notification/terminal injection**, untrusted helper paths, option injection, or spoofed UI messages; unauthorized GUI password/askpass helper. | v1 CLI emits no desktop notifications and spawns no notification/session/elevation helper; dormant/future desktop contract (if explicitly enabled later) requires fixed absolute path/argv, allowlisted env excluding credential/sudo/elevation vars, sanitized output, non-fatal failure. No `zenity`/`kdialog`/askpass/`PSCKU_DESKTOP_OVERRIDE`/`PSCKU_ELEVATE`/PATH helper selection; no auth fallback; terminal output escaping on stderr (AUTH-02/06/07, LOG-03). | `desktop`, `state` | ST-08, ST-09, ST-21 |
 | T-18 | **Secret leakage, log injection/forging, or private metadata exposure** through logs, errors, diagnostics, telemetry, notifications, or cache; confusion between helper audit and user logs. | Typed allowlisted logs; never log raw argv/env/body/child output/secrets; redaction/URL stripping; control-char escaping; canonical lowercase diagnostic shape; user `0600` sinks under `0700`; helper audit only at fixed root-owned `/var/log/pscku/helper-audit.jsonl` (`0700`/`0600`) fail-closed; diagnostics preview/masking; telemetry off (LOG-01..08, PRIV-08). | `state`, `archive`, `backend` | ST-04, ST-08, ST-21 |
 | T-19 | **Config tampering/cwd auto-load/permission weakness/security-disabling setting** (helper/elevation/desktop config keys, source registry tampering, bypass flags). | Strict closed schema/decoder; fixed system/user/explicit paths; system base + documented user/profile overrides; registry strict `pscku.sources.v1` `0600`/`0700` no-symlink manifest-only; ownership/mode checks; bounded includes/no expansion/cycles; frozen snapshot; recognized `aur.build.*` keys validate schema enum/type and enforce defaults/fail-closed semantic rejections before build (invalid enum/type/unknown key are config errors); no code-fixed security weakening/elevation/desktop/unsandboxed fields; root helper ignores user config/registry (STATE-02/03, NET-05). | `state`, `backend`, `aurbuild` | ST-17 |
-| T-20 | **State/cache corruption, torn writes, lost approval/revision/pin, silent reset, or unsafe repair** after crash/disk errors; unresolved operation ignored. | Temp+fsync+rename+dir fsync; blobs then metadata then state; fail on `EIO`/`ENOSPC`; corrupt cache quarantined, corrupt durable state fail closed; no silent reset; `source remove`/destructive reset explicit confirmation warning lost memory; unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` blocks new mutations until explicit recorded resolution; consent records retained under `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` with operation evidence, no cache GC; ordinary read/verify may atomically quarantine only the specific corrupt blob/metadata it just verified under short resource+state locks with reason record (no bulk cleanup/usage rewrite/confirmation); `pscku repair --cache-maintenance` under exclusive cache maintenance lock+TTY confirmation is the only bulk maintenance action (known owned temp/orphan cleanup, usage recompute, corrupt pscku cache quarantine); `pscku repair` state/journal is idempotent pscku-owned state only; neither touches pacman cache/DB/lock/package files; root helper never deletes `db.lck` (STATE-04/05/09/10/11, INT-09). | `state`, `archive`, `backend` | ST-18 |
+| T-20 | **State/cache corruption, torn writes, lost approval/revision/pin, silent reset, or unsafe repair** after crash/disk errors; unresolved operation ignored. | Temp+fsync+rename+dir fsync; blobs then metadata then state; fail on `EIO`/`ENOSPC`; corrupt cache quarantined, corrupt durable state fail closed; no silent reset; `source remove`/destructive reset explicit confirmation warning lost memory; unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` blocks new mutations until explicit recorded resolution; consent records retained under `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` with operation evidence, no cache GC; ordinary cache reads/offline replay/status/verify/dry-run never quarantine or write; explicit `pscku cache prune` (interactive default-No TTY, no `--yes`, euid-0 refused, preview-drift abort, closed allowlists, state-reference protection, LRU only for AUR entries) and `pscku repair --cache-maintenance` (quarantine/usage recompute, never LRU evict) under exclusive cache maintenance lock are the only bulk cache lifecycle paths; `pscku repair` state/journal is idempotent pscku-owned state only; neither touches pacman cache/DB/lock/package files; root helper never deletes `db.lck` (STATE-04/05/09/10/11, INT-09). | `state`, `archive`, `backend` | ST-18 |
 | T-21 | **Concurrent pscku/pacman races, lock bypass/self-deadlock, over-long lock hold, pin/GC race, or deleting `db.lck`.** | OS flock hierarchy: global/state/cache-resource/blob/budget locks short and never across prompt/network/build/pacman child; documented narrow exception per-source refresh lock `locks/source-<id>.lock` may be held across a single source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); per-canonical-`DBPath` transaction gate outer held from prelaunch pin/intent through pacman child exit and post-run reconciliation; build gate held across build; cache/state nest only in short boundary sections; durable pins/leases observed by GC; fail-fast busy; never unlink active locks; never touch `db.lck`; pacman lock/authority final; root never adopts user locks (STATE-06/07, PRIV-08). | `state`, `backend` | ST-19, ST-26 |
 | T-22 | **Preview-to-execution drift** in root/DB/cache/lock/hook identity, repository order, Usage/Architecture, catalog generation, keyring, config, installed set, or helper request; `--root` misuse. | Pin fingerprints/generation/source/verification policy plus full `RootIdentity` (`kind`, `root_path`, `db_path_canonical`, `cache_dir_canonical`, `db_lock_path_canonical`, effective `hook_dirs`, `allows_host_mutation`, and combined `root_fingerprint`) in `context_digest`; revalidate before mutation; any root/cache/DB/db.lck/hook drift or identity change invalidates plan (`planner.plan.stale`) and requires re-resolution; helper resolves root-side against live admin config; `--root` alternate-root preview `allows_host_mutation=false`, unprivileged, never forwarded, never authorizes host mutation; offline stale/missing blocks new plan; no cached verdict authorization (STATE-08/09, INT-04/10, PRIV-06, FS-07). | `backend`, `state`, `aurbuild` | ST-10, ST-20, ST-26 |
 | T-23 | **Package scriptlet/hook root effects, hidden PostTransaction hook, failed post-hook, false hook-security claim, or false success/rollback assumption.** | v1 official-repo installs only; preserve host pacman/admin hook configuration/policy; no `--dbonly`/`--noscriptlet` bypass; no advisory hook-scanner security claim; future local/AUR/external install blocked until root helper loads root-owned hook policy snapshot and independently enforces guarded/strict allow/deny/mask/validation, payload/admin-hook override protections (future only), and PostTransaction same-transaction hooks; completed ops carry `manual_effect_flags` for hooks/scriptlets/`.pacnew`/reboot; verified success only after read-only reconciliation; no automatic retry/rollback or killing active pacman (PKG-02..06, STATE-10). | `backend`, `archive`, `aurbuild` | ST-23, ST-18 |
-| T-24 | **Accidental network access in offline mode, silent stale authorization, or unapproved build/telemetry network.** | Offline disables DNS/socket by construction and is read-only for mutations (`offline.refused`); cached results labeled offline/stale with age/revision; stale/missing blocks new plan; no silent override; build network disconnected by default with effective `aur.build.network=true` rejected `policy.refused` exit 5 before build; network only via `--allow-network` + explicit interactive TTY (stdin+stderr) confirmation/audit; telemetry off/no auto upload (NET-04/05, BUILD-05, LOG-06). | `archive`, `aurbuild`, `state` | ST-06, ST-24 |
+| T-24 | **Accidental network access in offline mode, silent stale authorization, or unapproved build/telemetry network.** | Offline disables DNS/socket by construction and is read-only for mutations (`offline.refused`); cached results labeled offline/stale with age/revision (AUR cached replay read-only zero-write, miss/corrupt fails `offline.metadata_unavailable`; online transport-only fallback is explicit `stale:true`); stale/missing blocks new plan; no silent override; cache commands reject `--offline` and never read config/offline env; build network disconnected by default with effective `aur.build.network=true` rejected `policy.refused` exit 5 before build; network only via `--allow-network` + explicit interactive TTY (stdin+stderr) confirmation/audit; telemetry off/no auto upload (NET-04/05, BUILD-05, LOG-06). | `archive`, `aurbuild`, `state` | ST-06, ST-24 |
 | T-25 | **Other local users read/tamper private files** (config, registry, keyring, cache, state, logs, temp, workspace) via loose mode/umask/symlink/hardlink/shared dir; root audit exposure. | Private `0700` roots/`0600` files created explicitly; owner/mode/type/no-symlink checks; O_NOFOLLOW/O_EXCL; private keyring/staging; no shared writable caches/temps; bounded cleanup; helper audit root-owned `0700`/`0600`; user logs not privileged (STATE-01/02, FS-01/08, LOG-04). | `state`, `archive`, `desktop` | ST-16, ST-19, ST-21 |
 | T-26 | **Helper audit evasion/tampering/log injection** or accept/deny request without fixed audit, or reading user audit/log/config in root. | Fixed root-owned audit sink `/var/log/pscku/helper-audit.jsonl` (dir `0700`/file `0600`), bounded structured encoding, reject control chars, accepted/denied logged with safe fields, fail closed pre-launch if mandatory audit setup/write fails; no secrets/raw env; rate/size bounds; distinguish user `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`; root helper never reads user config/registry/state/logs (PRIV-08, LOG-01..05). | `backend`, `state` | ST-03, ST-04, ST-21 |
 | T-27 | **Unattended/non-TTY mutation, stdio/stdout contamination, `--yes` misuse, unsupported choice overrides, or HoldPkg misuse.** | Mutation requires stdin and stderr TTYs and preserves pacman prompts; the CLI unattended/non-TTY/`--no-input` mutation gate runs before config/planner resolution and always fails `policy.unattended_unsupported` (exit 5) before storage/network/elevation, including held removals; pacman stdout redirected to pscku stderr (never stdout); unrelated fds closed; `--json` stdout carries one final envelope only; `--yes` only skips pscku confirmation on interactive TTY and never pre-answers pacman HoldPkg prompts. Only PROVIDER interactive selection exists; explicit ignored targets, pre-known conflicts, and origin changes fail `policy.refused` with no opt-in/override records. HoldPkg is removal-only and never participates in install/upgrade/dependency resolution; interactive TTY held removal emits warning `planner.hold.target` and proceeds to pacman's preserved HoldPkg prompt (default No) as final; planner/API-level noninteractive held-removal evaluation outside the CLI unattended gate fails closed `policy.holdpkg`/`planner.hold.refused` (exit 5). euid-0 precheck for mutating/build/state-config-writing commands occurs before user config/registry/state/logs/network (PRIV-01/03/04/06, AUTH-04). | `backend`, `state` | ST-03, ST-08, ST-26, ST-27 |
@@ -1245,8 +1351,11 @@ for the narrowed implemented surface.
 
 ## 9. Required security tests
 
-All tests below are requirements for the future implementation; **none exist or
-were run in this planning task**. The default security suite MUST be deterministic,
+All tests below are requirements for the security inventory; this planning-era
+section is a checklist, not a report of executed verification results, and the
+v0.3 cache/AUR/offline deterministic matrix is specified in
+`cache-cli-test-v0.3.md` (amended by `cache-audit-resolutions.md`). The default
+security suite MUST be deterministic,
 non-root, offline, and free of real pacman/makepkg/sudo/pkexec/dbus/X11/Wayland
 operations or host mutation. Use `t.TempDir`, injected clocks/transports/runners,
 fakebin helpers, synthetic generated fixtures, and test-only keys; never use real
@@ -1268,13 +1377,13 @@ silently) when the required job expects them.
 | ST-09 | AUTH-02/06/07, T-02/17 | V1 CLI desktop-dormancy matrix with minimal env; PATH contains only test dir/fake `notify-send`/`zenity`/`kdialog`; conflicting X11/Wayland hints; injected `SUDO_ASKPASS`/`ASKPASS`/`PSCKU_DESKTOP_OVERRIDE`/`PSCKU_ELEVATE`/askpass paths; if later explicitly enabled, future notification fixtures with CR/LF/ANSI/markup/oversize and failure/timeout. | v1 CLI emits no desktop notifications and spawns no notify-send/zenity/kdialog/askpass/elevation/session helper; no PATH/SUDO_ASKPASS hijack; if future contract explicitly enabled, only fixed trusted notification path invoked with allowlisted env excluding loader/credential/sudo/elevation/askpass/override variables, untrusted text sanitized, non-fatal failure. |
 | ST-10 | INT-01/03, T-05/06/22 | Fake pacman/runner and fake verifier fixtures for required/optional/unsigned/invalid/unknown/expired/revoked/disabled keys and policy lookup errors; mutate config/keyring/root/DBPath/CacheDir/db.lck/hook_dirs/root_fingerprint/installed set between preview and execute. | No `SigLevel`/keyring/config/path/root override passed; official verification remains pacman; signature failure surfaces original error and stops; official optional unsigned never labeled verified; external unsigned/no-fingerprint rejected; no auto key fetch/trust; stale verdict or any root/cache/DB/lock/hook/`RootIdentity`/`root_fingerprint`/policy change invalidates plan and requires revalidation. |
 | ST-11 | INT-05/06/07/11/12, NET-01..04, T-06/07/08/15/16/28/29 | Checked-in tiny test keys/manifests/artifacts and `pscku.sources.v1` registry fixtures; invalid signatures/bytes; duplicate keys/BOM/unknown fields/trailing data; traversal filenames/URLs/encoded separators; rollback/equivocation; unsigned/no-fingerprint sources; `pacman-repo` kind at add/load; `--key-file` import; fake `/usr/bin/gpg` recording argv/env/status/expiry/revocation/unknown-key; manifest lacking dependency metadata; SSRF/DNS-rebinding/redirect/TLS/corrupt body fixtures. | Registry strict `0600`/`0700` owner/no-symlink, fields validated, unsigned/no-fingerprint rejected, any `pacman-repo` rejected `policy.source_unsupported` exit 5 before network; only exact signed raw bytes accepted via fixed gpg with sanitized env and fresh private `0700` OS-temporary `0600` `O_EXCL` verification homedir/input files removed after use over an explicit fingerprint keyring copied from `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` (`0700`/`0600`/no-symlink) with strict `--status-fd`; unknown/expired/revoked/disabled/gpg-config/agent env fail closed; schema all-or-nothing; revision downgrade/equivocation reject; exact SHA-256+size required; SSRF/redirect/TLS fail before commit; dependency-requiring resolution fails closed `policy.metadata_unavailable`; `--key-file` imports only bounded public key material into the state/v1 keyring path without network. |
-| ST-12 | INT-09/10, T-05/08 | Pre-seeded cache with correct, one-byte-changed, truncated, wrong-size, and corrupt-metadata blobs; fake installer/privileged verifier seam. | Cache hit re-verifies digest/size/signature; corrupt entry quarantined/removed and never passed on; unprivileged hash does not authorize root install path; user cache path refused by v1 helper; external/local/AUR artifact install fails `policy.verified_staging_unavailable`. |
+| ST-12 | INT-09/10, T-05/08 | Pre-seeded cache with correct, one-byte-changed, truncated, wrong-size, and corrupt-metadata blobs; fake installer/privileged verifier seam; v0.3 valid/invalid AUR entries+snapshots and offline/verify/prune fixtures. | Cache hit re-verifies digest/size/signature from one fd; content corruption with valid layout is an online miss/refetch or offline `offline.metadata_unavailable` (never served or quarantined on read/verify); unsafe layout fails `environment.permission`; explicit `cache verify` reports bounded `cache.corrupt` findings, real `cache prune` removes allowlisted corrupt metadata/orphans/evicts to cap only with interactive default-No confirmation and no `--yes`, and `repair --cache-maintenance` quarantines corrupt entries/blobs; unprivileged hash does not authorize root install path; user cache path refused by v1 helper; external/local/AUR artifact install fails `policy.verified_staging_unavailable`. |
 | ST-13 | FS-01..06/09, T-09/10/12 | Synthetic tar/zip/gzip fixtures with `../`, absolute, encoded separators, backslashes, `.`/`..`, duplicates/collisions, symlink/hardlink escapes, devices/FIFOs/sockets, bombs, oversized/deep names; extract into fresh temp tree. | Every malicious archive rejected with no partial publication; no entry written outside staging; valid regular reviewed entries extract safely; no mount/symlink following for hostile archive; cleanup contains no escaped artifacts. |
 | ST-14 | FS-04/05/07, T-10/12 | Archive entries with setuid/setgid/sticky, owner UID/GID, xattrs/ACLs/capabilities, unexpected links, bind mount/mount crossing fixtures; verify post-walk. | Special bits/owner/xattrs/caps never applied; disallowed types/links/mounts rejected; allowed reviewed hardlink only to already-extracted regular file; observed nlink/type/device verified; failure removes/quarantines only owned tree. |
 | ST-15 | FS-03/07/10, T-05/10/11 | Deterministic race hooks at syscall boundaries swap a parent directory to symlink, replace regular file with symlink/FIFO, or mount a bind point between validation/use; `-race` where relevant. | No write/verify follows swapped symlink or crosses mount; fd-based identity checks reject mismatch; no `chmod`/`chown`/`RemoveAll` on raced path; boundary fails closed without escaping staging. |
 | ST-16 | STATE-01/02, FS-01/08, T-11/25 | Run with umask `0022`, pre-create temp names/symlinks/hardlinks, world/group-writable roots, wrong owner, registry/keyring symlinks/wrong modes/locations, concurrent temp creation; assert modes via stat. | Private dirs `0700`, files `0600`; registry `0600`/`0700` no-symlink/owner-only; keyring exists only under `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` with `0700` dirs/`0600` files/no symlinks; temp creation with `O_EXCL` and `O_NOFOLLOW` fails on squatting; insecure roots refused; no shared/predictable temp; cleanup preserves containment. |
 | ST-17 | STATE-02/03, T-15/19/29 | Config fixtures: duplicate keys/escaped duplicates, BOM/invalid UTF-8, null/wrong types, unknown/security-weakening/elevation/desktop keys, oversized/deep, cycles/duplicates/includes, relative/URI include, wrong owner/mode, symlink target, cwd-only config; valid profiles/includes; recognized `aur.build.backend` schema enum values `bwrap|nspawn|podman` plus invalid enum/type/unknown key, `aur.build.network` (false vs true), `aur.build.install_after_build` (false vs true); precedence system base + user/profile overrides for sources.order/network/UI; registry fixtures including `kind=manifest` and `kind=pacman-repo`. | Strict decoder rejects every invalid document and entire effective config before side effects; no cwd auto-load; symlink/owner/mode checked; includes bounded/deterministic; frozen config cannot change mid-run; permitted user/profile overrides apply; no secret/ordered-exec/elevation/desktop/helper/unsandboxed fields accepted; invalid backend enum/type/unknown key fails config errors `config.enum`/`config.type`/`unknown_key` exit 3; schema-valid `aur.build.backend` `nspawn`/`podman` recognized but unsupported v1 -> `sandbox.unavailable` exit 3 before build; `network=true` -> `policy.refused` exit 5; `install_after_build=true` -> `policy.install_after_build_unsupported` exit 5; `pacman-repo` fails `policy.source_unsupported` exit 5 at add/load before resolution/network. |
-| ST-18 | STATE-04/05/09/10/11, T-08/20 | Fault-inject `EIO`/`ENOSPC` at temp write, fsync, rename, parent dir fsync, and state commit; simulate crash at each point and corrupt state/cache metadata; restart recovery under lock; simulate `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` with new mutation request; simulate `source remove`/destructive reset; exercise ordinary read/verify of corrupt blob/metadata under short resource+state locks and invoke `pscku repair` / `pscku repair --cache-maintenance` with/without TTY confirmation and with competing cache lock; verify consent records `AUR_BUILD_NETWORK|CONFIRM_MUTATION|SOURCE_REMOVE`. | No partial entry/state visible; old valid state remains; blob-first/state-last ordering holds; fsync/rename error fails commit; corrupt cache quarantined; corrupt durable state fails closed without resetting approvals/revisions/source memory; unresolved operation blocks new mutations until explicit recorded resolution; `source remove`/reset requires destructive confirmation warning lost rollback memory and writes SOURCE_REMOVE consent; consent records live at `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` (`0700`/`0600`/no symlinks), retained with operation evidence, never cache-GC'd, deleted only by explicit documented rules; ordinary read/verify atomically quarantines only that specific corrupt blob/metadata under short resource+state locks with reason record (no bulk cleanup/usage rewrite/confirmation); `pscku repair --cache-maintenance` requires exclusive cache maintenance lock+TTY confirmation and is the only bulk action (owned temp/orphan cleanup, usage recompute, corrupt pscku cache quarantine); `pscku repair` state/journal remains idempotent pscku-owned state only; neither repair path touches pacman cache/DB/locks/package files or deletes `db.lck`. |
+| ST-18 | STATE-04/05/09/10/11, T-08/20 | Fault-inject `EIO`/`ENOSPC` at temp write, fsync, rename, parent dir fsync, and state commit; simulate crash at each point and corrupt state/cache metadata; restart recovery under lock; simulate `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` with new mutation request; simulate `source remove`/destructive reset; exercise ordinary read/offline replay/`cache status`/`cache verify`/`cache prune --dry-run` on corrupt blob/metadata and invoke `pscku cache prune` (preview/decline/confirm/plan_changed), `pscku repair`, and `pscku repair --cache-maintenance` with/without TTY confirmation and with competing cache lock; verify consent records `AUR_BUILD_NETWORK|CONFIRM_MUTATION|SOURCE_REMOVE`. | No partial entry/state visible; old valid state remains; blob-first/state-last ordering holds; fsync/rename error fails commit; corrupt durable state fails closed without resetting approvals/revisions/source memory; unresolved operation blocks new mutations until explicit recorded resolution; `source remove`/reset requires destructive confirmation warning lost rollback memory and writes SOURCE_REMOVE consent; consent records live at `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` (`0700`/`0600`/no symlinks), retained with operation evidence, never cache-GC'd, deleted only by explicit documented rules; ordinary read/replay/status/verify/dry-run never quarantine or write (content corruption is miss/refetch online or `offline.metadata_unavailable` offline; unsafe layout `environment.permission`); explicit `pscku cache prune --dry-run` is zero-write, and real `cache prune` requires interactive stdin+stderr TTYs, default-No prompt, no `--yes`, euid-0 refusal, preview-drift abort, closed allowlists/state-reference protection, and LRU eviction only of valid AUR entries to cap under exclusive cache maintenance lock; `pscku repair --cache-maintenance` requires exclusive cache maintenance lock+TTY confirmation and quarantines/recomputes usage/protects valid AUR-entry and source-state blobs without LRU eviction; `pscku repair` state/journal remains idempotent pscku-owned state only; neither path touches pacman cache/DB/locks/package files or deletes `db.lck`. |
 | ST-19 | STATE-06/07, T-20/21/23 | Instrumented lock registry + fake blocking pacman/prompt/network/build with long-lived transaction; concurrent processes for cache/state/source-refresh/build/GC; timeout injection and SIGKILL; observe pins/leases/GC; monitor pacman `db.lck` path sentinel. | Lock order fixed/no deadlock; global/state/cache-resource/blob/budget locks are short and never held across prompts/network/builds/pacman child; per-source refresh lock `locks/source-<id>.lock` may be held only across one source refresh fetch/verify/commit and never across prompts/builds/pacman/transaction gates; per-canonical-DBPath transaction gate is outer held from prelaunch pin/intent through child exit and short post-run reconciliation; build gate held across build; cache/state nest only in short boundary sections; durable pins/leases prevent GC eviction across child lifetime; crash releases flock; active locks never unlinked; pacman sentinel never created/modified/deleted/flocked by pscku. |
 | ST-20 | STATE-08, INT-04/10, T-07/22 | Change sync DB digest/config order/Usage/Architecture/keyring/installed set and every `RootIdentity` field (`kind`, `root_path`, `db_path_canonical`, `cache_dir_canonical`, `db_lock_path_canonical`, effective `hook_dirs`, `allows_host_mutation`, `root_fingerprint`) between plan pin and execution; `--root` preview then real install; offline stale/missing metadata/artifact; fake helper/pacman with catalog generation fixtures. | Pinned plan invalidated/re-resolved on any fingerprint or root/cache/DB/db.lck/hook/`context_digest` change; `RootIdentity` full fields and `root_fingerprint` included; `--root` preview has `allows_host_mutation=false`, never forwarded to helper, stays unprivileged, and cannot authorize host mutation; real `--root` mutation fails `policy.root_override_denied` (exit 5); offline/stale/missing blocks new plan with age/revision labels; changed generation surfaced; root-side helper resolves against current live admin config. |
 | ST-21 | LOG-01..08, T-03/17/18/25/26 | Canary secrets/tokens/JWT/auth headers/URL userinfo/query/home paths/usernames/hostnames/emails/child output/search text through every logger/error/diagnostic/display/helper-audit path; CRLF/ANSI/huge fields; umask `0022`; rotation/ENOSPC; inspect `/var/log/pscku/helper-audit.jsonl` vs user audit; validate diagnostic JSON fields/enums. | No canary/secret/private search text appears in any sink/preview/read-only-root path; user logs valid bounded JSONL under `$XDG_STATE_HOME/pscku/logs/`; helper audit only fixed root-owned `0700` dir/`0600` file; controls escaped; paths symbolically redacted; diagnostics use lowercase `severity/code/stage/message/subject/details/hint/retryable` shape with no `schema`/uppercase fields; rotation bounded/concurrency-safe; logging failure does not leak or break non-critical operation; user logs not treated as root-trusted. |
@@ -1290,17 +1399,25 @@ silently) when the required job expects them.
 
 ## 10. Open decisions and limitations
 
-- **Narrowed v0.2 implementation and verification.** v0.2.0 implements the
+- **Narrowed v0.3 implementation and verification.** v0.3.0 implements the
   fixed helper path `/usr/lib/pscku/pscku-helper`, closed action grammar, audit
-  sink `/var/log/pscku/helper-audit.jsonl`, and the narrowed surface described
-  in `README.md`/`docs/usage.md`, with repository tests covering that subset.
-  The broader v1 requirements remain a checklist; no live root/sudo policy,
-  package transaction, or cross-distro compatibility verification is claimed,
-  and exact helper wire encoding/administrator policy examples remain bounded
+  sink `/var/log/pscku/helper-audit.jsonl`, the narrowed surface described in
+  `README.md`/`docs/usage.md`, and the disposable advisory AUR metadata cache
+  plus explicit `cache status|verify|prune` lifecycle described in the v0.3
+  contracts (`cache-offline-v0.3.md`, `cache-cli-test-v0.3.md`,
+  `cache-audit-resolutions.md`). The broader v1 requirements remain a checklist;
+  no live root/sudo policy, package transaction, live AUR/TLS network, native
+  arm64 runtime, or cross-distro compatibility verification is claimed, and
+  exact helper wire encoding/administrator policy examples remain bounded
   implementation choices. Residual keyring/seccomp temp artifacts (L1/L2) use
   fresh private OS-temporary `0700`/`0600` `O_EXCL` paths removed after use and
   are not under state/cache v1, preserving offline zero-write for state/cache/
-  locks.
+  locks. AUR metadata cache is disposable/advisory only: deleting it changes no
+  approvals, source state, pins, or package state; fixed caps/TTLs are not
+  configurable; there is no persistent Git cache or artifact cache; cache keys
+  hash low-entropy terms (not cryptographic secrecy), snapshots contain
+  returned names/pkgbases/versions/descriptions (info targets may be inferable),
+  and raw terms/targets/URLs/headers/raw bodies are never stored or echoed.
 - **Toolchain baseline.** `go.mod` currently declares Go 1.23 and stdlib-only/no-
   cgo v1. Safe filesystem containment must use an internal fd-relative layer or a
   reviewed module/toolchain bump; `os.Root` alone is not a complete containment
@@ -1396,9 +1513,13 @@ silently) when the required job expects them.
   logging/storage integrity. Strong non-repudiation requires external/admin-
   controlled audit, outside v1.
 - **Offline refresh/revocation limits.** Offline use cannot discover new key
-  revocations, source revisions, or mirror freshness; cached metadata/artifacts
-  are labeled offline/stale with age/revision, stale/missing blocks new plans,
-  and offline mutations fail `offline.refused`. No silent stale override exists.
+  revocations, source revisions, mirror freshness, or newer AUR metadata; cached
+  metadata/artifacts are labeled offline/stale with age/revision, AUR offline
+  replay requires a valid cached entry (missing/corrupt fails
+  `offline.metadata_unavailable`), stale/missing data blocks new plans, and
+  offline mutations fail `offline.refused`. Offline AUR replay and euid-0
+  no-cache-write mode perform zero cache/state/lock writes. No silent stale
+  override exists.
 - **Locking and recovery details.** The locking model (short global/state/
   cache-resource/blob/budget locks; documented narrow `locks/source-<id>.lock`
   exception across one source refresh fetch/verify/commit; outer
@@ -1406,14 +1527,15 @@ silently) when the required job expects them.
   gate across build; durable pins/leases; no active lock unlink/no `db.lck`
   access) and unresolved-operation block are fixed; exact lock-key encoding and
   event schema remain implementation choices consistent with `pacman-locking.md`,
-  `cache-offline.md`, `transactions.md`, and `recovery-model.md`. Ordinary
-  read/verify may atomically quarantine only the specific corrupt blob/metadata
-  it just verified under short resource+state locks with a reason record (narrow
-  exception; no bulk cleanup/usage rewrite/confirmation). Repair actions are
-  `pscku repair` (idempotent pscku-owned state/journal resolution) and
-  `pscku repair --cache-maintenance` (exclusive cache lock + TTY confirmation;
-  the only bulk action: owned temp/orphan cleanup, usage recompute, corrupt
-  pscku cache quarantine; never pacman cache/DB/lock/package files).
+  `cache-offline.md`, `transactions.md`, and `recovery-model.md`. Ordinary cache
+  reads/offline replay/status/verify/dry-run never quarantine or write; explicit
+  cache lifecycle actions are `pscku cache prune` (interactive default-No TTY,
+  no `--yes`, euid-0 refusal, preview-drift abort, closed allowlists and
+  state-reference protection, LRU eviction only of valid AUR entries to cap,
+  zero-write `--dry-run`) and `pscku repair --cache-maintenance` (exclusive
+  cache lock + TTY confirmation; quarantine corrupt entries/blobs, accept
+  legacy+new AUR entries, protect valid AUR-entry/source-state blobs, recompute
+  usage, never evict to cap; never pacman cache/DB/lock/package files).
 - **Cross-distribution variation.** Tool versions, policy syntax, sandbox support,
   keyring layout, and filesystem semantics differ on Arch-based derivatives and
   non-systemd/minimal systems. Capabilities must be probed, and unsupported safety
@@ -1436,8 +1558,8 @@ and subsystem detail, but the following older proposals are not authorized:
 | `hooks-policy.md` proposal to use advisory/unprivileged `guarded`/`strict` hook scanning as a pre-install control for AUR/external packages. | v1 installs only official-repository packages and preserves host pacman/admin hook configuration. pscku makes no advisory hook-security claim; preventing package payloads from overriding admin hook directories is a future/enablement prerequisite only. Static hook inventory is diagnostic only; future local/AUR/external installation remains blocked until the root helper independently enforces a root-owned hook-policy snapshot (guarded/strict allow/deny/mask/validation and PostTransaction same-transaction hooks). |
 | `config-format.md` implication that user config cannot override admin policy because system config is authoritative; earlier security-model wording to the same effect. | Corrected: `config-format.md` defines system config as the base with documented user/profile overrides for `sources.order`, `network`, and `ui`. That is user policy, not a security-boundary weakening. The security boundary is the code-fixed helper path/closed grammar, fixed action set, fixed sandbox, signature rules, and non-configurable controls. The root helper reads no user config, registry, keyring, state, cache, or logs. |
 | Earlier security-model blanket rule "never hold transaction locks across an entire pacman child". | Corrected to the researched model: global/state/cache-resource/blob/budget locks are short and never held across prompts/network/builds/pacman child; the documented narrow exception `locks/source-<id>.lock` may be held across one source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); the per-canonical-`DBPath` pscku transaction gate is the outer mutation gate held from pre-launch pin/intent through pacman child exit and short post-run reconciliation; the build gate is held across a build; cache/state locks may nest only in short boundary sections; durable pins/leases protect referenced artifacts and GC observes them; never unlink active locks or touch pacman's `db.lck`. |
-| `external-sources.md`/`transaction-planner` gap around external artifact installation without dependency metadata and earlier `pacman-repo` adapter availability assumptions. | Manifest v1 lacks dependency metadata; v1 performs no unverified inference. Resolution/installs requiring it fail closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); v1 has no `pacman-repo` adapter and rejects that kind `policy.source_unsupported` at add/load; artifact installation still fails `policy.verified_staging_unavailable` pending root-side staging/verification/hook-policy/review. Future adapter/new schema requires separate design/tests. v0.2.0 additionally shares the per-source lock path `<state>/pscku/v1/locks/source-<id>.lock` for source lifecycle actions and online external commits, coordinates commits with `repair --cache-maintenance` through `<cache>/pscku/v1/.lock`, validates the optional legacy/known `<state>/pscku/v1/sources/locks/` directory safely, mirrors loader location grammar, and shares the manifest/build artifact extension allowlist including `.pkg.tar.lz4`/`.pkg.tar.lz`. |
-| Earlier security-model repair/cache-maintenance wording allowing on-open cleanup/recompute and treating repair as a single monolithic action. | Corrected: ordinary read/verify may atomically quarantine only the specific corrupt blob/metadata it just verified under short resource+state locks with a reason record (narrow exception; no bulk cleanup, no usage rewrite, no confirmation). `pscku repair --cache-maintenance` under exclusive cache maintenance lock + TTY confirmation is the only bulk action (known owned temp/orphan cleanup, usage recompute, corrupt pscku cache quarantine). `pscku repair` state/journal work remains idempotent pscku-owned state only; neither touches pacman cache/DB/locks/package files. |
+| `external-sources.md`/`transaction-planner` gap around external artifact installation without dependency metadata and earlier `pacman-repo` adapter availability assumptions. | Manifest v1 lacks dependency metadata; v1 performs no unverified inference. Resolution/installs requiring it fail closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); v1 has no `pacman-repo` adapter and rejects that kind `policy.source_unsupported` at add/load; artifact installation still fails `policy.verified_staging_unavailable` pending root-side staging/verification/hook-policy/review. Future adapter/new schema requires separate design/tests. v0.2.0/v0.3.0 additionally share the per-source lock path `<state>/pscku/v1/locks/source-<id>.lock` for source lifecycle actions and online external commits, coordinate commits with `repair --cache-maintenance`/`cache prune`/online AUR cache commits through `<cache>/pscku/v1/.lock`, validate the optional legacy/known `<state>/pscku/v1/sources/locks/` directory safely, mirror loader location grammar, and share the manifest/build artifact extension allowlist including `.pkg.tar.lz4`/`.pkg.tar.lz`. v0.3 adds the advisory AUR metadata cache/lifecycle and privacy rules per `cache-audit-resolutions.md`. |
+| Earlier security-model repair/cache-maintenance wording allowing on-open cleanup/recompute/quarantine and treating repair as a single monolithic action (v0.2-era text). | v0.3 corrected: ordinary cache reads, offline replay, `cache status`, `cache verify`, and `cache prune --dry-run` never quarantine or write; content corruption with valid layout is an online miss/refetch or offline `offline.metadata_unavailable`, unsafe layout maps `environment.permission`. Explicit cache lifecycle is `pscku cache prune` (interactive stdin+stderr TTY, default-No prompt, no `--yes`, euid-0 refusal including `--dry-run`, preview-drift `plan_changed` abort, closed allowlists, state-reference protection, zero-write `--dry-run`, LRU eviction only of valid AUR entries to the 256 MiB cap, never quota/state/pacman changes outside allowlists) and `pscku repair --cache-maintenance` under exclusive cache maintenance lock + TTY confirmation (accept legacy+new AUR entries, protect valid AUR-entry/source-state blobs, quarantine corrupt cache entries/blobs, recompute usage, never evict to cap). `pscku repair` state/journal work remains idempotent pscku-owned state only; neither touches pacman cache/DB/locks/package files or durable state/approvals/consents/keyrings/workspaces/git/`usage.json`. See `cache-audit-resolutions.md` R1-R7 for authoritative details. |
 
 Historical earlier drafts/proposals of `cli-contract.md` that predated the current
 canonical contract accepted non-TTY mutations with `--yes`, referenced the old

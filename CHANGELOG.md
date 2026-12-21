@@ -1,9 +1,270 @@
 # Changelog
 
-All notable changes to pscku are recorded here. Release notes and observed
-verification results for the v0.2.0 line are in
-[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md); v0.1.0 notes remain in
+All notable changes to pscku are recorded here. Release notes and recorded
+verification results for the v0.3.0 line are in
+[`docs/release/v0.3.0.md`](docs/release/v0.3.0.md); v0.2.0 notes remain in
+[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) and v0.1.0 notes remain in
 [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md).
+
+## [0.3.0]
+
+This release adds a disposable advisory cache for normalized AUR RPC v5
+metadata, cache-backed online and offline `aur search`/`aur info` behavior, and
+the explicit `cache status`, `cache verify`, and `cache prune` lifecycle
+commands. No new configuration keys are introduced, official repositories remain
+the only mutation source, AUR review/build stay live-only with no persistent Git
+cache, and AUR/external installation remains fail-closed. Normative behavior is
+defined by [`docs/design/cache-offline-v0.3.md`](docs/design/cache-offline-v0.3.md),
+[`docs/design/cache-cli-test-v0.3.md`](docs/design/cache-cli-test-v0.3.md), and
+the authoritative audit-resolution appendix
+[`docs/design/cache-audit-resolutions.md`](docs/design/cache-audit-resolutions.md).
+
+### Components
+
+- **Cache entry schema and paths** (`internal/cacheentry`, new pure package):
+  - Fixed constants `SchemaEntryV1 = "pscku.cache.entry.v1"`,
+    `KindAURRPC = "aur-rpc"`, `MaxEntryBytes = 8388608` (8 MiB combined entry
+    record plus snapshot blob), `MaxEntryRecordBytes = 16384` (16 KiB record),
+    and `MetadataClassCapBytes = 268435456` (256 MiB AUR metadata class cap).
+  - Strict new entry record at `entries/aur-rpc/<64-lowerhex-key>.json` with
+    required `schema`, `kind`, `key`, `digest`, `size`, `created_at`,
+    `fetched_at`, and `last_used_at`; canonical compact JSON encoding with one
+    trailing newline; strict decoding rejecting unknown/duplicate keys, `null`,
+    wrong types, trailing data, BOM/invalid UTF-8, bad timestamps/order,
+    key/path mismatch, and size bounds.
+  - Legacy v0.2 top-level `entries/<name>.json` records remain readable by
+    `cache verify`, `cache prune`, and `repair --cache-maintenance` under the
+    legacy shape/timestamp/key tolerance; they are never created by v0.3 and
+    are never LRU-evicted.
+- **AUR metadata cache domain and service** (`internal/aurcache`, new):
+  - Normalized snapshot schema `pscku.aur.snapshot.v1` retaining only item
+    `name`, `pkgbase`, `version`, and `description` (empty description
+    normalized to `null`), canonical dedup/sort/canonical JSON encoding, item
+    bounds (search `1..500`, info `1..4096`, name/pkgbase/version 1..255 bytes,
+    description up to 4096 bytes), and strict decoding rejecting out-of-order/
+    duplicate/unknown/raw/oversized content. Upstream IDs, URLs, votes,
+    popularity, maintainers, dependency/license/keyword arrays, raw bodies,
+    headers, ETags, terms, and target lists are never stored.
+  - Domain-separated SHA-256 cache keys: `pscku.cache-key.aur-rpc.v1` prefix
+    and length-prefixed canonical encodings for per-term search keys and
+    canonical info batch keys (deduplicated, sorted, partitioned with <=100
+    names and <=4000 encoded query bytes including the fixed 13-byte
+    `/rpc/v5/info?` prefix; a single valid name always progresses).
+  - Fixed online TTL `300s`; reusable only when age `<300s` and the clock did not
+    roll back; `last_used_at` touch at most once per `60s` and deferred until
+    overall command success; clock rollback never fresh (`stale:true`,
+    `age_seconds:null`). Offline replay ignores TTL and labels
+    `offline:true, stale:true`.
+  - Transport-only failure classification distinguishes DNS/connect/refused/
+    reset/unreachable/timeout/EOF/body-read-before-JSON failures from non-2xx
+    HTTP, RPC/API errors, parse/schema failures, TLS/integrity failures,
+    result/response limits, validation, and caller cancellation. Only a
+    transport-only failure with an existing valid stale entry falls back
+    (`offline:false, stale:true`, preserving old `fetched_at`, no rewrite/touch).
+  - No negative/empty/error caching; info batches commit only after all
+    batches resolve; commit under the exclusive cache maintenance lock,
+    publish blob (temp+fsync+`0400`+rename+dir fsync) before entry
+    (temp+fsync+`0600`+rename+dir fsync), enforce the 8 MiB per-entry and
+    16 KiB record bounds, and evict only valid `aur-rpc` entries in LRU order
+    (`last_used_at`, `fetched_at`, key) when projected class bytes exceed
+    256 MiB; online eviction removes entry metadata only, never blobs or
+    legacy/external entries.
+  - euid-0 online AUR metadata runs in no-cache-write mode (`CacheWrites:false`):
+    read-only lookup may reuse a valid fresh entry and live fetch may return
+    fresh data, but no cache/state/lock/temp directory or file is created and
+    no commit/touch occurs.
+- **Read-only cache view and shared lock helpers** (`internal/cache`,
+  `internal/locks`, extended):
+  - No-mutation read-only view for entry/blob validation, full SHA-256
+    verification from one fd, and bounded reads; never creates directories,
+    locks, temp files, or quarantine entries; unsafe layout fails
+    `environment.permission` (exit 3), content corruption is a miss online /
+    `offline.metadata_unavailable` offline.
+  - Atomic write/remove helpers with injectable `FSOps` fault seam; universal
+    temp naming `tmp/pscku-tmp-<32-lowerhex>` (never under `entries/` or
+    `blobs/`); dirfd-relative `openat`/`renameat`/`unlinkat` with
+    `O_NOFOLLOW`.
+  - Persistent lock validation (`0600` regular single-link owner euid, no
+    special bits/no symlink), bounded 2-second wait (`DefaultShortWait`), and
+    `AcquireExisting`/`AcquireInExistingRoot` APIs so read-only commands open
+    existing locks only and real prune creates a missing `.lock` only inside an
+    existing private cache root. Updated `ValidateOrder` permits the exclusive
+    maintenance lock followed by at most one inner entry/blob/state lock, with
+    state lock released before cache scans/deletion.
+- **State reference extraction** (`internal/cacherefs`, new):
+  - Read-only bounded durable-state reference snapshot (`pscku.source.state.v1`
+    `manifest_blob`/`signature_blob`, unresolved-operation artifacts/
+    workspaces, active pins/leases; optional legacy source-locks validation)
+    used by prune/repair without creating state directories or state locks.
+    Corrupt/unsafe state fails closed with no cache changes.
+- **Cache lifecycle engine** (`internal/cachemanage`, new):
+  - Fixed limits `LifecycleMaxScanEntries = 10000`,
+    `LifecycleMaxScanDepth = 16`, `LifecycleMaxReadBytes = 1073741824` (1 GiB),
+    and `MaxVerifyFindings = 256`.
+  - `cache status`: read-only zero-write bounded scan with exact `aur_rpc`
+    class counters (all direct `entries/aur-rpc` entries, metadata-valid
+    entries/bytes, referenced/missing blobs by `0400` lstat only, total bytes,
+    cap constants, `over_cap`) and six regular-file areas (`blobs`, `entries`,
+    `tmp`, `quarantine`, `locks`, `other`); `truncated:true` lower bounds at
+    10,000 entries/16 depth; never hashes blobs or returns `cache.corrupt`.
+  - `cache verify`: read-only zero-write full bounded verification of known
+    layout/modes, canonical blobs (full rehash), legacy and new entries, and
+    snapshot schema/operation/bounds; returns `cache.corrupt` (exit 1) with
+    ordered/bounded findings (closed code set, paths sanitized relative, max
+    256 with `findings_truncated:true`) or `incomplete_scan:true`; no
+    quarantine, no state reads, no false orphan findings for state-referenced
+    external blobs. Clean/absent cache exits 0 with exact
+    `exists/verified/checked_entries/checked_blobs/checked_bytes/scanned_entries`
+    fields (`checked_bytes` counts canonical blob logical bytes only).
+  - `cache prune --dry-run`: zero-write preview using shared existing locks
+    only (never creates cache/state directories or locks), no TTY or prompt,
+    same summary accounting as real prune, absent cache returns `exists:false`
+    zeros.
+  - `cache prune` real: requires interactive stdin+stderr TTYs, no
+    `--no-input`, and unavailable prompt environment fails `consent.required`
+    (exit 5) before scanning; read-only preview then default-No prompt
+    (`Prune pscku cache (...)? [y/N]`); only `y`/`yes` proceeds; decline/EOF/
+    invalid/overlong input fails `cancelled` (exit 5) with no changes; accepts
+    no `--yes`. Re-plans under the exclusive cache lock using a read-only state
+    reference snapshot, and aborts `cancelled` with reason `plan_changed` if
+    the plan/identity changed since confirmation, before any deletion. Removes
+    only allowlisted temp (`pscku-tmp-<32hex>`, preserving `db.lck` and unknown
+    names), cache/repair quarantine entries, corrupt recognized entry metadata,
+    unreferenced non-state-protected canonical `0400` orphan blobs, and
+    LRU-evicted valid AUR entries to cap; preserves workspaces/git/locks/
+    `.lock`/`usage.json`/unknown names/unsafe or noncanonical blobs/state/
+    approvals/consents/keyrings/pacman files. Deletions are dirfd-relative,
+    symlinks never followed, directories fsynced, partial failures return
+    `io.error` (exit 1) and retry is idempotent.
+- **Repair integration** (`internal/repair`, extended):
+  - `repair --cache-maintenance` accepts both legacy top-level entries and new
+    `entries/aur-rpc/<key>.json` entries, protects blobs referenced by valid
+    new entries from orphan removal, quarantines corrupt new entry
+    metadata/missing/size-mismatched blobs using existing reason schema/layout,
+    retains create-capable state-lock behavior, and preserves existing state/
+    source-state protection and `usage.json` schema. Repair does not parse
+    snapshot schema/bounds, does not evict entries to the cap, and does not
+    change state or external-source semantics.
+- **CLI, error codes, and output** (`internal/app`, `internal/cliargs`,
+  `internal/errs`, extended):
+  - Canonical `cache` command group with `cache.status`, `cache.verify`, and
+    `cache.prune`; help topics `cache`, `cache.status`, `cache.verify`,
+    `cache.prune`; missing subcommand is `usage.missing_argument` (exit 2)
+    with command/details `"cache"`; operands and inapplicable flags rejected
+    (`usage.invalid_argument`/`usage.unsupported_flag`, exit 2). All cache
+    subcommands reject `--offline` and never load config/profile/offline
+    environment values; `--dry-run` is accepted only by `cache prune`.
+  - `cache prune` (real and `--dry-run`) refuses euid 0
+    `policy.root_execution_denied` (exit 5) before any config/path/cache/state
+    read; `cache status`/`cache verify` follow existing root read-only
+    admission over existing cache paths.
+  - Exact JSON data shapes for status/verify/prune; human line formatting,
+    freshness note for cached/offline AUR output, preview and default-No prompt
+    on stderr, and single-envelope JSON stdout stream separation.
+- **Documentation** (`README.md`, `docs/usage.md`, `CHANGELOG.md`,
+  `docs/design/cli-contract.md`, `docs/design/security-model.md`,
+  `docs/research/cache-offline.md`, `docs/research/aur-workflow.md`,
+  `docs/research/test-strategy.md`, `docs/research/cli-ux.md`): documents the
+  v0.3 cache-backed AUR/offline behavior, lifecycle commands, fixed limits,
+  privacy rules, euid-0 no-cache-write mode, additive error codes, and
+  remaining limitations; v0.2 release notes and research history are preserved.
+
+### Additive error codes
+
+- `cache.corrupt` (runtime family, exit `1`): `cache verify` findings or
+  incomplete scan, and `cache prune` bounded cache/re-plan scan that cannot
+  complete safely. Verify details carry `incomplete_scan`, `scanned_entries`,
+  `scan_limit`, `checked_entries`, `checked_blobs`, `checked_bytes`,
+  `findings`, and `findings_truncated`; prune scan failures carry
+  `operation:"cache.prune"`, `incomplete_scan:true`, `scanned_entries`,
+  `scan_limit:10000`, and `read_limit:1073741824`. `cache status` never returns
+  this code for findings; repair keeps its `state.corrupt` mapping.
+- `cache.limit` (runtime family, exit `1`): online AUR refresh rejected by the
+  16 KiB entry-record bound (`limit:"entry_record"`), 8 MiB combined entry
+  bound (`limit:"entry"`), unsatisfiable 256 MiB class cap after LRU eviction
+  (`limit:"class"`), or an accounting scan exceeding 10,000 entries
+  (`limit:"scan"`). Details are exactly `operation`, `limit`, `cap_bytes`, and
+  `required_bytes`, with no terms/targets.
+- All existing v0.2 error codes/families and exit statuses are unchanged.
+
+### Behavior change
+
+- **Offline AUR metadata replay:** v0.2 `aur search`/`aur info --offline` (and
+  explicit `--source aur --offline`) always failed
+  `offline.metadata_unavailable`. v0.3 replays a valid cached snapshot with
+  `offline:true, stale:true`, the entry's `fetched_at`, `revision:null`, and
+  computed `age_seconds` (TTL irrelevant), while still failing
+  `offline.metadata_unavailable` (exit 3, details `operation` and
+  `offline:true`, no query terms/targets) on a missing/corrupt entry.
+  Auto-mode offline `search` contributes valid cached AUR items/freshness and
+  keeps warning `source.unavailable` when the cache is missing/corrupt; auto
+  offline `info` keeps its existing unresolved-target
+  `offline.metadata_unavailable` details/warnings. Offline replay is read-only
+  and zero-write and makes zero network/client calls.
+- Online AUR `search`/`info` gains fixed-TTL cache reuse, transport-only stale
+  fallback with an existing valid stale entry, and deferred `last_used_at`
+  touches; non-transport failures never fall back or write cache entries.
+- euid-0 online AUR metadata switches to no-cache-write mode (read-only lookup
+  and live fetch without creating cache/state/lock/temp files or committing).
+- `cache status`/`cache verify`/`cache prune --dry-run` are zero-write and
+  never create directories or locks; real `cache prune` adds explicit
+  read-only-preview + default-No TTY confirmation and preview-drift cancellation
+  (`plan_changed`).
+
+### Compatibility notes
+
+- No `pscku.config.v1` schema version or keys are added; TTL, caps, scan/read
+  bounds, and touch interval are fixed constants and not configurable. Existing
+  v0.2 configs remain valid. AUR metadata commands still load config/profile/
+  offline settings normally unless `--no-config`; `cache.*` commands ignore
+  config/profile/`PSCKU_CONFIG`/`PSCKU_PROFILE`/`PSCKU_OFFLINE` entirely.
+- Existing AUR item/freshness shapes are preserved; cache/offline views add no
+  fields and keep `revision:null`, `arch:"unknown"`, `description` string-or-
+  `null`, and one `freshness` entry for the AUR source. Multi-term/multi-batch
+  freshness aggregates the oldest `fetched_at`, marks stale on offline/fallback/
+  rollback, and reports `age_seconds:null` on rollback.
+- Legacy v0.2 top-level cache entries remain readable by repair/verify/prune
+  and are never created or LRU-evicted. Repair cache/source-state/locking/
+  quarantine/`usage.json` contracts remain compatible; existing 0600 blobs and
+  legacy timestamp/key tolerance are repair-only, while new verify/offline/
+  status/prune paths enforce exact `0400` canonical blobs and strict new entry
+  validation.
+- External-source registry/manifest/signature/state/offline replay/transport
+  fallback/source protection semantics are unchanged; AUR snapshot blobs share
+  the existing content-addressed blob store and never modify external state.
+- `aur review`/`aur build`/`aur install` remain on their existing gates and
+  never read, write, or fall back to AUR cached metadata; offline review/build
+  still fail `source.unavailable`; `aur install` still fails
+  `policy.verified_staging_unavailable`.
+
+### Known limitations
+
+- The AUR metadata cache is disposable and advisory only: it never establishes
+  review, approval, build eligibility, an installation source, or trust.
+  Deleting it does not change approvals, source rollback state, pins, or
+  package state.
+- No persistent Git cache or offline `aur review`/`aur build`; no artifact
+  download, storage, staging, or AUR/external installation; no `cache clear`,
+  configurable eviction policy, or `--yes` for prune.
+- Cache keys hash low-entropy terms and are not cryptographic secrecy against an
+  attacker who can read the cache and brute-force candidate terms. Snapshots
+  contain returned names/pkgbases/versions/descriptions; for `info`, queried
+  names may equal returned names, so the target list can be inferred. Snapshots
+  never store the request URL, headers, raw body, or raw query encoding. Raw
+  request terms/targets/URLs/headers/raw bodies are never stored or echoed in
+  entry metadata, filenames, lock names, quarantine reasons, lifecycle output,
+  verify findings, or cache/offline/transport errors. Immediate command success/
+  errors may include v0.2-compatible validated operands or returned names (for
+  example `package.not_found` missing validated targets and `choice.required`
+  candidates/returned names), which is distinct from offline/cache/transport
+  error text.
+- Existing limitations remain: official-only mutations; no cgroup CPU/memory/PID
+  enforcement (cgroup v2 presence only probed); seccomp deny-list on
+  `amd64`/`arm64` only; administrator-provisioned `/usr/lib/pscku/buildroot`;
+  build logs not streamed/retained; no unattended mutations, password/askpass/
+  GUI integration, configurable helper/elevator path, or transactional
+  rollback; advisory `flock` locks assume a local filesystem and are not
+  tamper-proof.
 
 ## [0.2.0]
 
