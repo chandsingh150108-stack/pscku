@@ -865,10 +865,41 @@ func (d *fsDir) openChildDir(name string, create bool) (*fsDir, error) {
 	return &fsDir{file: f, path: childPath}, nil
 }
 
-func (d *fsDir) listNamesSorted() ([]string, error) {
-	names, err := d.file.Readdirnames(-1)
-	if err != nil && err != io.EOF {
-		return nil, errIO(fmt.Sprintf("list directory %q", d.path), err)
+// listNamesSorted reads at most maxNames directory entries in bounded batches
+// via Readdirnames, then sorts the bounded set deterministically. Callers pass
+// the remaining scan-entry budget plus one probe entry so an oversized
+// directory stops at the limit instead of accumulating every name.
+func (d *fsDir) listNamesSorted(ctx context.Context, maxNames int) ([]string, error) {
+	if maxNames < 1 {
+		maxNames = 1
+	}
+	capHint := maxNames
+	if capHint > 256 {
+		capHint = 256
+	}
+	names := make([]string, 0, capHint)
+	const batchMax = 256
+	for len(names) < maxNames {
+		if err := ctx.Err(); err != nil {
+			return nil, errCancelled("repair cancelled during scan", err)
+		}
+		batch := maxNames - len(names)
+		if batch > batchMax {
+			batch = batchMax
+		}
+		chunk, err := d.file.Readdirnames(batch)
+		if len(chunk) > 0 {
+			names = append(names, chunk...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, errIO(fmt.Sprintf("list directory %q", d.path), err)
+		}
+		if len(chunk) == 0 {
+			break
+		}
 	}
 	sort.Strings(names)
 	return names, nil
@@ -1684,6 +1715,17 @@ func (l *scanLimits) add(ctx context.Context) error {
 	return nil
 }
 
+// remainingNames returns the bounded number of directory names that may still
+// be enumerated, plus one probe entry so callers observe an over-limit
+// condition after reading only the remaining scan budget.
+func (l *scanLimits) remainingNames() int {
+	remaining := l.maxEntries - l.count
+	if remaining < 0 {
+		remaining = 0
+	}
+	return remaining + 1
+}
+
 type corruptItem struct {
 	Rel    string
 	Reason string
@@ -1776,7 +1818,7 @@ func scanOperationsDir(ctx context.Context, root *fsDir, scan *stateScan, lim *s
 		return err
 	}
 	defer opsDir.close()
-	names, err := opsDir.listNamesSorted()
+	names, err := opsDir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -1922,7 +1964,7 @@ func scanOneOperation(ctx context.Context, opDir *fsDir, id string, lim *scanLim
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		names, err := evDir.listNamesSorted()
+		names, err := evDir.listNamesSorted(ctx, lim.remainingNames())
 		if err != nil {
 			evDir.close()
 			return nil, nil, nil, err
@@ -2183,7 +2225,7 @@ func walkPinsDir(ctx context.Context, dir *fsDir, kind, prefix string, depth int
 	if depth > cfg.MaxDepth {
 		return errIO("pin scan exceeded maximum depth", nil)
 	}
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -2999,7 +3041,7 @@ func protectSourceStateRefs(ctx context.Context, stateRoot *fsDir, refs *cacheRe
 	}
 
 	lim := &scanLimits{maxEntries: cfg.MaxEntries, maxDepth: cfg.MaxDepth}
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -3100,7 +3142,7 @@ func validateSourceLocksDir(ctx context.Context, sourcesDir *fsDir, lim *scanLim
 	if err := checkPrivateSourceDir(rel, openedMeta); err != nil {
 		return err
 	}
-	names, err := lockDir.listNamesSorted()
+	names, err := lockDir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -3512,7 +3554,7 @@ func (cr *cacheRun) processRemovableTree(area string, protected map[string]bool)
 		return err
 	}
 	defer dir.close()
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -3587,7 +3629,7 @@ func (cr *cacheRun) clearOwnedDir(parent *fsDir, name, rel string, depth int) (b
 		return false, err
 	}
 	defer sub.close()
-	names, err := sub.listNamesSorted()
+	names, err := sub.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 	if err != nil {
 		return false, err
 	}
@@ -3666,7 +3708,7 @@ func (cr *cacheRun) processBlobs() ([]blobInfo, map[string]bool, error) {
 	}
 	defer dir.close()
 	var blobs []blobInfo
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3731,7 +3773,7 @@ func (cr *cacheRun) processBlobs() ([]blobInfo, map[string]bool, error) {
 // scanSha256Dir walks the canonical blobs/sha256/<2-lowercase-hex> shard
 // directories. Non-canonical entries are quarantined rather than followed.
 func (cr *cacheRun) scanSha256Dir(dir *fsDir, relPrefix string, blobs *[]blobInfo, corruptDigests map[string]bool) error {
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -3796,7 +3838,7 @@ func (cr *cacheRun) scanSha256Dir(dir *fsDir, relPrefix string, blobs *[]blobInf
 // two-character shard directory. The full digest is prefix+basename and must
 // equal the SHA-256 of the blob contents.
 func (cr *cacheRun) scanBlobPrefixDir(dir *fsDir, relPrefix, prefix string, blobs *[]blobInfo, corruptDigests map[string]bool) error {
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -3941,7 +3983,7 @@ func (cr *cacheRun) walkEntries(dir *fsDir, relPrefix string, depth int, blobs m
 	if depth > cr.oc.MaxDepth {
 		return errIO("entry scan exceeded maximum depth", nil)
 	}
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -4073,7 +4115,7 @@ func (cr *cacheRun) walkEntries(dir *fsDir, relPrefix string, depth int, blobs m
 }
 
 func (cr *cacheRun) walkAURRPCEntries(dir *fsDir, relPrefix string, blobs map[string]blobInfo, corruptDigests map[string]bool, referenced map[string]bool) error {
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -4233,7 +4275,7 @@ func (cr *cacheRun) computeUsage() (*CacheUsage, error) {
 		if depth > cr.oc.MaxDepth {
 			return errIO("usage scan exceeded maximum depth", nil)
 		}
-		names, err := dir.listNamesSorted()
+		names, err := dir.listNamesSorted(cr.ctx, cr.lim.remainingNames())
 		if err != nil {
 			return err
 		}
