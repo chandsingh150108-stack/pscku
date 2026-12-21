@@ -857,49 +857,6 @@ func clearEventFields(r *outputRecord) {
 	r.TargetNames = nil
 }
 
-func (r *outputRecord) truncateStrings(limit int) {
-	clip := func(s *string) {
-		if *s != "" {
-			*s = clipString(*s, limit)
-		}
-	}
-	clip(&r.Mode)
-	clip(&r.Profile)
-	clip(&r.Operation)
-	clip(&r.Result)
-	clip(&r.ErrorCode)
-	clip(&r.SourceKind)
-	clip(&r.SourceClass)
-	clip(&r.SourceID)
-	clip(&r.Sandbox)
-	clip(&r.Backend)
-	clip(&r.URLOrigin)
-	clip(&r.Path)
-	clip(&r.Action)
-	clip(&r.ApprovalKind)
-	clip(&r.ApprovalID)
-	clip(&r.Purpose)
-	clip(&r.PolicyVersion)
-	clip(&r.Scope)
-	clip(&r.DestinationClass)
-	clip(&r.Category)
-	clip(&r.Commit)
-	clip(&r.PackageBase)
-	clip(&r.ArtifactSHA256)
-	clip(&r.OverrideKind)
-}
-
-func clipNames(names []string, limit int) []string {
-	if len(names) == 0 {
-		return nil
-	}
-	out := make([]string, len(names))
-	for i, n := range names {
-		out[i] = clipString(n, limit)
-	}
-	return out
-}
-
 func sanitizeIntPtr(p *int) *int {
 	if p == nil {
 		return nil
@@ -1405,7 +1362,7 @@ func sanitizeOrigin(s string) string {
 	if len(s) > MaxInputBytes {
 		return MarkerURL
 	}
-	if s == MarkerURL || s == "<custom-source>" {
+	if s == MarkerURL {
 		return MarkerURL
 	}
 	if strings.ContainsAny(s, "\r\n\x00") {
