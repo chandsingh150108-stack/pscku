@@ -147,6 +147,7 @@ const (
 	CodeStateCorrupt           = "state.corrupt"
 	CodeCacheCorrupt           = "cache.corrupt"
 	CodeCacheLimit             = "cache.limit"
+	CodeLogsCorrupt            = "logs.corrupt"
 	CodeDoctorFindings         = "doctor.findings"
 
 	// Interrupted (exit 130).
@@ -233,6 +234,7 @@ var canonicalFamilies = map[string]string{
 	CodeStateCorrupt:           FamilyRuntime,
 	CodeCacheCorrupt:           FamilyRuntime,
 	CodeCacheLimit:             FamilyRuntime,
+	CodeLogsCorrupt:            FamilyRuntime,
 	CodeDoctorFindings:         FamilyRuntime,
 
 	// Interrupted.

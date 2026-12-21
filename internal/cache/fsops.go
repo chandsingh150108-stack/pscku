@@ -2,6 +2,7 @@ package cache
 
 import (
 	"crypto/rand"
+	"os"
 	"syscall"
 )
 
@@ -10,7 +11,7 @@ import (
 // absolute paths. Err is the result returned to the caller.
 type FSCall struct {
 	Op string // "openat","write","fchmod","fsync","fsyncdir","close",
-	// "fstat","renameat","unlinkat","random"
+	// "fstat","renameat","unlinkat","random","read","readdirent","flock","lstat"
 	Dir   string
 	Path  string
 	Flags int
@@ -23,17 +24,21 @@ type FSCall struct {
 // controls. Zero-valued function fields default to the real syscall/os
 // implementation. Trace, when non-nil, is invoked after every routed call.
 type FSOps struct {
-	OpenAt   func(dirfd int, name string, flags int, mode uint32) (int, error)
-	Write    func(fd int, p []byte) (int, error)
-	Fchmod   func(fd int, mode uint32) error
-	Fstat    func(fd int, stat *syscall.Stat_t) error
-	Fsync    func(fd int) error
-	FsyncDir func(dirfd int) error
-	Close    func(fd int) error
-	RenameAt func(oldDirfd int, oldName string, newDirfd int, newName string) error
-	UnlinkAt func(dirfd int, name string, flags int) error
-	Random   func(p []byte) (int, error)
-	Trace    func(FSCall)
+	OpenAt     func(dirfd int, name string, flags int, mode uint32) (int, error)
+	Write      func(fd int, p []byte) (int, error)
+	Fchmod     func(fd int, mode uint32) error
+	Fstat      func(fd int, stat *syscall.Stat_t) error
+	Fsync      func(fd int) error
+	FsyncDir   func(dirfd int) error
+	Close      func(fd int) error
+	RenameAt   func(oldDirfd int, oldName string, newDirfd int, newName string) error
+	UnlinkAt   func(dirfd int, name string, flags int) error
+	Random     func(p []byte) (int, error)
+	Read       func(fd int, p []byte) (int, error)
+	ReadDirent func(fd int, buf []byte) (int, error)
+	Flock      func(fd int, how int) error
+	Lstat      func(path string) (os.FileInfo, error)
+	Trace      func(FSCall)
 }
 
 const (
@@ -125,6 +130,33 @@ func DefaultFSOps() FSOps {
 		Random: func(p []byte) (int, error) {
 			return rand.Read(p)
 		},
+		Read: func(fd int, p []byte) (int, error) {
+			for {
+				n, err := syscall.Read(fd, p)
+				if err != syscall.EINTR {
+					return n, err
+				}
+			}
+		},
+		ReadDirent: func(fd int, buf []byte) (int, error) {
+			for {
+				n, err := syscall.ReadDirent(fd, buf)
+				if err != syscall.EINTR {
+					return n, err
+				}
+			}
+		},
+		Flock: func(fd int, how int) error {
+			for {
+				err := syscall.Flock(fd, how)
+				if err != syscall.EINTR {
+					return err
+				}
+			}
+		},
+		Lstat: func(path string) (os.FileInfo, error) {
+			return os.Lstat(path)
+		},
 	}
 }
 
@@ -165,6 +197,18 @@ func resolveFSOps(in *FSOps) FSOps {
 	}
 	if out.Random == nil {
 		out.Random = def.Random
+	}
+	if out.Read == nil {
+		out.Read = def.Read
+	}
+	if out.ReadDirent == nil {
+		out.ReadDirent = def.ReadDirent
+	}
+	if out.Flock == nil {
+		out.Flock = def.Flock
+	}
+	if out.Lstat == nil {
+		out.Lstat = def.Lstat
 	}
 	return out
 }

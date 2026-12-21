@@ -94,6 +94,7 @@ func TestCanonicalCodeMapping(t *testing.T) {
 		{CodeStateCorrupt, FamilyRuntime, ExitRuntime},
 		{CodeCacheCorrupt, FamilyRuntime, ExitRuntime},
 		{CodeCacheLimit, FamilyRuntime, ExitRuntime},
+		{CodeLogsCorrupt, FamilyRuntime, ExitRuntime},
 		{CodeDoctorFindings, FamilyRuntime, ExitRuntime},
 
 		// Interrupted.
