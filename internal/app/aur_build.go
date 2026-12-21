@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"pscku/internal/aurbuild"
 	"pscku/internal/aurgit"
@@ -252,12 +253,59 @@ func (a *App) cmdAURBuild(ctx context.Context, inv *invocation, operands []strin
 	if err != nil {
 		return outcome{fail: mapError(err)}
 	}
-	if _, err := a.deps.BuildRunner.RunInvocation(ctx, invoc); err != nil {
-		return outcome{fail: mapError(err)}
+
+	// Structured build events begin only after every gate above has passed,
+	// immediately before the sandbox invocation. The finish event is emitted
+	// exactly once by the deferred finalizer on every outcome.
+	sess := inv.logSession()
+	sess.buildStart(pkgbase, commit)
+	started := a.now()
+
+	var (
+		buildRes   buildsandbox.BuildResult
+		artifacts  []buildsandbox.Artifact
+		runErr     error
+		collectErr error
+		ended      time.Time
+		hasEnded   bool
+	)
+	defer func() {
+		end := ended
+		if !hasEnded {
+			end = a.now()
+		}
+		finalErr := runErr
+		if finalErr == nil {
+			finalErr = collectErr
+		}
+		result, errorCode := classifyFinishResult(finalErr)
+		var artifactCount *int
+		if finalErr == nil {
+			n := len(artifacts)
+			artifactCount = &n
+		}
+		sess.buildFinish(
+			pkgbase,
+			commit,
+			result,
+			errorCode,
+			elapsedMS(started, end),
+			includeExitCode(buildRes.ExitCode, runErr),
+			artifactCount,
+		)
+	}()
+
+	buildRes, runErr = a.deps.BuildRunner.RunInvocation(ctx, invoc)
+	if runErr != nil {
+		ended = a.now()
+		hasEnded = true
+		return outcome{fail: mapError(runErr)}
 	}
-	artifacts, err := buildsandbox.CollectArtifacts(outputDir, buildsandbox.DefaultArtifactPolicy(packageNames))
-	if err != nil {
-		return outcome{fail: mapError(err)}
+	artifacts, collectErr = buildsandbox.CollectArtifacts(outputDir, buildsandbox.DefaultArtifactPolicy(packageNames))
+	ended = a.now()
+	hasEnded = true
+	if collectErr != nil {
+		return outcome{fail: mapError(collectErr)}
 	}
 	approvalKey := aurreview.ApprovalKey(pkgbase, commit)
 	data := AURBuildData{
