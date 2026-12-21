@@ -365,7 +365,7 @@ func TestLeadingDashRuleAndBooleanRejection(t *testing.T) {
 	})
 
 	t.Run("empty values rejected", func(t *testing.T) {
-		specs := []string{"--color", "--config", "--profile", "--root", "--plan-digest", "--source", "--kind", "--fingerprint", "--allowed-origin", "--key-file", "--commit", "--acknowledge-operation", "--resolution"}
+		specs := []string{"--color", "--config", "--profile", "--root", "--plan-digest", "--source", "--kind", "--fingerprint", "--allowed-origin", "--key-file", "--commit", "--acknowledge-operation", "--resolution", "--keep"}
 		for _, opt := range specs {
 			argv := []string{"source", "add", "id", "loc", opt + "="}
 			if opt != "--kind" && opt != "--fingerprint" && opt != "--allowed-origin" && opt != "--key-file" {
@@ -469,12 +469,29 @@ func TestUnknownCommandsFlagsAndSuggestions(t *testing.T) {
 		if !strings.Contains(err.Hint, "--json") {
 			t.Fatalf("hint = %q, want --json suggestion", err.Hint)
 		}
-		for _, removed := range []string{"--aur", "--no-aur", "--recursive", "--no-save", "--include-foreign", "--include-optional", "--allow-stale"} {
+		for _, removed := range []string{"--aur", "--no-aur", "--recursive", "--no-save", "--allow-stale"} {
 			_, err := parseMustErr(t, []string{"remove", "foo", removed}, CodeUnknownFlag, ExitUsage)
 			if err.Hint == "" {
 				t.Fatalf("%s has empty hint", removed)
 			}
 		}
+		// --include-foreign and --include-optional are now known options: they
+		// require --orphans on remove and are unsupported elsewhere.
+		for _, opt := range []string{"--include-foreign", "--include-optional", "--keep"} {
+			argv := []string{"remove", "foo", opt}
+			if opt == "--keep" {
+				argv = []string{"remove", "foo", "--keep", "bar"}
+			}
+			_, err := parseMustErr(t, argv, CodeMissingArgument, ExitUsage)
+			if err.Details["missing"] != "--orphans" {
+				t.Fatalf("%s missing detail = %#v, want --orphans", opt, err.Details["missing"])
+			}
+			if opt != "--keep" {
+				parseMustErr(t, []string{"search", "foo", opt}, CodeUnsupportedFlag, ExitUsage)
+			}
+		}
+		parseMustOK(t, []string{"remove", "--orphans"})
+		parseMustOK(t, []string{"remove", "--orphans", "--include-foreign", "--include-optional", "--keep", "bar"})
 		_, err = parseMustErr(t, []string{"list", "-q"}, CodeUnknownFlag, ExitUsage)
 		if !strings.Contains(err.Hint, "-h") {
 			t.Fatalf("short option hint = %q, want mention of -h", err.Hint)
@@ -787,7 +804,11 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 	}
 	// mutations
 	for _, command := range []string{"install", "remove", "upgrade"} {
-		allowed := allowedBase(append(append([]string{}, configGroup...), "--offline", "--root", "--dry-run", "--yes", "--plan-digest")...)
+		extra := append(append([]string{}, configGroup...), "--offline", "--root", "--dry-run", "--yes", "--plan-digest")
+		if command == "remove" {
+			extra = append(extra, "--orphans", "--include-foreign", "--include-optional", "--keep")
+		}
+		allowed := allowedBase(extra...)
 		matrix[command] = expect{allowed: allowed, sourceMutation: true}
 	}
 	// read-only local database/doctor queries
@@ -841,8 +862,8 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 		t.Fatalf("matrix entries = %d, want %d", len(matrix), len(commands))
 	}
 	options := AllOptions()
-	if len(options) != 29 {
-		t.Fatalf("option count = %d, want 29", len(options))
+	if len(options) != 33 {
+		t.Fatalf("option count = %d, want 33", len(options))
 	}
 
 	for _, cmd := range commands {
@@ -968,6 +989,7 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 		{"aur", "build", "pkg", "--commit", sha64, "--allow-network"},
 		{"source", "add", "id", "loc", "--fingerprint", fp40, "--kind", "manifest", "--allowed-origin", "https://example.invalid", "--key-file", "/tmp/key.asc"},
 		{"install", "foo", "--dry-run", "--yes", "--plan-digest", planDigest},
+		{"remove", "--orphans", "--include-foreign", "--include-optional", "--keep", "foo"},
 		{"repair", "--acknowledge-operation", "op-1", "--resolution", "no-change-verified"},
 		{"version", "--dry-run"},
 		{"help", "--dry-run"},
@@ -1255,8 +1277,8 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	}
 
 	options := AllOptions()
-	if len(options) != 29 {
-		t.Fatalf("options = %d, want 29", len(options))
+	if len(options) != 33 {
+		t.Fatalf("options = %d, want 33", len(options))
 	}
 	optNames := make(map[string]bool)
 	shortCount := 0
@@ -1284,14 +1306,14 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	if shortCount != 1 {
 		t.Fatalf("short option count = %d, want 1 (-h)", shortCount)
 	}
-	for _, name := range []string{"--fingerprint", "--allowed-origin", "--key-file"} {
+	for _, name := range []string{"--fingerprint", "--allowed-origin", "--key-file", "--keep"} {
 		spec, ok := LookupOption(name)
 		if !ok || !spec.Repeatable {
 			t.Fatalf("option %s should be repeatable", name)
 		}
 	}
 	for _, opt := range options {
-		wantRepeatable := opt.Name == "--fingerprint" || opt.Name == "--allowed-origin" || opt.Name == "--key-file"
+		wantRepeatable := opt.Name == "--fingerprint" || opt.Name == "--allowed-origin" || opt.Name == "--key-file" || opt.Name == "--keep"
 		if opt.Repeatable != wantRepeatable {
 			t.Fatalf("option %s repeatable = %v, want %v", opt.Name, opt.Repeatable, wantRepeatable)
 		}
@@ -1438,8 +1460,10 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 			if again.Text != spaceTopic.Text || again.Topic != spaceTopic.Topic {
 				t.Fatal("ResolveHelp is not deterministic")
 			}
-			if !strings.Contains(spaceTopic.Text, cmd.Usage) {
-				t.Fatalf("help for %q missing usage %q:\n%s", cmd.Dotted, cmd.Usage, spaceTopic.Text)
+			for _, usageLine := range strings.Split(cmd.Usage, "\n") {
+				if !strings.Contains(spaceTopic.Text, "  "+usageLine+"\n") {
+					t.Fatalf("help for %q missing usage %q:\n%s", cmd.Dotted, usageLine, spaceTopic.Text)
+				}
 			}
 			if strings.HasPrefix(cmd.Dotted, "source.") && strings.Contains(spaceTopic.Text, "--config") {
 				t.Fatalf("source help for %q should not advertise --config", cmd.Dotted)
@@ -1461,6 +1485,23 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 				}
 				if strings.Contains(spaceTopic.Text, "--commit") || strings.Contains(spaceTopic.Text, "--allow-network") {
 					t.Fatal("install help includes AUR-only option")
+				}
+			case "remove":
+				for _, want := range []string{
+					"pscku remove <pkg>... [options]",
+					"pscku remove --orphans [--include-foreign] [--include-optional] [--keep <pkg>]... [options]",
+					"--orphans", "--include-foreign", "--include-optional", "--keep",
+					"protected-root orphan cleanup mode", "orphan-only opt-in", "repeatable", "requires --orphans",
+					"read-only preview",
+				} {
+					if !strings.Contains(spaceTopic.Text, want) {
+						t.Fatalf("remove help missing %q:\n%s", want, spaceTopic.Text)
+					}
+				}
+				for _, deny := range []string{"--recursive", "--no-save", "--noconfirm", "--nosave", "--nodeps", "-Rns"} {
+					if strings.Contains(spaceTopic.Text, deny) {
+						t.Fatalf("remove help advertises forbidden %q:\n%s", deny, spaceTopic.Text)
+					}
 				}
 			case "source.add":
 				for _, flag := range []string{"--kind", "--fingerprint", "--allowed-origin", "--key-file"} {

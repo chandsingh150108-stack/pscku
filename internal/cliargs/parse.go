@@ -16,11 +16,15 @@
 //  3. repeated-option and cross-option conflicts (usage.conflict);
 //  4. pre-config policy exceptions (--source external|aur on a mutating
 //     command and --kind pacman-repo);
-//  5. command/option applicability (usage.unsupported_flag);
-//  6. required option dependencies and option-level required options.
+//  5. command/option applicability (usage.unsupported_flag), including
+//     --root combined with --orphans on remove;
+//  6. required option dependencies and option-level required options
+//     (usage.missing_argument), including orphan-only options requiring
+//     --orphans on remove.
 //
-// No operand target validation (Section 5) is performed here; operands are
-// returned verbatim for the caller's operand-validation layer.
+// No operand target or --keep value validation (Section 5 / v0.5 step 9) is
+// performed here; operands, raw --keep occurrences, and their argument/value
+// indexes are returned verbatim for the caller's validation layer.
 package cliargs
 
 import (
@@ -190,6 +194,49 @@ type Options struct {
 	AcknowledgeSet       bool
 	Resolution           string
 	ResolutionSet        bool
+
+	// Orphan-mode options (v0.5 remove --orphans).
+	Orphans         bool
+	IncludeForeign  bool
+	IncludeOptional bool
+	// Keep retains the raw --keep values in occurrence order, including
+	// duplicates and values that fail package-name validation or raw bounds.
+	// Step-9 validation, deduplication, and caps belong to the caller.
+	Keep []string
+
+	// Occurrences retains one record per recognized option occurrence in argv
+	// order with argument/value index metadata for later validation steps.
+	Occurrences []OptionOccurrence
+	// KeepArguments retains raw --keep occurrences with their 1-based value
+	// occurrence indexes before deduplication or bounds validation.
+	KeepArguments []KeepArgument
+}
+
+// OptionOccurrence records one recognized option occurrence together with the
+// 1-based argv indexes needed by caller validation steps.
+type OptionOccurrence struct {
+	Name  string
+	Value string
+	// ArgumentIndex is the 1-based argv index of the option token.
+	ArgumentIndex int
+	// ValueIndex is the 1-based ordinal among occurrences of this option
+	// (1 for the first occurrence, 2 for the second, and so on).
+	ValueIndex int
+	// ValueArgumentIndex is the 1-based argv index of a separate-form value
+	// token; it is 0 when the value was attached with '=' or the option is a
+	// flag.
+	ValueArgumentIndex int
+}
+
+// KeepArgument records one raw --keep occurrence. ValueIndex is the 1-based
+// keep occurrence used in usage.invalid_target details; ArgumentIndex is the
+// 1-based argv index of the --keep token; ValueArgumentIndex is the 1-based
+// argv index of a separate value token (0 when supplied with '=').
+type KeepArgument struct {
+	Value              string
+	ValueIndex         int
+	ArgumentIndex      int
+	ValueArgumentIndex int
 }
 
 // EffectiveColor returns the effective color mode touched by CLI option
@@ -232,8 +279,11 @@ type Result struct {
 	IsGroup     bool
 	Options     Options
 	Operands    []string
-	Help        *HelpTopic
-	Terminated  bool
+	// OperandIndexes holds the 1-based argv argument index for each operand in
+	// Operands order so callers can emit exact argument_index details.
+	OperandIndexes []int
+	Help           *HelpTopic
+	Terminated     bool
 }
 
 // JSONRequested reports whether --json was recognized by the argv pre-scan.
@@ -444,7 +494,7 @@ var optionSpecs = []OptionSpec{
 	{
 		Name:        "--dry-run",
 		Arity:       OptionFlag,
-		Description: "Produce a read-only plan without confirmation, elevation, or durable mutation.",
+		Description: "Produce a read-only preview without confirmation, elevation, or durable mutation.",
 	},
 	{
 		Name:        "--yes",
@@ -457,6 +507,29 @@ var optionSpecs = []OptionSpec{
 		ValueName:         "<sha256:64-hex>",
 		RejectLeadingDash: true,
 		Description:       "Bind execution or dry-run comparison to a prior plan_digest.",
+	},
+	{
+		Name:        "--orphans",
+		Arity:       OptionFlag,
+		Description: "Select the protected-root orphan cleanup mode on remove; takes zero operands and rejects --root.",
+	},
+	{
+		Name:        "--include-foreign",
+		Arity:       OptionFlag,
+		Description: "Allow removal of foreign packages as an orphan-only opt-in; requires --orphans.",
+	},
+	{
+		Name:        "--include-optional",
+		Arity:       OptionFlag,
+		Description: "Allow removal of optional dependencies as an orphan-only opt-in; requires --orphans.",
+	},
+	{
+		Name:              "--keep",
+		Arity:             OptionValue,
+		Repeatable:        true,
+		ValueName:         "<pkg>",
+		RejectLeadingDash: true,
+		Description:       "Protect exact installed package names as repeatable orphan-only roots; requires --orphans.",
 	},
 	{
 		Name:          "--source",
@@ -569,12 +642,13 @@ var commandSpecs = []CommandSpec{
 		Mutating: true,
 	},
 	{
-		Path:     []string{"remove"},
-		Name:     "remove",
-		Dotted:   "remove",
-		Summary:  "Plan or remove exact installed package names",
-		Usage:    "pscku remove <pkg>... [options]",
-		Operands: "<pkg>... (one or more exact installed package names)",
+		Path:    []string{"remove"},
+		Name:    "remove",
+		Dotted:  "remove",
+		Summary: "Plan or remove exact installed package names",
+		Usage: "pscku remove <pkg>... [options]\n" +
+			"pscku remove --orphans [--include-foreign] [--include-optional] [--keep <pkg>]... [options]",
+		Operands: "<pkg>... (one or more exact installed package names; remove --orphans takes zero operands)",
 		Mutating: true,
 	},
 	{
@@ -1030,6 +1104,14 @@ func applicabilityFor(optionName, command string) Applicability {
 		default:
 			return ApplicabilityUnsupported
 		}
+	case "--orphans", "--include-foreign", "--include-optional", "--keep":
+		if isHelpOrVersionCommand(command) {
+			return ApplicabilityIgnored
+		}
+		if command == "remove" {
+			return ApplicabilityAllowed
+		}
+		return ApplicabilityUnsupported
 	case "--yes", "--plan-digest":
 		if isHelpOrVersionCommand(command) {
 			return ApplicabilityIgnored
@@ -1134,9 +1216,11 @@ type positional struct {
 }
 
 type occurrence struct {
-	spec  *OptionSpec
-	value string
-	index int
+	spec          *OptionSpec
+	value         string
+	index         int
+	valueIndex    int
+	valueArgIndex int // 1-based argv index of separate value token; 0 attached/flag
 }
 
 func prescanFlag(argv []string, flag string) bool {
@@ -1171,6 +1255,17 @@ func parseInto(argv []string, res *Result, jsonPre bool) *Error {
 	var occurrences []occurrence
 	var positionals []positional
 	terminated := false
+	occCounts := make(map[string]int, len(optionSpecs))
+	recordOccurrence := func(spec *OptionSpec, value string, index, valueArgIndex int) {
+		occCounts[spec.Name]++
+		occurrences = append(occurrences, occurrence{
+			spec:          spec,
+			value:         value,
+			index:         index,
+			valueIndex:    occCounts[spec.Name],
+			valueArgIndex: valueArgIndex,
+		})
+	}
 
 	for i := 0; i < len(argv); i++ {
 		token := argv[i]
@@ -1207,12 +1302,13 @@ func parseInto(argv []string, res *Result, jsonPre bool) *Error {
 					})
 					continue
 				}
-				occurrences = append(occurrences, occurrence{spec: specPtr, index: i})
+				recordOccurrence(specPtr, "", i, 0)
 				continue
 			}
 
 			optionIndex := i
 			var value string
+			valueArgIndex := 0
 			if hasValue {
 				value = raw
 			} else {
@@ -1225,18 +1321,19 @@ func parseInto(argv []string, res *Result, jsonPre bool) *Error {
 				}
 				i++
 				value = argv[i]
+				valueArgIndex = i + 1
 			}
 			normalized, verr := validateOptionValue(spec, value, optionIndex)
 			if verr != nil {
 				syntaxErrs = append(syntaxErrs, indexedError{index: optionIndex, err: verr})
 				continue
 			}
-			occurrences = append(occurrences, occurrence{spec: specPtr, value: normalized, index: optionIndex})
+			recordOccurrence(specPtr, normalized, optionIndex, valueArgIndex)
 			continue
 		}
 		if strings.HasPrefix(token, "-") {
 			if token == "-h" {
-				occurrences = append(occurrences, occurrence{spec: optionByName["--help"], index: i})
+				recordOccurrence(optionByName["--help"], "", i, 0)
 				continue
 			}
 			if strings.HasPrefix(token, "-h=") {
@@ -1273,6 +1370,7 @@ func parseInto(argv []string, res *Result, jsonPre bool) *Error {
 	var groupIndex = -1
 	var cmdErr *indexedError
 	var operands []string
+	var operandPositionals []positional
 
 	if len(positionals) > 0 {
 		top := positionals[0]
@@ -1301,7 +1399,8 @@ func parseInto(argv []string, res *Result, jsonPre bool) *Error {
 					}
 				} else {
 					commandPath = append([]string(nil), full.Path...)
-					operands = positionalTokens(positionals[2:])
+					operandPositionals = positionals[2:]
+					operands = positionalTokens(operandPositionals)
 					res.CommandPath = append([]string(nil), commandPath...)
 					res.Command = full.Dotted
 					res.IsGroup = false
@@ -1310,13 +1409,15 @@ func parseInto(argv []string, res *Result, jsonPre bool) *Error {
 		} else {
 			full := topSpec.command
 			commandPath = append([]string(nil), full.Path...)
-			operands = positionalTokens(positionals[1:])
+			operandPositionals = positionals[1:]
+			operands = positionalTokens(operandPositionals)
 			res.CommandPath = append([]string(nil), commandPath...)
 			res.Command = full.Dotted
 			res.IsGroup = false
 		}
 	}
 	res.Operands = operands
+	res.OperandIndexes = positionalIndexes(operandPositionals)
 
 	// --help wins over all non-command-path validation once the selected path
 	// is valid (root, group, or command). An unknown command path still wins.
@@ -1391,7 +1492,7 @@ func parseInto(argv []string, res *Result, jsonPre bool) *Error {
 	}
 
 	// 4. Required option dependencies and option-level required options.
-	if derr := checkOptionDependencies(&res.Options, res.Command); derr != nil {
+	if derr := checkOptionDependencies(&res.Options, res.Command, occurrences); derr != nil {
 		return derr
 	}
 
@@ -1406,6 +1507,17 @@ func positionalTokens(in []positional) []string {
 	out := make([]string, len(in))
 	for i := range in {
 		out[i] = in[i].token
+	}
+	return out
+}
+
+func positionalIndexes(in []positional) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int, len(in))
+	for i := range in {
+		out[i] = in[i].index + 1
 	}
 	return out
 }
@@ -1450,6 +1562,13 @@ func applyHelpOutcome(res *Result, commandPath []string, groupPathOnly bool) *Er
 func buildOptions(opts *Options, occurrences []occurrence, jsonPre bool) {
 	opts.JSON = jsonPre
 	for _, occ := range occurrences {
+		opts.Occurrences = append(opts.Occurrences, OptionOccurrence{
+			Name:               occ.spec.Name,
+			Value:              occ.value,
+			ArgumentIndex:      occ.index + 1,
+			ValueIndex:         occ.valueIndex,
+			ValueArgumentIndex: occ.valueArgIndex,
+		})
 		switch occ.spec.Name {
 		case "--help":
 			opts.Help = true
@@ -1488,6 +1607,20 @@ func buildOptions(opts *Options, occurrences []occurrence, jsonPre bool) {
 		case "--plan-digest":
 			opts.PlanDigest = occ.value
 			opts.DigestSet = true
+		case "--orphans":
+			opts.Orphans = true
+		case "--include-foreign":
+			opts.IncludeForeign = true
+		case "--include-optional":
+			opts.IncludeOptional = true
+		case "--keep":
+			opts.Keep = append(opts.Keep, occ.value)
+			opts.KeepArguments = append(opts.KeepArguments, KeepArgument{
+				Value:              occ.value,
+				ValueIndex:         occ.valueIndex,
+				ArgumentIndex:      occ.index + 1,
+				ValueArgumentIndex: occ.valueArgIndex,
+			})
 		case "--source":
 			opts.Source = occ.value
 			opts.SourceSet = true
@@ -1599,7 +1732,26 @@ func checkPreConfigPolicy(opts *Options, command string) *Error {
 }
 
 func checkApplicability(occurrences []occurrence, command string) *Error {
+	hasOrphans := false
 	for _, occ := range occurrences {
+		if occ.spec.Name == "--orphans" {
+			hasOrphans = true
+			break
+		}
+	}
+	for _, occ := range occurrences {
+		if command == "remove" && hasOrphans && occ.spec.Name == "--root" {
+			return usageError(
+				CodeUnsupportedFlag,
+				"option '--root' is not supported with '--orphans'",
+				"orphan cleanup runs only against the host root; remove --root or omit --orphans",
+				map[string]any{
+					"command":        command,
+					"option":         "--root",
+					"argument_index": occ.index + 1,
+				},
+			)
+		}
 		rel := applicabilityFor(occ.spec.Name, command)
 		switch rel {
 		case ApplicabilityAllowed:
@@ -1653,8 +1805,33 @@ func unsupportedFlagHint(command, option string) string {
 	return fmt.Sprintf("run 'pscku help %s' to see the options accepted by this command", command)
 }
 
-func checkOptionDependencies(opts *Options, command string) *Error {
+func checkOptionDependencies(opts *Options, command string, occurrences []occurrence) *Error {
 	switch command {
+	case "remove":
+		if !opts.Orphans {
+			var earliest *occurrence
+			for i := range occurrences {
+				switch occurrences[i].spec.Name {
+				case "--include-foreign", "--include-optional", "--keep":
+					if earliest == nil || occurrences[i].index < earliest.index {
+						earliest = &occurrences[i]
+					}
+				}
+			}
+			if earliest != nil {
+				return usageError(
+					CodeMissingArgument,
+					fmt.Sprintf("option %s requires '--orphans' on 'remove'", quoteToken(earliest.spec.Name)),
+					"add --orphans to select orphan cleanup mode, or remove the orphan-only option",
+					map[string]any{
+						"command":        "remove",
+						"option":         earliest.spec.Name,
+						"missing":        "--orphans",
+						"argument_index": earliest.index + 1,
+					},
+				)
+			}
+		}
 	case "repair":
 		hasAction := opts.Checkpoint || opts.Quarantine || opts.ReleasePins ||
 			opts.CacheMaintenance || opts.AcknowledgeSet
@@ -2081,13 +2258,11 @@ func unknownSubcommandError(group, sub string, index int) *Error {
 }
 
 var removedOptionHints = map[string]string{
-	"--aur":              "AUR work is selected only through the 'pscku aur' command group",
-	"--no-aur":           "AUR work is selected only through the 'pscku aur' command group",
-	"--recursive":        "recursive remove is deferred and not a v1 option",
-	"--no-save":          "no-save remove is deferred and not a v1 option",
-	"--include-foreign":  "include-foreign is deferred and not a v1 option",
-	"--include-optional": "include-optional is deferred and not a v1 option",
-	"--allow-stale":      "stale metadata overrides are not supported in v1",
+	"--aur":         "AUR work is selected only through the 'pscku aur' command group",
+	"--no-aur":      "AUR work is selected only through the 'pscku aur' command group",
+	"--recursive":   "recursive remove is deferred and not a v1 option",
+	"--no-save":     "no-save remove is deferred and not a v1 option",
+	"--allow-stale": "stale metadata overrides are not supported in v1",
 }
 
 func optionNames() []string {
@@ -2455,7 +2630,10 @@ func buildCommandHelp(spec *CommandSpec) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "pscku %s - %s\n\n", strings.Join(spec.Path, " "), spec.Summary)
 	b.WriteString("Usage:\n")
-	fmt.Fprintf(&b, "  %s\n\n", spec.Usage)
+	for _, line := range strings.Split(spec.Usage, "\n") {
+		fmt.Fprintf(&b, "  %s\n", line)
+	}
+	b.WriteString("\n")
 	if spec.Operands != "" {
 		b.WriteString("Operands:\n")
 		fmt.Fprintf(&b, "  %s\n\n", spec.Operands)

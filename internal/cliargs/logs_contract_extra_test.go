@@ -75,6 +75,8 @@ func extraLogsOptionTokens(t *testing.T, spec OptionSpec) []string {
 		return []string{"--acknowledge-operation", "op-1"}
 	case "--resolution":
 		return []string{"--resolution", "no-change-verified"}
+	case "--keep":
+		return []string{"--keep", "foo"}
 	}
 	t.Fatalf("logs contract tests missing valid value token for option %q", spec.Name)
 	return nil
@@ -463,7 +465,7 @@ func TestLogsExtraHelpFormsAndExactRequirements(t *testing.T) {
 						if !strings.Contains(text, "\n  --dry-run") {
 							t.Fatalf("purge help does not advertise --dry-run option:\n%s", text)
 						}
-						if !strings.Contains(text, "Produce a read-only plan without confirmation, elevation, or durable mutation.") {
+						if !strings.Contains(text, "Produce a read-only preview without confirmation, elevation, or durable mutation.") {
 							t.Fatalf("purge help missing --dry-run read-only description:\n%s", text)
 						}
 					} else {
