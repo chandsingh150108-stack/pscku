@@ -96,6 +96,10 @@ type Config struct {
 	// IsLeased reports whether digest is covered by an active lease. It is
 	// consulted before deleting a blob and fails closed on error.
 	IsLeased func(digest string) (bool, error)
+
+	// FSOps injects filesystem operations for the new read-only/mutation
+	// helpers. Nil uses DefaultFSOps().
+	FSOps *FSOps
 }
 
 // BlobInfo identifies verified immutable blob bytes.
