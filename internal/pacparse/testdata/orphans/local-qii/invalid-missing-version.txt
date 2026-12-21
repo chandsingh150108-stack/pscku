@@ -1,0 +1,7 @@
+Name            : missing-demo
+Architecture    : x86_64
+Provides        : None
+Depends On      : None
+Optional Deps   : None
+Install Reason  : Explicitly installed
+Backup Files    : None

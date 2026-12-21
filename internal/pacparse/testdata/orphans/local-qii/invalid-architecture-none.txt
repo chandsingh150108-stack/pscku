@@ -1,0 +1,8 @@
+Name            : arch-none
+Version         : 1.0-1
+Architecture    : None
+Provides        : None
+Depends On      : None
+Optional Deps   : None
+Install Reason  : Explicitly installed
+Backup Files    : None

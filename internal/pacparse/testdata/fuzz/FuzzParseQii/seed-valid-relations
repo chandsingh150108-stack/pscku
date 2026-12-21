@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Name : demo\nVersion : 2:1.2.3-4\nArchitecture : any\nProvides : demo=2:1.2.3-4  virt=1.2-1\nDepends On : lib>=1.0  other=2:3.4-5\nOptional Deps : opt>=1: feature [installed: 3:4.5-6]\nInstall Reason : Installed as a dependency for another package\nBackup Files : /etc/demo/conf [unreadable]\n")

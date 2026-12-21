@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Name : demo\nVersion : 1.0-1\nArchitecture : x86_64\nDescription : bad\x1bvalue\n")

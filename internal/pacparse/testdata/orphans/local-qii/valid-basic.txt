@@ -1,0 +1,45 @@
+Name            : app
+Version         : 1.0-1
+Description     : Fixture package
+Architecture    : x86_64
+URL             : https://example.invalid/pkg
+Licenses        : MIT
+Groups          : None
+Provides        : app=1.0-1
+Depends On      : lib>=1.0  zlib
+Optional Deps   : None
+Required By     : None
+Optional For    : None
+Conflicts With  : None
+Replaces        : None
+Installed Size  : 100.00 KiB
+Packager        : Fixture Builder <fixture@example.invalid>
+Build Date      : Tue Dec 22 00:00:00 2026
+Install Date    : Tue Dec 22 00:00:01 2026
+Install Reason  : Explicitly installed
+Install Script  : No
+Validated By    : Signature
+Backup Files    : None
+
+Name            : lib
+Version         : 1:2.3.4-5
+Description     : Fixture package
+Architecture    : x86_64
+URL             : https://example.invalid/pkg
+Licenses        : MIT
+Groups          : None
+Provides        : lib.so=1-64
+Depends On      : None
+Optional Deps   : None
+Required By     : None
+Optional For    : None
+Conflicts With  : None
+Replaces        : None
+Installed Size  : 100.00 KiB
+Packager        : Fixture Builder <fixture@example.invalid>
+Build Date      : Tue Dec 22 00:00:00 2026
+Install Date    : Tue Dec 22 00:00:01 2026
+Install Reason  : Installed as a dependency for another package
+Install Script  : No
+Validated By    : Signature
+Backup Files    : None

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("zlib\nbase\nbase\nfoo@bar_baz+1\nUpper-Case\n")

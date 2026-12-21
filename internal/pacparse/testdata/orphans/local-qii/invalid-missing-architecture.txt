@@ -1,0 +1,7 @@
+Name            : missing-demo
+Version         : 1.0-1
+Provides        : None
+Depends On      : None
+Optional Deps   : None
+Install Reason  : Explicitly installed
+Backup Files    : None

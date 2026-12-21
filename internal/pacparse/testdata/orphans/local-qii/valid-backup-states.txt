@@ -1,0 +1,11 @@
+Name            : backup-demo
+Version         : 1.0-1
+Architecture    : x86_64
+Provides        : None
+Depends On      : None
+Optional Deps   : None
+Install Reason  : Installed as a dependency for another package
+Backup Files    : /etc/demo/modified.conf [modified]
+                /etc/demo/unmodified.conf [unmodified]
+                /etc/demo/unreadable.conf [unreadable]
+                /etc/demo/missing.conf [missing]

@@ -1,0 +1,10 @@
+Name            : demo
+Version         : 2:1.2.3-4
+Architecture    : any
+Provides        : demo=2:1.2.3-4  virt=1.2-1  bare
+Depends On      : lib>=1.0  other=2:3.4-5  plain
+Optional Deps   : opt>=1: feature one
+                opt2=2.0-1: feature two [installed]
+                tool: no version constraint [installed: 3:4.5-6]
+Install Reason  : Installed as a dependency for another package
+Backup Files    : None

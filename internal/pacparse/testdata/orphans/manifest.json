@@ -1,0 +1,485 @@
+{
+  "schema": "pscku.pacparse.orphans.fixtures.v1",
+  "files": [
+    {
+      "path": "local-qii/invalid-architecture-none.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "808a6b4ca79bfc530eb103186059bc816a9beaa537fac89a68e5f59b90932acf",
+      "size": 206,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-backup-suffix.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "3dc43ee2f55002c6ca903049b8845b351b485995b54945243d93701edd13f0e9",
+      "size": 229,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-continuation-scalar.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "bbde4c73d66cfc5c28e0a944deebb682f468162c8eb141a83d641cbcc749fdf9",
+      "size": 232,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-control.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "83eb87bcc70880a6a9d6665b05c6e852b33f5549aa9e25d5b93a877b229fa276",
+      "size": 244,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-duplicate-field.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "3ceab156e66f84874b29117b2ba69cf270556b6c956edced01acfe9676c822a8",
+      "size": 237,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-duplicate-package.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "0dc33017bc264adcc88aa216a73c3bbfd05378701bd7b2adfe3cd5dc5cad9014",
+      "size": 423,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-architecture.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "e637cb6d5227e6d59bd417462cee1e58955a18a267a26467621d6262861ded95",
+      "size": 186,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-backup.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "b961649ddc260addcb5156f5b163709b319a0b32fa24635ae48840292ee078f5",
+      "size": 188,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-depends.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "4c713272b25698a20559fee311340d046467284f65fe92912d4a04fcbc48ecf8",
+      "size": 188,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-name.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "1f592b1123d92e95891e9d154a6ff1a4fccd735a9e6a4265cec8243d32e185e6",
+      "size": 180,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-optdepends.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "8d73e6aa75a65da49fa7810b926561d2d97766b9350293849bd69821bcb4bcb9",
+      "size": 188,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-provides.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "681dc9c5d00a8134d0c2f0b091151a58c73b1738c15fe8c4d118914d0ce5d296",
+      "size": 188,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-reason.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "1482026379dc283865a537ec4a96d76e7d039d0779cf6b182de9bcdc70eb2de2",
+      "size": 172,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-missing-version.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "be4b919133255b22b57a20c01774d3969ee8f818e96c51e7feabc33aefb7c1d3",
+      "size": 187,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-optional-desc-too-long.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "0dadf40f8ed9dd5a53d4044886e7616b4ca7d8a21e1b2e524fcb8a6a116ac573",
+      "size": 4306,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-optional-marker.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "57a4a00c9e564dad3ed68ac509e633f1fceea7d8f12a5874a1972aa1b8306e69",
+      "size": 231,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/invalid-utf8.bin",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "fa9bc29e0be9a30af3b0bb867f4d683aa31e01b625e874ae4e3ff51a54ccfd17",
+      "size": 238,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/valid-backup-states.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "f915d33471f1867bbdaa781872d52a8caef8cb21ee95f40c2ef9c9626ed57904",
+      "size": 424,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/valid-basic.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "5feda196aaf47f9ef134ae1ad49e99fcb51e5028abaab4458999174af87c686a",
+      "size": 1338,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/valid-installed-markers.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "f3c94a7c9119b5714d25ce75e343dc54961ac50eb2b4f624b4ec0b0d5343e994",
+      "size": 387,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/valid-none-sentinels.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "aa806a6db3a67ca51ad7b97e654481a23d599b146db349419027046b235cd36c",
+      "size": 345,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/valid-optdepends-provides.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "2153a20ea40abf5eb773d621cf9ef28967494435d7d4244d85deef415d33bd36",
+      "size": 415,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "local-qii/valid-unknown-reason.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Qii --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "5f306f1aee8af0b7e4b8cc220ae9a726644480d8610a35efc3415a6232e7921e",
+      "size": 207,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "sync-slq/invalid-control.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Slq --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "bfc00cecf787c02cd7a0725ad98550849b9d6497e610296477e5db848d111891",
+      "size": 11,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "sync-slq/invalid-empty-line.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Slq --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "6e987ee8f6da0ddae8ee48f530ed49166eee7e1bcbdccd3fca2831556959a601",
+      "size": 11,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "sync-slq/invalid-name.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Slq --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "d704c9ea56f26f6e9f80cdd406d4ef9fa4a74b95443a63114d6c258926837f45",
+      "size": 8,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "sync-slq/invalid-utf8.bin",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Slq --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "7cc9bb68bdd3dbbceaebf79524b1dda176c40ba28ed3926471494fa103a1c27a",
+      "size": 14,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "sync-slq/invalid-whitespace.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Slq --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "5362008ac8ca1d747fe35ce7d500306a7d47f9a74506f70ced37d983f56a293c",
+      "size": 6,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "sync-slq/valid-duplicate-names.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Slq --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "76c47e62a7f3f5d590f01a771d227f865401aa0910641ef7343362cbbfa5753b",
+      "size": 20,
+      "creation_date": "2026-12-22"
+    },
+    {
+      "path": "sync-slq/valid-names.txt",
+      "synthetic": true,
+      "origin": "hand-authored from pacman 7.1.0 / libalpm 16.0.1 documented output contract; not captured from a live host",
+      "command": "pacman -Slq --color never",
+      "environment": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "pacman_version": "7.1.0",
+      "libalpm_version": "16.0.1",
+      "line_endings": "LF",
+      "sha256": "6e27abe228b52f165623d63365d3cb7e9a382e080de8b23eeb796f851041d1fa",
+      "size": 35,
+      "creation_date": "2026-12-22"
+    }
+  ]
+}

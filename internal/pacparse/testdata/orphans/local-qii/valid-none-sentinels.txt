@@ -1,0 +1,14 @@
+Name            : none-pkg
+Version         : 1.0-1
+Architecture    : x86_64
+Licenses        : None
+Groups          : None
+Provides        : None
+Depends On      : None
+Optional Deps   : None
+Required By     : None
+Optional For    : None
+Conflicts With  : None
+Replaces        : None
+Install Reason  : Explicitly installed
+Backup Files    : None

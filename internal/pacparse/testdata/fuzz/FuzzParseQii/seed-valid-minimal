@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Name : demo\nVersion : 1.0-1\nArchitecture : x86_64\nProvides : None\nDepends On : None\nOptional Deps : None\nInstall Reason : Explicitly installed\nBackup Files : None\n")

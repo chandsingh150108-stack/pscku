@@ -1,0 +1,11 @@
+Name            : markers
+Version         : 1.0-1
+Architecture    : x86_64
+Provides        : None
+Depends On      : None
+Optional Deps   : optlib [installed]
+                optver=1.0-1 [installed: 1:2.0-1]
+                optdesc: extra feature [installed]
+                optdescver>=2: another feature [installed: 2.0-1]
+Install Reason  : Explicitly installed
+Backup Files    : None

@@ -1,0 +1,4 @@
+zlib
+base
+foo@bar_baz+1
+Upper-Case
