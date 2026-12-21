@@ -672,3 +672,109 @@ func TestSnapshotUnderExistingStateLockUnsafeLock(t *testing.T) {
 		requireCode(t, err, codePermission)
 	})
 }
+
+func mustChmodMode(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("chmod %s %v: %v", path, mode, err)
+	}
+}
+
+func TestSnapshotReadOnlyStrictDirectoryModes(t *testing.T) {
+	type modeCase struct {
+		name string
+		mode os.FileMode
+	}
+	modes := []modeCase{
+		{"0750", 0o750},
+		{"0755", 0o755},
+		{"sticky", 0o700 | os.ModeSticky},
+		{"setgid", 0o700 | os.ModeSetgid},
+	}
+	scenarios := []struct {
+		name  string
+		setup func(t *testing.T, state string) string
+	}{
+		{
+			name: "state_root",
+			setup: func(t *testing.T, state string) string {
+				return state
+			},
+		},
+		{
+			name: "ops_dir",
+			setup: func(t *testing.T, state string) string {
+				mkdirPrivate(t, filepath.Join(state, "ops"))
+				return filepath.Join(state, "ops")
+			},
+		},
+		{
+			name: "ops_entry_dir",
+			setup: func(t *testing.T, state string) string {
+				writeOperation(t, state, "op-1", eventRecord{Kind: "STAGED"})
+				return filepath.Join(state, "ops", "op-1")
+			},
+		},
+		{
+			name: "events_dir",
+			setup: func(t *testing.T, state string) string {
+				writeOperation(t, state, "op-1", eventRecord{Kind: "STAGED"})
+				return filepath.Join(state, "ops", "op-1", "events")
+			},
+		},
+		{
+			name: "pins_dir",
+			setup: func(t *testing.T, state string) string {
+				mkdirPrivate(t, filepath.Join(state, "pins"))
+				return filepath.Join(state, "pins")
+			},
+		},
+		{
+			name: "leases_dir",
+			setup: func(t *testing.T, state string) string {
+				mkdirPrivate(t, filepath.Join(state, "leases"))
+				return filepath.Join(state, "leases")
+			},
+		},
+		{
+			name: "sources_dir",
+			setup: func(t *testing.T, state string) string {
+				writeSourceState(t, state, validSourceState("example", dig('1'), dig('2')))
+				return filepath.Join(state, "sources")
+			},
+		},
+		{
+			name: "sources_locks_dir",
+			setup: func(t *testing.T, state string) string {
+				writeSourceState(t, state, validSourceState("example", dig('1'), dig('2')))
+				locksDir := filepath.Join(state, "sources", "locks")
+				mkdirPrivate(t, locksDir)
+				return locksDir
+			},
+		},
+	}
+	for _, sc := range scenarios {
+		for _, mc := range modes {
+			t.Run(sc.name+"_"+mc.name, func(t *testing.T) {
+				state := filepath.Join(t.TempDir(), "state", "v1")
+				mkdirPrivate(t, state)
+				target := sc.setup(t, state)
+				mustChmodMode(t, target, mc.mode)
+				info, err := os.Lstat(target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mc.mode&os.ModeSticky != 0 && info.Mode()&os.ModeSticky == 0 {
+					t.Fatalf("sticky bit not set on %s: %v", target, info.Mode())
+				}
+				if mc.mode&os.ModeSetgid != 0 && info.Mode()&os.ModeSetgid == 0 {
+					t.Fatalf("setgid bit not set on %s: %v", target, info.Mode())
+				}
+				before := snapshotTree(t, state)
+				_, err = SnapshotReadOnly(context.Background(), state, testNow, Limits{})
+				requireCode(t, err, codePermission)
+				assertTreeEqual(t, "strict dir mode zero-write", before, snapshotTree(t, state))
+			})
+		}
+	}
+}

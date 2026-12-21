@@ -213,11 +213,7 @@ func (vs *verifyState) openKnownDir(parentFD int, parentLabel, name, rel string)
 			return -1, false, nil
 		}
 		if isUnsafeDirError(err) {
-			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-				vs.addFinding(findingUnsafeSymlink, rel, "")
-			} else {
-				vs.addFinding(findingLayoutUnsafe, rel, "")
-			}
+			vs.addFinding(unsafeInternalFindingCode(err), rel, "")
 			return -1, false, nil
 		}
 		return -1, false, newError(codeIOError, opVerify, "open_dir", err)
@@ -259,9 +255,13 @@ func Verify(ctx context.Context, cacheRoot string, limits Limits) (VerifyReport,
 	var lock *locks.Lock
 	lockMeta, lockExists, lerr := vs.fs.lstatAt(rootFD, ".", ".lock")
 	if lerr != nil {
-		return VerifyReport{}, mapInternalErr(opVerify, lerr)
+		if isUnsafeDirError(lerr) {
+			vs.addFinding(unsafeInternalFindingCode(lerr), ".lock", "")
+		} else {
+			return VerifyReport{}, newError(codeIOError, opVerify, "inspect_entry", lerr)
+		}
 	}
-	if lockExists {
+	if lerr == nil && lockExists {
 		switch {
 		case lockMeta.symlink():
 			vs.addFinding(findingUnsafeSymlink, ".lock", "")
@@ -358,14 +358,11 @@ func Verify(ctx context.Context, cacheRoot string, limits Limits) (VerifyReport,
 	return report, verr
 }
 
-func mapInternalErr(op string, err error) *Error {
-	if errors.Is(err, syscall.ENOENT) || isUnsafeDirError(err) {
-		if isUnsafeDirError(err) {
-			return newError(codeEnvironmentPermission, op, "unsafe_layout", err)
-		}
-		return newError(codeIOError, op, "inspect_entry", err)
+func unsafeInternalFindingCode(err error) string {
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+		return findingUnsafeSymlink
 	}
-	return newError(codeIOError, op, "inspect_entry", err)
+	return findingLayoutUnsafe
 }
 
 func (vs *verifyState) listDir(dirFD int, childDepth int) ([]string, *Error) {
@@ -400,7 +397,10 @@ func (vs *verifyState) scanRoot(rootFD int) *Error {
 		meta, exists, lerr := vs.fs.lstatAt(rootFD, ".", name)
 		if lerr != nil {
 			if isUnsafeDirError(lerr) {
-				vs.addFinding(findingLayoutUnsafe, name, "")
+				vs.addFinding(unsafeInternalFindingCode(lerr), name, "")
+				if name == "blobs" {
+					vs.unsafeBlobsPath = true
+				}
 				continue
 			}
 			return newError(codeIOError, opVerify, "inspect_entry", lerr)
@@ -504,7 +504,15 @@ func (vs *verifyState) scanBlobs(dirFD int, relPrefix string, dirDepth int) *Err
 		}
 		meta, exists, lerr := vs.fs.lstatAt(dirFD, relPrefix, name)
 		if lerr != nil {
-			return mapInternalErr(opVerify, lerr)
+			if isUnsafeDirError(lerr) {
+				rel := joinRel(relPrefix, name)
+				vs.addFinding(unsafeInternalFindingCode(lerr), rel, "")
+				if name == "sha256" {
+					vs.unsafeBlobsPath = true
+				}
+				continue
+			}
+			return newError(codeIOError, opVerify, "inspect_entry", lerr)
 		}
 		if !exists {
 			continue
@@ -563,7 +571,15 @@ func (vs *verifyState) scanSha256(dirFD int, relPrefix string, dirDepth int) *Er
 		}
 		meta, exists, lerr := vs.fs.lstatAt(dirFD, relPrefix, name)
 		if lerr != nil {
-			return mapInternalErr(opVerify, lerr)
+			if isUnsafeDirError(lerr) {
+				rel := joinRel(relPrefix, name)
+				vs.addFinding(unsafeInternalFindingCode(lerr), rel, "")
+				if validLowerHexString(name, 2) {
+					vs.unsafeShardPrefixes[name] = true
+				}
+				continue
+			}
+			return newError(codeIOError, opVerify, "inspect_entry", lerr)
 		}
 		if !exists {
 			continue
@@ -622,7 +638,20 @@ func (vs *verifyState) scanShard(dirFD int, relPrefix, prefix string, dirDepth i
 		}
 		meta, exists, lerr := vs.fs.lstatAt(dirFD, relPrefix, name)
 		if lerr != nil {
-			return mapInternalErr(opVerify, lerr)
+			if isUnsafeDirError(lerr) {
+				rel := joinRel(relPrefix, name)
+				digest := ""
+				if validLowerHexString(name, 62) {
+					digest = prefix + name
+					st := vs.blobState(digest)
+					st.rel = rel
+					st.digest = digest
+					st.unsafe = true
+				}
+				vs.addFinding(unsafeInternalFindingCode(lerr), rel, digest)
+				continue
+			}
+			return newError(codeIOError, opVerify, "inspect_entry", lerr)
 		}
 		if !exists {
 			continue
@@ -667,6 +696,7 @@ func (vs *verifyState) scanOpaqueDir(dirFD int, relPrefix string, dirDepth int) 
 		meta, exists, lerr := vs.fs.lstatAt(dirFD, relPrefix, name)
 		if lerr != nil {
 			if isUnsafeDirError(lerr) {
+				vs.addFinding(unsafeInternalFindingCode(lerr), joinRel(relPrefix, name), "")
 				continue
 			}
 			return newError(codeIOError, opVerify, "inspect_entry", lerr)
@@ -681,7 +711,11 @@ func (vs *verifyState) scanOpaqueDir(dirFD int, relPrefix string, dirDepth int) 
 		rel := joinRel(relPrefix, name)
 		childFD, oerr := vs.fs.openAt(dirFD, relPrefix, name, dirOpenFlags, 0)
 		if oerr != nil {
-			if errors.Is(oerr, syscall.ENOENT) || isUnsafeDirError(oerr) {
+			if errors.Is(oerr, syscall.ENOENT) {
+				continue
+			}
+			if isUnsafeDirError(oerr) {
+				vs.addFinding(unsafeInternalFindingCode(oerr), rel, "")
 				continue
 			}
 			return newError(codeIOError, opVerify, "open_dir", oerr)
@@ -713,7 +747,11 @@ func (vs *verifyState) scanEntries(dirFD int, relPrefix string, dirDepth int) *E
 		}
 		meta, exists, lerr := vs.fs.lstatAt(dirFD, relPrefix, name)
 		if lerr != nil {
-			return mapInternalErr(opVerify, lerr)
+			if isUnsafeDirError(lerr) {
+				vs.addFinding(unsafeInternalFindingCode(lerr), joinRel(relPrefix, name), "")
+				continue
+			}
+			return newError(codeIOError, opVerify, "inspect_entry", lerr)
 		}
 		if !exists {
 			continue
@@ -773,7 +811,11 @@ func (vs *verifyState) scanAURRPCEntries(dirFD int, relPrefix string, dirDepth i
 		}
 		_, exists, lerr := vs.fs.lstatAt(dirFD, relPrefix, name)
 		if lerr != nil {
-			return mapInternalErr(opVerify, lerr)
+			if isUnsafeDirError(lerr) {
+				vs.addFinding(unsafeInternalFindingCode(lerr), joinRel(relPrefix, name), "")
+				continue
+			}
+			return newError(codeIOError, opVerify, "inspect_entry", lerr)
 		}
 		if !exists {
 			continue
@@ -794,7 +836,11 @@ func (vs *verifyState) processEntryCandidate(parentFD int, parentLabel, name, re
 	vs.report.CheckedEntries++
 	meta, exists, lerr := vs.fs.lstatAt(parentFD, parentLabel, name)
 	if lerr != nil {
-		return mapInternalErr(opVerify, lerr)
+		if isUnsafeDirError(lerr) {
+			vs.addFinding(unsafeInternalFindingCode(lerr), rel, "")
+			return nil
+		}
+		return newError(codeIOError, opVerify, "inspect_entry", lerr)
 	}
 	if !exists {
 		return nil
@@ -834,8 +880,12 @@ func (vs *verifyState) processEntryCandidate(parentFD int, parentLabel, name, re
 	}
 	fd, oerr := vs.fs.openAt(parentFD, parentLabel, name, fileROFlags, 0)
 	if oerr != nil {
-		if isUnsafeDirError(oerr) || errors.Is(oerr, syscall.ENOENT) {
+		if errors.Is(oerr, syscall.ENOENT) {
 			vs.addFinding(findingLayoutUnsafe, rel, "")
+			return nil
+		}
+		if isUnsafeDirError(oerr) {
+			vs.addFinding(unsafeInternalFindingCode(oerr), rel, "")
 			return nil
 		}
 		return newError(codeIOError, opVerify, "open_entry", oerr)
@@ -914,14 +964,18 @@ func (vs *verifyState) hashBlobs(rootFD int) *Error {
 			vs.stop = true
 			return nil
 		}
-		fd, fm, state, oerr := openCanonicalBlobFile(vs.fs, rootFD, cand.digest, opVerify)
+		fd, fm, state, unsafeCause, oerr := openCanonicalBlobFileDetailed(vs.fs, rootFD, cand.digest, opVerify)
 		if oerr != nil {
 			return oerr
 		}
 		if state != blobSafe {
 			if state == blobUnsafe {
 				st.unsafe = true
-				vs.addFinding(findingBlobUnsafe, cand.rel, cand.digest)
+				if unsafeCause != nil {
+					vs.addFinding(unsafeInternalFindingCode(unsafeCause), cand.rel, cand.digest)
+				} else {
+					vs.addFinding(findingBlobUnsafe, cand.rel, cand.digest)
+				}
 			}
 			continue
 		}
@@ -992,8 +1046,17 @@ func (vs *verifyState) finalizeEntries() {
 // openCanonicalBlobFile opens a canonical blob for content reading while
 // validating every intermediate directory and the final fd as private 0400.
 func openCanonicalBlobFile(fs *fsRunner, rootFd int, digest, op string) (int, fileMeta, blobMetaState, *Error) {
+	fd, fm, state, _, err := openCanonicalBlobFileDetailed(fs, rootFd, digest, op)
+	return fd, fm, state, err
+}
+
+// openCanonicalBlobFileDetailed additionally returns the underlying unsafe
+// open error (when any) so callers can classify an injected or transient
+// internal unsafe path as layout_unsafe/unsafe_symlink rather than a top-level
+// environment.permission failure.
+func openCanonicalBlobFileDetailed(fs *fsRunner, rootFd int, digest, op string) (int, fileMeta, blobMetaState, error, *Error) {
 	if !validLowerHexString(digest, 64) {
-		return -1, fileMeta{}, blobAbsent, nil
+		return -1, fileMeta{}, blobAbsent, nil, nil
 	}
 	prefix := digest[:2]
 	rest := digest[2:]
@@ -1009,21 +1072,21 @@ func openCanonicalBlobFile(fs *fsRunner, rootFd int, digest, op string) (int, fi
 		fd, err := fs.openAt(cur, ".", part, dirOpenFlags, 0)
 		if err != nil {
 			if errors.Is(err, syscall.ENOENT) {
-				return -1, fileMeta{}, blobAbsent, nil
+				return -1, fileMeta{}, blobAbsent, nil, nil
 			}
 			if isUnsafeDirError(err) {
-				return -1, fileMeta{}, blobUnsafe, nil
+				return -1, fileMeta{}, blobUnsafe, err, nil
 			}
-			return -1, fileMeta{}, blobAbsent, newError(codeIOError, op, "open_blob_dir", err)
+			return -1, fileMeta{}, blobAbsent, nil, newError(codeIOError, op, "open_blob_dir", err)
 		}
 		m, ferr := fs.fstatFD(fd)
 		if ferr != nil {
 			fs.closeIgnore(fd, ".", part)
-			return -1, fileMeta{}, blobAbsent, newError(codeIOError, op, "stat_blob_dir", ferr)
+			return -1, fileMeta{}, blobAbsent, nil, newError(codeIOError, op, "stat_blob_dir", ferr)
 		}
 		if !isPrivateDirMeta(m) {
 			fs.closeIgnore(fd, ".", part)
-			return -1, fileMeta{}, blobUnsafe, nil
+			return -1, fileMeta{}, blobUnsafe, nil, nil
 		}
 		owned = append(owned, fd)
 		cur = fd
@@ -1031,21 +1094,21 @@ func openCanonicalBlobFile(fs *fsRunner, rootFd int, digest, op string) (int, fi
 	fd, err := fs.openAt(cur, "blobs/sha256/"+prefix, rest, fileROFlags, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
-			return -1, fileMeta{}, blobAbsent, nil
+			return -1, fileMeta{}, blobAbsent, nil, nil
 		}
 		if isUnsafeDirError(err) {
-			return -1, fileMeta{}, blobUnsafe, nil
+			return -1, fileMeta{}, blobUnsafe, err, nil
 		}
-		return -1, fileMeta{}, blobAbsent, newError(codeIOError, op, "open_blob", err)
+		return -1, fileMeta{}, blobAbsent, nil, newError(codeIOError, op, "open_blob", err)
 	}
 	m, ferr := fs.fstatFD(fd)
 	if ferr != nil {
 		fs.closeIgnore(fd, "blobs/sha256/"+prefix, rest)
-		return -1, fileMeta{}, blobAbsent, newError(codeIOError, op, "stat_blob", ferr)
+		return -1, fileMeta{}, blobAbsent, nil, newError(codeIOError, op, "stat_blob", ferr)
 	}
 	if !isStrictBlobMeta(m) {
 		fs.closeIgnore(fd, "blobs/sha256/"+prefix, rest)
-		return -1, fileMeta{}, blobUnsafe, nil
+		return -1, fileMeta{}, blobUnsafe, nil, nil
 	}
-	return fd, m, blobSafe, nil
+	return fd, m, blobSafe, nil, nil
 }

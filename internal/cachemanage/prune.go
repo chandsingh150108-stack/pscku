@@ -57,6 +57,7 @@ type pruneValidAUREntry struct {
 type snapshotCheckResult struct {
 	checked bool
 	valid   bool
+	unsafe  bool
 }
 
 type prunePlanner struct {
@@ -668,7 +669,7 @@ func (p *prunePlanner) collectQuarantineDir(parentFD int, parentLabel, name, rel
 }
 
 func (p *prunePlanner) emptyOwnedDirectory(parentFD int, parentLabel, name, rel string, meta fileMeta) (bool, *Error) {
-	if !meta.dir() || meta.symlink() || int(meta.uid) != os.Geteuid() {
+	if !isPrivateDirMeta(meta) {
 		return false, nil
 	}
 	fd, err := p.fs.openAt(parentFD, parentLabel, name, dirOpenFlags, 0)
@@ -679,6 +680,13 @@ func (p *prunePlanner) emptyOwnedDirectory(parentFD int, parentLabel, name, rel 
 		return false, newError(codeIOError, opPrune, "inspect_entry_dir", err)
 	}
 	defer p.fs.closeIgnore(fd, rel, rel)
+	fm, ferr := p.fs.fstatFD(fd)
+	if ferr != nil {
+		return false, newError(codeIOError, opPrune, "stat_entry_dir", ferr)
+	}
+	if !isPrivateDirMeta(fm) || fm.dev != meta.dev || fm.ino != meta.ino {
+		return false, nil
+	}
 	names, lerr := listDirNames(fd, 1)
 	if lerr != nil {
 		return false, newError(codeIOError, opPrune, "list_entry_dir", lerr)
@@ -878,6 +886,12 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 		if lerr != nil {
 			return lerr
 		}
+		if state == blobUnsafe {
+			// A valid entry whose referenced canonical blob has an unsafe static
+			// layout is preserved together with the blob; prune only removes
+			// allowlisted corrupt metadata (missing blob or size mismatch).
+			return nil
+		}
 		if state != blobSafe || blobSize != le.Size {
 			p.addCorruptRegular(rel, meta, recordDigest)
 			return nil
@@ -895,13 +909,20 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 	if lerr != nil {
 		return lerr
 	}
+	if state == blobUnsafe {
+		// Preserve the valid entry and unsafe static-layout blob.
+		return nil
+	}
 	if state != blobSafe || blobSize != e.Size {
 		p.addCorruptRegular(rel, meta, recordDigest)
 		return nil
 	}
-	ok, serr := p.snapshotValid(e.Digest, e.Size)
+	ok, unsafe, serr := p.snapshotValid(e.Digest, e.Size)
 	if serr != nil {
 		return serr
+	}
+	if unsafe {
+		return nil
 	}
 	if !ok {
 		p.addCorruptRegular(rel, meta, recordDigest)
@@ -923,44 +944,45 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 	return nil
 }
 
-func (p *prunePlanner) snapshotValid(digest string, size int64) (bool, *Error) {
+func (p *prunePlanner) snapshotValid(digest string, size int64) (bool, bool, *Error) {
 	if cached, ok := p.snapshotCache[digest]; ok && cached.checked {
-		return cached.valid, nil
+		return cached.valid, cached.unsafe, nil
 	}
 	fd, fm, state, oerr := openCanonicalBlobFile(p.fs, p.rootFD, digest, opPrune)
 	if oerr != nil {
-		return false, oerr
+		return false, false, oerr
 	}
 	if state != blobSafe {
-		p.snapshotCache[digest] = snapshotCheckResult{checked: true, valid: false}
-		return false, nil
+		unsafe := state == blobUnsafe
+		p.snapshotCache[digest] = snapshotCheckResult{checked: true, valid: false, unsafe: unsafe}
+		return false, unsafe, nil
 	}
 	if fm.size != size {
 		p.fs.closeIgnore(fd, "blobs/sha256/"+digest[:2], digest[2:])
 		p.snapshotCache[digest] = snapshotCheckResult{checked: true, valid: false}
-		return false, nil
+		return false, false, nil
 	}
 	if size > p.budget.remaining() {
 		p.fs.closeIgnore(fd, "blobs/sha256/"+digest[:2], digest[2:])
-		return false, p.incomplete("read_limit", nil)
+		return false, false, p.incomplete("read_limit", nil)
 	}
 	data, rerr := readFDExact(p.fs, fd, size, &p.budget, p.ctx)
 	cerr := p.fs.close(fd, "blobs/sha256/"+digest[:2], digest[2:])
 	if rerr != nil {
 		if ce, ok := rerr.(*Error); ok {
-			return false, ce
+			return false, false, ce
 		}
 		if errors.Is(rerr, errIncompleteLimit) {
-			return false, p.incomplete("read_limit", nil)
+			return false, false, p.incomplete("read_limit", nil)
 		}
 		if errors.Is(rerr, errReadTooLarge) {
 			p.snapshotCache[digest] = snapshotCheckResult{checked: true, valid: false}
-			return false, nil
+			return false, false, nil
 		}
-		return false, newError(codeIOError, opPrune, "read_snapshot", rerr)
+		return false, false, newError(codeIOError, opPrune, "read_snapshot", rerr)
 	}
 	if cerr != nil {
-		return false, newError(codeIOError, opPrune, "close_snapshot", cerr)
+		return false, false, newError(codeIOError, opPrune, "close_snapshot", cerr)
 	}
 	valid := int64(len(data)) == size
 	if valid {
@@ -969,7 +991,7 @@ func (p *prunePlanner) snapshotValid(digest string, size int64) (bool, *Error) {
 		}
 	}
 	p.snapshotCache[digest] = snapshotCheckResult{checked: true, valid: valid}
-	return valid, nil
+	return valid, false, nil
 }
 
 func (p *prunePlanner) planOrphans() {
@@ -1367,7 +1389,7 @@ func revalidatePlanLeaf(fs *fsRunner, parentFD int, parentLabel, base string, it
 			if !isStrictBlobMeta(meta) {
 				return leafChanged, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
 			}
-			if meta.size != it.size {
+			if meta.dev != it.meta.dev || meta.ino != it.meta.ino || meta.size != it.size {
 				return leafChanged, nil
 			}
 			fd, err := fs.openAt(parentFD, parentLabel, base, fileROFlags, 0)
@@ -1395,7 +1417,7 @@ func revalidatePlanLeaf(fs *fsRunner, parentFD int, parentLabel, base string, it
 			if cerr != nil {
 				return leafValid, newError(codeIOError, opPrune, "delete_verify", cerr)
 			}
-			if fm.size != it.size {
+			if fm.dev != it.meta.dev || fm.ino != it.meta.ino || fm.size != it.size {
 				return leafChanged, nil
 			}
 			return leafValid, nil

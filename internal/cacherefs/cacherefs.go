@@ -384,11 +384,11 @@ func checkDirMeta(path string, m fileMeta) *Error {
 	if !m.dir() {
 		return errPerm("not_directory", fmt.Errorf("path %q is not a directory", path))
 	}
-	if m.perm&0o022 != 0 {
-		return errPerm("directory_permissions", fmt.Errorf("directory %q has group/world write permissions (%04o)", path, m.perm))
-	}
 	if m.uid != uint32(os.Geteuid()) {
 		return errPerm("directory_owner", fmt.Errorf("directory %q is owned by uid %d, want %d", path, m.uid, os.Geteuid()))
+	}
+	if m.perm != 0o700 || m.mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errPerm("directory_permissions", fmt.Errorf("directory %q has mode %04o, want 0700", path, m.perm))
 	}
 	return nil
 }

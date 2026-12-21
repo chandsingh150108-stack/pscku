@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -723,4 +724,427 @@ func TestPruneStateIncompleteReportsScannedEntries(t *testing.T) {
 		}
 		assertSameTree(t, "state depth limit no cache changes", root, before)
 	})
+}
+
+func planRelPaths(plan []prunePlanItem) map[string]bool {
+	out := make(map[string]bool, len(plan))
+	for _, it := range plan {
+		out[it.relPath] = true
+	}
+	return out
+}
+
+// TestPruneBlobLeafRevalidationIdentity ensures real prune compares the
+// planned blob leaf device/inode identity against both the revalidated lstat
+// and the opened/fstat fd, aborting plan_changed without deleting a swapped
+// same-mode/same-size/same-content-inode-different blob.
+func TestPruneBlobLeafRevalidationIdentity(t *testing.T) {
+	root := newCacheRoot(t)
+	writeRawFile(t, filepath.Join(root, ".lock"), []byte("lock"), 0o600)
+	content := []byte("orphan-blob-content")
+	digest := sha256Hex(content)
+	blobRel := writeBlobContent(t, root, digest, content, 0o400)
+	blobAbs := filepath.Join(root, filepath.FromSlash(blobRel))
+	rest := digest[2:]
+
+	prev, err := PreviewPrune(context.Background(), root, absentStateRoot(t), testNow, Limits{})
+	if err != nil {
+		t.Fatalf("preview blob: %v", err)
+	}
+	if prev.Summary.OrphanBlobs != 1 || len(prev.plan) != 1 || prev.plan[0].relPath != blobRel {
+		t.Fatalf("preview plan: %+v", prev)
+	}
+
+	base := cache.DefaultFSOps()
+	ops := mutateOnFileROOpen(&base, rest, 0, func() error {
+		shardDir := filepath.Dir(blobAbs)
+		tmp := filepath.Join(shardDir, ".identity-replacement")
+		if werr := os.WriteFile(tmp, content, 0o400); werr != nil {
+			return werr
+		}
+		if cerr := os.Chmod(tmp, 0o400); cerr != nil {
+			_ = os.Remove(tmp)
+			return cerr
+		}
+		if rerr := os.Rename(tmp, blobAbs); rerr != nil {
+			_ = os.Remove(tmp)
+			return rerr
+		}
+		return nil
+	})
+	_, err = Prune(context.Background(), root, absentStateRoot(t), testNow, Limits{FSOps: ops}, prev)
+	ce := requireErrorCode(t, err, "cancelled")
+	if ce.Reason != "plan_changed" || ce.Operation != opPrune {
+		t.Fatalf("blob identity drift error: %+v", ce)
+	}
+	info, lerr := os.Lstat(blobAbs)
+	if lerr != nil {
+		t.Fatalf("replacement blob was deleted: %v", lerr)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o400 {
+		t.Fatalf("replacement blob mode changed: %v", info.Mode())
+	}
+	if got := mustReadFile(t, blobAbs); string(got) != string(content) {
+		t.Fatalf("replacement blob content changed: %q", got)
+	}
+}
+
+// TestPruneUnsafeBlobReferencedByValidEntryPreserved verifies prune does not
+// classify a valid entry as corrupt merely because its canonical blob has an
+// unsafe static layout; the entry and unsafe blob are both preserved.
+func TestPruneUnsafeBlobReferencedByValidEntryPreserved(t *testing.T) {
+	t.Run("new_entry_unsafe_blob_mode", func(t *testing.T) {
+		root := newCacheRoot(t)
+		writeRawFile(t, filepath.Join(root, ".lock"), []byte("lock"), 0o600)
+		content := validSnapshotBytes(t)
+		digest := sha256Hex(content)
+		blobRel := writeBlobContent(t, root, digest, content, 0o600)
+		key := keyFor(901)
+		entryRel := writeNewEntry(t, root, testEntry(key, digest, int64(len(content)), testNow))
+		before := snapshotTree(t, root)
+
+		prev, err := PreviewPrune(context.Background(), root, absentStateRoot(t), testNow, Limits{})
+		if err != nil {
+			t.Fatalf("preview unsafe referenced blob: %v", err)
+		}
+		if prev.Summary.CorruptEntries != 0 || prev.Summary.OrphanBlobs != 0 || len(prev.plan) != 0 {
+			t.Fatalf("unsafe referenced blob must preserve entry and blob: summary=%+v plan=%+v", prev.Summary, prev.plan)
+		}
+		assertSameTree(t, "preview unsafe referenced blob zero-write", root, before)
+		rep, err := Prune(context.Background(), root, absentStateRoot(t), testNow, Limits{}, prev)
+		if err != nil {
+			t.Fatalf("prune unsafe referenced blob: %v", err)
+		}
+		if rep.Summary.CorruptEntries != 0 || rep.Summary.OrphanBlobs != 0 {
+			t.Fatalf("unsafe referenced blob prune summary: %+v", rep.Summary)
+		}
+		assertSameTree(t, "prune unsafe referenced blob preserved", root, before)
+		_ = blobRel
+		_ = entryRel
+	})
+
+	t.Run("legacy_entry_unsafe_blob_hardlink", func(t *testing.T) {
+		root := newCacheRoot(t)
+		writeRawFile(t, filepath.Join(root, ".lock"), []byte("lock"), 0o600)
+		content := []byte("legacy referenced hardlinked blob")
+		digest := sha256Hex(content)
+		blobRel := writeBlobContent(t, root, digest, content, 0o400)
+		blobAbs := filepath.Join(root, filepath.FromSlash(blobRel))
+		outside := filepath.Join(t.TempDir(), "blob-hardlink")
+		makeHardlink(t, blobAbs, outside)
+		entryRel := writeLegacyEntry(t, root, "legacy-unsafe-blob", "legacy-key", digest, int64(len(content)), "2030-01-01T00:00:00Z")
+		before := snapshotTree(t, root)
+
+		prev, err := PreviewPrune(context.Background(), root, absentStateRoot(t), testNow, Limits{})
+		if err != nil {
+			t.Fatalf("preview legacy unsafe blob: %v", err)
+		}
+		if prev.Summary.CorruptEntries != 0 || prev.Summary.OrphanBlobs != 0 || len(prev.plan) != 0 {
+			t.Fatalf("legacy unsafe referenced blob planned: summary=%+v plan=%+v", prev.Summary, prev.plan)
+		}
+		rep, err := Prune(context.Background(), root, absentStateRoot(t), testNow, Limits{}, prev)
+		if err != nil {
+			t.Fatalf("prune legacy unsafe blob: %v", err)
+		}
+		if rep.Summary.CorruptEntries != 0 || rep.Summary.OrphanBlobs != 0 {
+			t.Fatalf("legacy unsafe blob summary: %+v", rep.Summary)
+		}
+		assertSameTree(t, "legacy unsafe referenced blob preserved", root, before)
+		if _, lerr := os.Lstat(filepath.Join(root, filepath.FromSlash(entryRel))); lerr != nil {
+			t.Fatalf("valid legacy entry removed: %v", lerr)
+		}
+		if string(mustReadFile(t, outside)) != string(content) {
+			t.Fatalf("hardlink target changed")
+		}
+	})
+
+	t.Run("new_entry_unsafe_blob_symlink", func(t *testing.T) {
+		root := newCacheRoot(t)
+		writeRawFile(t, filepath.Join(root, ".lock"), []byte("lock"), 0o600)
+		content := validSnapshotBytes(t)
+		digest := sha256Hex(content)
+		target := filepath.Join(t.TempDir(), "unsafe-blob-target")
+		writeRawFile(t, target, content, 0o400)
+		blobRel := filepath.ToSlash(filepath.Join("blobs", "sha256", digest[:2], digest[2:]))
+		makeSymlink(t, target, filepath.Join(root, filepath.FromSlash(blobRel)))
+		writeNewEntry(t, root, testEntry(keyFor(902), digest, int64(len(content)), testNow))
+		before := snapshotTree(t, root)
+
+		prev, err := PreviewPrune(context.Background(), root, absentStateRoot(t), testNow, Limits{})
+		if err != nil {
+			t.Fatalf("preview unsafe symlink blob: %v", err)
+		}
+		if prev.Summary.CorruptEntries != 0 || prev.Summary.OrphanBlobs != 0 || len(prev.plan) != 0 {
+			t.Fatalf("unsafe symlink referenced blob planned: summary=%+v plan=%+v", prev.Summary, prev.plan)
+		}
+		rep, err := Prune(context.Background(), root, absentStateRoot(t), testNow, Limits{}, prev)
+		if err != nil {
+			t.Fatalf("prune unsafe symlink blob: %v", err)
+		}
+		if rep.Summary.CorruptEntries != 0 || rep.Summary.OrphanBlobs != 0 {
+			t.Fatalf("unsafe symlink blob summary: %+v", rep.Summary)
+		}
+		assertSameTree(t, "unsafe symlink referenced blob preserved", root, before)
+		if string(mustReadFile(t, target)) != string(content) {
+			t.Fatalf("symlink target changed")
+		}
+	})
+
+	t.Run("missing_blob_and_size_mismatch_still_removed", func(t *testing.T) {
+		root := newCacheRoot(t)
+		writeRawFile(t, filepath.Join(root, ".lock"), []byte("lock"), 0o600)
+		ensureDirs(t, root, "entries")
+		missingDigest := "ee" + keyFor(903)[2:]
+		missingEntry := writeNewEntry(t, root, testEntry(keyFor(903), missingDigest, 10, testNow))
+
+		content := []byte("blob-size-mismatch")
+		digest := sha256Hex(content)
+		blobRel := writeBlobContent(t, root, digest, content, 0o400)
+		mismatchEntry := writeLegacyEntry(t, root, "legacy-size-mismatch", "legacy-key", digest, int64(len(content))+1, "")
+
+		prev, err := PreviewPrune(context.Background(), root, absentStateRoot(t), testNow, Limits{})
+		if err != nil {
+			t.Fatalf("preview missing/size mismatch: %v", err)
+		}
+		if prev.Summary.CorruptEntries != 2 || prev.Summary.OrphanBlobs != 1 {
+			t.Fatalf("missing/size mismatch preview summary: %+v", prev.Summary)
+		}
+		paths := planRelPaths(prev.plan)
+		for _, rel := range []string{missingEntry, mismatchEntry, blobRel} {
+			if !paths[rel] {
+				t.Fatalf("expected %s in plan, got %v", rel, paths)
+			}
+		}
+		rep, err := Prune(context.Background(), root, absentStateRoot(t), testNow, Limits{}, prev)
+		if err != nil {
+			t.Fatalf("prune missing/size mismatch: %v", err)
+		}
+		if rep.Summary.CorruptEntries != 2 || rep.Summary.OrphanBlobs != 1 {
+			t.Fatalf("missing/size mismatch prune summary: %+v", rep.Summary)
+		}
+		for _, rel := range []string{missingEntry, mismatchEntry, blobRel} {
+			if _, lerr := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); !errors.Is(lerr, os.ErrNotExist) {
+				t.Fatalf("%s not removed: %v", rel, lerr)
+			}
+		}
+	})
+}
+
+// TestPruneEmptyEntryDirectoryModeConsistency verifies planning and
+// revalidation agree on strict private 0700 entry directories. Empty entry
+// directories with unsafe modes (0750/0755) are never planned or deleted,
+// while genuinely private empty directories remain removable, with identical
+// preview and real summaries and no drift abort/partial plan mismatch.
+func TestPruneEmptyEntryDirectoryModeConsistency(t *testing.T) {
+	root := newCacheRoot(t)
+	writeRawFile(t, filepath.Join(root, ".lock"), []byte("lock"), 0o600)
+	ensureDirs(t, root, "entries/aur-rpc")
+
+	unsafeLegacy := filepath.Join(root, "entries", "empty-0750.json")
+	mkdirPrivate(t, unsafeLegacy)
+	if err := os.Chmod(unsafeLegacy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	unsafeNewRel := "entries/aur-rpc/" + keyFor(904) + ".json"
+	unsafeNew := filepath.Join(root, filepath.FromSlash(unsafeNewRel))
+	mkdirPrivate(t, unsafeNew)
+	if err := os.Chmod(unsafeNew, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	safeRel := "entries/empty-private.json"
+	safeDir := filepath.Join(root, filepath.FromSlash(safeRel))
+	mkdirPrivate(t, safeDir)
+
+	unsafeLegacyRel := "entries/empty-0750.json"
+	before := snapshotTree(t, root)
+	prev, err := PreviewPrune(context.Background(), root, absentStateRoot(t), testNow, Limits{})
+	if err != nil {
+		t.Fatalf("preview unsafe empty entry dirs: %v", err)
+	}
+	assertSameTree(t, "preview empty entry dirs zero-write", root, before)
+	if prev.Summary.CorruptEntries != 1 {
+		t.Fatalf("preview corrupt entries=%d want 1 (only private empty dir): %+v", prev.Summary.CorruptEntries, prev.Summary)
+	}
+	paths := planRelPaths(prev.plan)
+	if !paths[safeRel] {
+		t.Fatalf("private empty entry dir not planned: %v", paths)
+	}
+	if paths[unsafeLegacyRel] || paths[unsafeNewRel] {
+		t.Fatalf("unsafe empty entry dir planned for deletion: %v", paths)
+	}
+
+	rep, err := Prune(context.Background(), root, absentStateRoot(t), testNow, Limits{}, prev)
+	if err != nil {
+		t.Fatalf("real prune with unsafe empty entry dirs: %v", err)
+	}
+	if rep.Summary != prev.Summary {
+		t.Fatalf("preview/real summary mismatch: got %+v want %+v", rep.Summary, prev.Summary)
+	}
+	if _, lerr := os.Lstat(safeDir); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("private empty entry dir not removed: %v", lerr)
+	}
+	for _, p := range []string{unsafeLegacy, unsafeNew} {
+		info, lerr := os.Lstat(p)
+		if lerr != nil || !info.IsDir() {
+			t.Fatalf("unsafe empty entry dir not preserved %s: info=%v err=%v", p, info, lerr)
+		}
+	}
+}
+
+// failOpenAtMatch injects an OpenAt error when the predicate matches, after
+// skipping the first skip matching calls.
+func failOpenAtMatch(base *cache.FSOps, match func(name string, flags int) bool, err error, skip int) *cache.FSOps {
+	ops := *base
+	orig := ops.OpenAt
+	if orig == nil {
+		orig = cache.DefaultFSOps().OpenAt
+	}
+	count := 0
+	ops.OpenAt = func(dirfd int, name string, flags int, mode uint32) (int, error) {
+		if match(name, flags) {
+			count++
+			if count > skip {
+				return -1, err
+			}
+		}
+		return orig(dirfd, name, flags, mode)
+	}
+	return &ops
+}
+
+// TestVerifyInternalUnsafeFaultsAreFindings verifies EACCES/ELOOP/ENOTDIR on
+// internal cache paths (lock, known dirs, entries, blobs) become bounded
+// cache.corrupt findings and continue, never top-level environment.permission,
+// and a broken blob subtree never produces cascading entry_blob_missing
+// findings. Unsafe root behavior remains environment.permission (covered by
+// TestVerifyUnsafeRootAndInternalLock).
+func TestVerifyInternalUnsafeFaultsAreFindings(t *testing.T) {
+	type testCase struct {
+		name       string
+		setup      func(t *testing.T, root string) (match func(name string, flags int) bool, err error, wantCode, wantPath string)
+		wantNoMiss bool
+	}
+	cases := []testCase{
+		{
+			name: "lock_lstat_eacces",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				writeRawFile(t, filepath.Join(root, ".lock"), []byte("lock"), 0o600)
+				return func(name string, _ int) bool { return name == ".lock" }, syscall.EACCES, findingLayoutUnsafe, ".lock"
+			},
+		},
+		{
+			name: "blobs_dir_lstat_eacces_no_missing_cascade",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				content := validSnapshotBytes(t)
+				digest := sha256Hex(content)
+				writeBlobContent(t, root, digest, content, 0o400)
+				writeNewEntry(t, root, testEntry(keyFor(911), digest, int64(len(content)), testNow))
+				return func(name string, _ int) bool { return name == "blobs" }, syscall.EACCES, findingLayoutUnsafe, "blobs"
+			},
+			wantNoMiss: true,
+		},
+		{
+			name: "blobs_dir_open_enotdir_no_missing_cascade",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				content := validSnapshotBytes(t)
+				digest := sha256Hex(content)
+				writeBlobContent(t, root, digest, content, 0o400)
+				writeNewEntry(t, root, testEntry(keyFor(912), digest, int64(len(content)), testNow))
+				return func(name string, flags int) bool { return name == "blobs" && flags == dirOpenFlags }, syscall.ENOTDIR, findingUnsafeSymlink, "blobs"
+			},
+			wantNoMiss: true,
+		},
+		{
+			name: "shard_lstat_eloop_no_missing_cascade",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				content := validSnapshotBytes(t)
+				digest := sha256Hex(content)
+				writeBlobContent(t, root, digest, content, 0o400)
+				writeNewEntry(t, root, testEntry(keyFor(913), digest, int64(len(content)), testNow))
+				prefix := digest[:2]
+				return func(name string, _ int) bool { return name == prefix }, syscall.ELOOP, findingUnsafeSymlink, "blobs/sha256/" + prefix
+			},
+			wantNoMiss: true,
+		},
+		{
+			name: "blob_leaf_lstat_eacces_no_missing_cascade",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				content := validSnapshotBytes(t)
+				digest := sha256Hex(content)
+				blobRel := writeBlobContent(t, root, digest, content, 0o400)
+				writeNewEntry(t, root, testEntry(keyFor(914), digest, int64(len(content)), testNow))
+				rest := digest[2:]
+				return func(name string, _ int) bool { return name == rest }, syscall.EACCES, findingLayoutUnsafe, blobRel
+			},
+			wantNoMiss: true,
+		},
+		{
+			name: "blob_open_enotdir_no_missing_cascade",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				content := validSnapshotBytes(t)
+				digest := sha256Hex(content)
+				blobRel := writeBlobContent(t, root, digest, content, 0o400)
+				writeNewEntry(t, root, testEntry(keyFor(915), digest, int64(len(content)), testNow))
+				rest := digest[2:]
+				return func(name string, flags int) bool { return name == rest && flags == fileROFlags }, syscall.ENOTDIR, findingUnsafeSymlink, blobRel
+			},
+			wantNoMiss: true,
+		},
+		{
+			name: "entry_lstat_eacces",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				content := validSnapshotBytes(t)
+				digest := sha256Hex(content)
+				writeBlobContent(t, root, digest, content, 0o400)
+				key := keyFor(916)
+				entryRel := writeNewEntry(t, root, testEntry(key, digest, int64(len(content)), testNow))
+				entryName := key + ".json"
+				return func(name string, _ int) bool { return name == entryName }, syscall.EACCES, findingLayoutUnsafe, entryRel
+			},
+		},
+		{
+			name: "entry_open_eloop",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				content := validSnapshotBytes(t)
+				digest := sha256Hex(content)
+				writeBlobContent(t, root, digest, content, 0o400)
+				key := keyFor(917)
+				entryRel := writeNewEntry(t, root, testEntry(key, digest, int64(len(content)), testNow))
+				entryName := key + ".json"
+				return func(name string, flags int) bool { return name == entryName && flags == fileROFlags }, syscall.ELOOP, findingUnsafeSymlink, entryRel
+			},
+		},
+		{
+			name: "locks_child_lstat_eacces",
+			setup: func(t *testing.T, root string) (func(string, int) bool, error, string, string) {
+				writeRawFile(t, filepath.Join(root, "locks", "entry-abc.lock"), []byte("lock"), 0o600)
+				return func(name string, _ int) bool { return name == "entry-abc.lock" }, syscall.EACCES, findingLayoutUnsafe, "locks/entry-abc.lock"
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newCacheRoot(t)
+			ensureDirs(t, root, "entries/aur-rpc")
+			match, injectErr, wantCode, wantPath := tc.setup(t, root)
+			before := snapshotTree(t, root)
+			base := cache.DefaultFSOps()
+			ops := failOpenAtMatch(&base, match, injectErr, 0)
+			_, err := Verify(context.Background(), root, Limits{FSOps: ops})
+			ce := requireErrorCode(t, err, codeCacheCorrupt)
+			if ce.IncompleteScan {
+				t.Fatalf("fault injection unexpectedly incomplete: %+v", ce)
+			}
+			assertSameTree(t, tc.name+" verify zero-write", root, before)
+			requireFinding(t, ce.Findings, wantCode, wantPath)
+			if tc.wantNoMiss {
+				for _, f := range ce.Findings {
+					if f.Code == findingEntryBlobMissing {
+						t.Fatalf("broken blob subtree cascaded missing finding: %+v", ce.Findings)
+					}
+				}
+			}
+		})
+	}
 }
