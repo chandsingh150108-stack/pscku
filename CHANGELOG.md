@@ -1,10 +1,259 @@
 # Changelog
 
 All notable changes to pscku are recorded here. Release notes and recorded
-verification results for the v0.3.0 line are in
-[`docs/release/v0.3.0.md`](docs/release/v0.3.0.md); v0.2.0 notes remain in
-[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md) and v0.1.0 notes remain in
+verification results for the current v0.4.0 line are in
+[`docs/release/v0.4.0.md`](docs/release/v0.4.0.md); historical notes remain in
+[`docs/release/v0.3.0.md`](docs/release/v0.3.0.md),
+[`docs/release/v0.2.0.md`](docs/release/v0.2.0.md), and
 [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md).
+
+## [0.4.0]
+
+This release adds the unprivileged `logs status`, `logs show`, and
+`logs purge [--dry-run]` lifecycle commands plus default-on, best-effort local
+structured JSONL logging for eligible real mutations (official
+`install`/`remove`/`upgrade`, real source mutations, `aur build`, real
+`repair`, and audit-only `approval.changed` for newly created durable
+`aur review` approvals). It hardens `internal/logging`, adds the
+`internal/logmanage` lifecycle package, adds the additive `logs.corrupt` error
+code and additive `error_code` allowlisting on `transaction.*`/`build.*`, and
+bumps version/build metadata to `0.4.0`. No `pscku.config.v1` schema/keys or
+logging switches are added, existing v0.3 commands/formats/helper audit sink
+remain compatible, and official repositories remain the only mutation source.
+Normative behavior is defined by
+[`docs/design/logs-cli-v0.4.md`](docs/design/logs-cli-v0.4.md),
+[`docs/design/logging-integration-v0.4.md`](docs/design/logging-integration-v0.4.md),
+[`docs/design/logging-architecture-v0.4.md`](docs/design/logging-architecture-v0.4.md),
+[`docs/design/logging-audit-resolutions-v0.4.md`](docs/design/logging-audit-resolutions-v0.4.md),
+and [`docs/design/logging-test-v0.4.md`](docs/design/logging-test-v0.4.md); see
+[`docs/release/v0.4.0.md`](docs/release/v0.4.0.md) for observed verification,
+unverified boundaries, and full limitations.
+
+### Components
+
+- **Logs command group** (`internal/app`, `internal/cliargs`, `internal/errs`,
+  extended): canonical `logs status`, `logs show`, and `logs purge
+  [--dry-run]` with dotted help topics; no aliases/abbreviations. Common
+  presentation flags only plus `--dry-run` on `logs purge`; all other known
+  flags (including `--yes`, config/profile/offline/root/source/plan-digest)
+  rejected as `usage.*` (exit 2). Every executed `logs.*` command, including
+  `logs purge --dry-run`, refuses euid 0 (`policy.root_execution_denied`, exit
+  5) before environment/path/scan/lock/prompt/stdin access; never loads
+  config/profile/offline env, reads registry/state/cache content, uses
+  network/elevation, or emits structured logs for itself.
+  - `logs status` is metadata-only, read-only, zero-write, no locks; reports
+    recognized operational/audit active/rotation/lock counts and bytes plus
+    unknown entries, with a 1024-entry scan bound (`truncated:true` with
+    lower-bound counts on overflow) and byte sums saturated at `2^53`; never
+    reports `logs.corrupt`.
+  - `logs show` is read-only, zero-write, no locks; reads only recognized
+    active/canonical rotations in deterministic order and strictly validates
+    untrusted JSONL against the closed schema/allowlists/types/enums/UTF-8/
+    control/duplicate-key/bounds rules; first invalid record fails
+    `logs.corrupt` (exit 1) with bounded details and no rejected content
+    echoed. Bounded to 512 records/8 MiB with honest `truncated`, deterministic
+    human output, and structural escaping only.
+  - `logs purge --dry-run` is read-only, zero-write, no-prompt, no locks. Real
+    `logs purge` requires interactive stdin+stderr TTYs without `--no-input`,
+    previews on stderr and prompts default **No**, rejects `--yes`, and aborts
+    `cancelled` on decline/EOF/invalid/plan drift. After confirmation it
+    acquires operational then audit stream locks under one 2000 ms aggregate
+    deadline (creating missing `0600` sidecars only then and never unlinking
+    them), revalidates directory identity and each planned leaf's
+    identity/type/mode/owner/nlink/size/SHA-256 allowlist before unlink, skips
+    confirmed vanished leaves, and reports actual removals. Preview and
+    under-lock hashing are each bounded to 64 MiB (total <=128 MiB). Purge
+    plans only recognized active/canonical-rotation leaves, does not parse
+    JSONL content, and preserves lock sidecars/unknown/noncanonical entries.
+- **Log lifecycle engine** (`internal/logmanage`, new pure package): fixed
+  limits (`MaxScanEntries=1024`, `MaxShowRecords=512`, `MaxShowBytes=8388608`,
+  `MaxRecordBytes=16384`, `PurgeMaxRevalidateBytes=67108864`,
+  `LockWait=2000ms`), bounded streaming enumeration, shared layout/ancestor/
+  lock/entry permission validation (`0700` dirs, `0600` single-link regular
+  files, no symlinks/special bits), closed record validation/reasons,
+  metadata status, deterministic show, dry-run preview, real purge planning/
+  locks/revalidation/unlink, and checked/saturating accounting. Depends only
+  on stdlib and `internal/cache` `FSOps`.
+- **Structured logging hardening** (`internal/logging`, extended): canonical
+  rotation grammar `^[1-9][0-9]{0,17}$`; fixed compiled caps (operational
+  1 MiB/5 files/14 days; audit 256 KiB/4 files/90 days); 1024-entry bounded
+  retention scans; symlink-rejecting ancestor/lstat/dirfd checks with exact
+  euid-owned `0700` dirs and `0600` single-link files; missing components
+  created only via `paths.EnsurePrivateDirForUID` for an actual logger session;
+  dirfd-relative open/rename/unlink/fsync; persistent lock sidecars; 500 ms
+  bounded per-record lock waits; strict trailing-record validation before
+  append; sanitize/emit conformance gating; 64 KiB raw-input bounds before
+  regex/redaction, bounded `target_names`, control/format stripping; additive
+  `Config.Euid`/`Config.LockWait` test seams; and additive `error_code`
+  allowlisting on `transaction.start`, `transaction.finish`, `build.start`,
+  and `build.finish` in canonical field order without changing other event
+  field sets or schema/redaction versions.
+- **Eligible mutation structured logging** (`internal/app`,
+  `internal/app/logging_session.go`, extended): default-on, best-effort local
+  JSONL only under `<state>/pscku/logs` (`pscku.log` operational,
+  `pscku-audit.log` audit) with `schema_version:"1"`/`redaction_version:"1"`,
+  UTC millisecond timestamps, invocation IDs, per-sink monotonic `seq`, and
+  allowlisted fields only. Official real `install`/`remove`/`upgrade` emit
+  `command.start`, `transaction.start`, `transaction.finish`, `command.finish`
+  immediately around elevation after existing gates/revalidation; real
+  `source add`/`remove`/`enable`/`disable` emit `command.start`/`command.finish`
+  spanning their locked mutations/lock release; `aur build` emits
+  `build.start`/`build.finish` around `RunInvocation`/artifact collection with
+  validated `package_base`/`commit`, result/error_code, duration, optional exit
+  status, artifact count on success, and `log_retained:false`; real `repair`
+  emits `command.start`/`command.finish` only after accepted confirmation
+  around execution/cleanup; `aur review` emits one audit-only
+  `approval.changed` only when a new durable approval is created
+  (`SaveWithStatus` returns `Created == true`), with no `command.*` events and
+  no event for idempotent identical returns. Lazy construction, non-fatal
+  swallowing (no retries/warnings/output/exit/result changes), uniform absence
+  for help/version, read-only commands, `--dry-run`, all `cache.*` and
+  `logs.*`, `aur install`, euid 0, and pre-boundary refusals/failures; no
+  config key, environment switch, or CLI switch.
+- **Repair and approval seams** (`internal/repair`, `internal/aurreview`,
+  extended): nil-safe `Options.OnExecutionStart`/`OnExecutionFinish(err)` hooks
+  invoked once after accepted confirmation; `Store.SaveWithStatus` returning
+  `SaveResult{Created}` plus the approval in the same locked create/reload path
+  while existing `Save` delegates unchanged.
+- **Supporting seams and cleanup** (`internal/cache/fsops.go`, `internal/tty`,
+  `internal/app`, `internal/logmanage`): additive optional `FSOps` fields
+  (`Read`, `ReadDirent`, `Flock`, `Lstat`) preserving defaults; logs prompt EOF/
+  parse-isolation and logmanage vanished/dirent/read-stop fixes; removed unused
+  `logsCancelledFailure` and `parseDirentNames` helpers; corrected the
+  `source add` synopsis in `docs/design/cli-contract.md` to require
+  `--fingerprint <hex> ...`.
+- **Version/build metadata** (`internal/buildinfo`, `scripts/build-release.sh`,
+  `.github/workflows/ci.yml`): compiled default version `0.4.0`; release-script
+  fallback `0.4.0-dev`; CI `PSCKU_VERSION=0.4.0` with `pscku 0.4.0`/JSON
+  `0.4.0` assertions. `make build`/`make release` remain local-only and
+  stdlib-only (no push/publish/deploy/signing/credential reads).
+- **Documentation** (`README.md`, `docs/usage.md`, `CHANGELOG.md`,
+  `docs/release/v0.4.0.md`, `docs/design/logging-*.md`,
+  `docs/design/logs-cli-v0.4.md`, `docs/design/cli-contract.md`,
+  `docs/design/security-model.md`, research notes): documents logs commands,
+  structured logging eligibility/events/limits/privacy, hardening contracts,
+  observed verification, unverified boundaries, and limitations; v0.3/v0.2/
+  v0.1 release notes remain preserved historically.
+
+### Additive error codes and schema extension
+
+- `logs.corrupt` (runtime family, exit `1`): `logs show` first invalid record
+  or directory scan limit; `logs purge` preview/preflight directory scan limit
+  or 64 MiB hash budget failure. Details are bounded:
+  `{"operation":"logs.show","stream":"operational"|"audit","file":"<canonical
+  basename>","line":<n>,"reason":"<closed reason>"}` for records, or
+  `{"operation":"logs.show"|"logs.purge","stream":null,"file":null,"line":0,
+  "reason":"scan_limit"|"revalidate_limit"}` for directory/budget failures.
+  Under-lock purge budget exhaustion maps `cancelled`/`plan_changed`, not
+  `logs.corrupt`; `logs status` never returns it.
+- `error_code` is additively allowlisted on `transaction.start/finish` and
+  `build.start/finish` (existing field name/order immediately after `result`,
+  `MaxAttributes` still 16); omitted on `*.start` and success, present on
+  failure/cancellation with the canonical mapped code. `schema_version` and
+  `redaction_version` remain `"1"`; existing records stay valid. The legacy
+  `path` field remains reserved/unreachable and is rejected as `unknown_field`.
+- All existing error codes/families and exit statuses are unchanged.
+
+### Behavior change
+
+- New `logs status|show|purge` command group and default-on local logging as
+  an additive side effect of eligible non-root real mutations after their
+  existing gates. Eligible operations may create `<state>/pscku/logs` and
+  private `0600` log/lock/rotation files; ineligible/refused operations and
+  all `logs.*` remain zero-write and never construct a logger.
+- `logs purge` real execution is the only `logs.*` write path; create/scan/
+  unlink failures, corruption, drift, and partial progress stop safely and are
+  never reported as success. `logs status`/`show`/`purge --dry-run` remain
+  zero-write and lock-free.
+- `aur review` with a newly created durable approval now writes one audit-only
+  `approval.changed` record; idempotent identical review return writes none.
+- Existing v0.3 command output, prompts, exit statuses, config/cache/state/
+  registry/approval formats, helper boundary/audit sink, and mutation
+  semantics are otherwise unchanged.
+
+### Compatibility notes
+
+- Module remains `go 1.23` with Go standard library only; no `go.mod`
+  dependency changes. `pscku.config.v1` schema/keys are unchanged; logging and
+  log limits/caps are fixed compiled constants with no config/env/CLI switch.
+- Existing `internal/logging` exported API and schema remain source-compatible;
+  hardening tightens unsafe-path rejection and clamps rotation to existing
+  defaults/caps; `Config.Euid`/`Config.LockWait`, `app.Deps` seams, and repair/
+  aurreview hooks are additive/zero-value compatible. `pscku.cache.*`,
+  `pscku.source.*`, approvals/consents, and helper audit formats are unchanged.
+- `logs.*` accepts only common presentation flags plus `--dry-run` on purge;
+  existing commands reject unknown/inapplicable options as before. Existing
+  v0.3 release notes remain historical at `docs/release/v0.3.0.md` (and v0.2/
+  v0.1); current notes are `docs/release/v0.4.0.md`.
+
+### Verification observed on code commit C
+
+Verification was run in the main checkout after fast-forwarding `main` to code
+commit `a02ec28a18a806e942a042f73cb1274c65f6fab4` (2026-12-21) on Linux/amd64
+with Go `go1.27.5-X:nodwarf5` and `PSCKU_VERSION=0.4.0` where noted:
+
+- `git ls-files -z -- '*.go' | xargs -0 -r gofmt -l` exited `0` with empty
+  output; `go vet ./...` exited `0`; `make fmt-check` exited `0`.
+- `go test -count=1 ./...` exited `0`; all 53 packages reported `ok`.
+- `go test -race -count=1 ./...` exited `0`; all 53 packages reported `ok`.
+- Linux/arm64 cross-builds `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build` of
+  `./cmd/pscku` and `./cmd/pscku-helper` to `/tmp/opencode/v040/` both exited
+  `0` (no native arm64 runtime run).
+- `env PSCKU_VERSION=0.4.0 make build` exited `0`: built `pscku 0.4.0`
+  (commit `a02ec28a18a806e942a042f73cb1274c65f6fab4`, date
+  `2026-12-21T10:01:13Z`) and `pscku-helper`, wrote `dist/SHA256SUMS`, and
+  `cd dist && sha256sum -c SHA256SUMS` reported `pscku: OK` and
+  `pscku-helper: OK`.
+- `./dist/pscku --version` printed
+  `pscku 0.4.0 (commit a02ec28a18a806e942a042f73cb1274c65f6fab4, built 2026-12-21T10:01:13Z)`;
+  `./dist/pscku --json version` printed a one-line `pscku.output.v1` envelope
+  with `data.name` `pscku` and `data.version` `0.4.0`.
+- A markdown relative-link and anchor check over the changed docs
+  (`CHANGELOG.md`, `README.md`, `docs/usage.md`, `docs/design/cli-contract.md`,
+  `docs/release/v0.4.0.md`) checked 147 relative links/anchors with 0 errors.
+
+See [`docs/release/v0.4.0.md`](docs/release/v0.4.0.md) for the observed
+command/result table, the explicit "What was not verified here" boundaries (no
+real root/sudo/helper/pacman/makepkg/gpg/bwrap/package transaction or live AUR
+network/git fetch, no native arm64 runtime, no local Go 1.23 toolchain run, no
+push/publish/deploy/signing), and complete limitations.
+
+### Known limitations
+
+- Local structured logging is best-effort, user-private, same-UID modifiable,
+  and not an audit/tamper-proof trail: no hash chain/signature/guaranteed
+  delivery/secure erase/retry/fallback/warning; 500 ms lock contention drops
+  records; rotation/retention caps discard older records; fsync/short-write
+  errors may leave partial bytes; corrupt trailing records block later writes;
+  >1024 entries aborts a write non-fatally; noncanonical names are untouched.
+  No telemetry, diagnostics bundle, crash upload, log export, or build-log
+  retention exists; `build.finish.log_retained` is always `false`; records
+  omit target names/source IDs/paths/URLs/raw errors/output/payloads and are
+  not a substitute for pscku errors, journals, approvals, or pacman logs.
+- Logging only covers eligible non-root real mutations after their boundary;
+  help/version, read-only commands, `--dry-run`, `cache.*`, `logs.*`,
+  `aur install`, euid 0, and pre-boundary refusals/cancellations write nothing
+  and create no logs directory. `approval.changed` covers only newly created
+  durable AUR review approvals; idempotent returns emit nothing.
+- Logs command limits: `logs status` is metadata-only/lower-bound on scan
+  truncation; `logs show` caps at 512 records/8 MiB with bounded lookahead,
+  does not detect corruption past its stop point, and renders schema-valid
+  values without semantic redaction; `logs purge --dry-run` is no-write and
+  real `logs purge` requires interactive TTYs/default-No/no `--yes`, hashes
+  <=64 MiB preview + <=64 MiB under-lock, does not parse JSONL content,
+  preserves lock sidecars/unknown/noncanonical entries, is not crash-atomic,
+  may leave created sidecars/partial removals on mid-execution failure (never
+  reported success; retry idempotent), and does not securely erase data.
+  Status/show/dry-run take no locks and may observe concurrent writer changes.
+- v0.3 limitations remain: advisory disposable AUR cache only; no persistent
+  Git cache or offline review/build; no AUR/external installation
+  (`aur install` fails `policy.verified_staging_unavailable`); no cgroup
+  CPU/memory/PID enforcement and seccomp deny-list only on `amd64`/`arm64`;
+  administrator-provisioned build rootfs and discarded build logs; no
+  unattended mutations/`--noconfirm`/password-askpass-GUI/configurable helper
+  path; advisory local-filesystem locks; no package-content sandbox/
+  transactional rollback; `make` does not install binaries, provision rootfs,
+  configure policy, sign, push, publish, or deploy.
 
 ## [0.3.0]
 

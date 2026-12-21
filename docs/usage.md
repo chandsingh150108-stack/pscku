@@ -20,7 +20,8 @@ are added for logging or the `logs` lifecycle. The normative v0.4 contracts are
 [`design/logging-audit-resolutions-v0.4.md`](design/logging-audit-resolutions-v0.4.md),
 and [`design/logging-test-v0.4.md`](design/logging-test-v0.4.md); release
 verification evidence, when recorded, is in [`../CHANGELOG.md`](../CHANGELOG.md)
-and release notes. This guide does not claim test results.
+and the current [`release/v0.4.0.md`](release/v0.4.0.md) release notes. This
+guide does not claim test results.
 
 ## Contents
 
@@ -133,6 +134,7 @@ PSCKU_VERSION=0.4.0 make build
 
 CI uses `PSCKU_VERSION=0.4.0` and asserts `pscku 0.4.0` / JSON version `0.4.0`,
 alongside the existing format, vet, test, race, build, and checksum checks.
+Current release notes are [`release/v0.4.0.md`](release/v0.4.0.md).
 Historical release notes remain unchanged at [`release/v0.3.0.md`](release/v0.3.0.md),
 [`release/v0.2.0.md`](release/v0.2.0.md), and
 [`release/v0.1.0.md`](release/v0.1.0.md). Release scope, observed verification

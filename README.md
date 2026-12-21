@@ -14,8 +14,9 @@ The design documents in [`docs/design/`](docs/design/) and
 logging contracts (with status headers noting implemented subsets). This
 README, [`docs/usage.md`](docs/usage.md), and [`CHANGELOG.md`](CHANGELOG.md)
 describe the behavior implemented in v0.4.0; where they differ, the v0.4
-limitations below apply. Historical release notes remain in
-[`docs/release/v0.3.0.md`](docs/release/v0.3.0.md),
+limitations below apply. Current release notes are in
+[`docs/release/v0.4.0.md`](docs/release/v0.4.0.md). Historical release notes
+remain in [`docs/release/v0.3.0.md`](docs/release/v0.3.0.md),
 [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md), and
 [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md). Release verification
 evidence is recorded in `CHANGELOG.md` and release notes where available; this
@@ -380,7 +381,11 @@ expectations.
   review/build workflows, configuration, paths, helper setup, repair, privacy
   rules, and troubleshooting.
 - [`CHANGELOG.md`](CHANGELOG.md): recorded changes and any observed release
-  verification details, plus preserved historical v0.3.0/v0.2.0/v0.1.0 history.
+  verification details for the current v0.4.0 line, plus preserved historical
+  v0.3.0/v0.2.0/v0.1.0 history.
+- [`docs/release/v0.4.0.md`](docs/release/v0.4.0.md): current v0.4.0 release
+  notes, observed verification details, unverified boundaries, and known
+  limitations.
 - [`docs/design/logs-cli-v0.4.md`](docs/design/logs-cli-v0.4.md): normative v0.4
   `logs status|show|purge` CLI contract, layout validation, limits, JSON/human
   templates, and errors.
@@ -397,9 +402,10 @@ expectations.
   logging acceptance test strategy and verification commands.
 - [`docs/release/v0.3.0.md`](docs/release/v0.3.0.md): historical v0.3.0 release
   notes and recorded verification details.
-- [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md): v0.2.0 release notes and
-  recorded verification details.
-- [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md): v0.1.0 release notes.
+- [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md): historical v0.2.0 release
+  notes and recorded verification details.
+- [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md): historical v0.1.0 release
+  notes.
 - [`docs/design/cache-offline-v0.3.md`](docs/design/cache-offline-v0.3.md),
   [`docs/design/cache-cli-test-v0.3.md`](docs/design/cache-cli-test-v0.3.md),
   and [`docs/design/cache-audit-resolutions.md`](docs/design/cache-audit-resolutions.md):
