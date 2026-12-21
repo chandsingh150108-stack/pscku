@@ -103,6 +103,11 @@ type Deps struct {
 	InstalledPackages func(ctx context.Context, root string) (map[string]string, error)
 
 	Doctor *doctor.Doctor
+
+	// CacheLimits is an optional test seam for cache lifecycle limits and
+	// filesystem fault injection. The zero value resolves to the fixed
+	// contract defaults; it is never populated from config or CLI input.
+	CacheLimits cachemanage.Limits
 }
 
 // App is the testable pscku CLI application.
@@ -328,6 +333,12 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 		out = a.cmdDoctor(ctx, inv, res.Operands)
 	case "repair":
 		out = a.cmdRepair(ctx, inv, res.Operands)
+	case "cache.status":
+		out = a.cmdCacheStatus(ctx, inv, res.Operands)
+	case "cache.verify":
+		out = a.cmdCacheVerify(ctx, inv, res.Operands)
+	case "cache.prune":
+		out = a.cmdCachePrune(ctx, inv, res.Operands)
 	default:
 		out = outcome{fail: newFailure(errs.CodeUsageUnknownCommand, "unknown command", "run 'pscku --help'", map[string]any{"command": res.Command}, -1)}
 	}
