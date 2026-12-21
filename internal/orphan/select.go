@@ -3,6 +3,7 @@ package orphan
 import (
 	"encoding/json"
 	"sort"
+	"unicode/utf8"
 )
 
 const reasonDependencyPreservationFailed = "dependency_preservation_failed"
@@ -345,6 +346,15 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 		return warnings[i].Reason < warnings[j].Reason
 	})
 
+	// Incremental materialization budget. Public output DTO bytes and internal
+	// provenance/hold-exclusion records are accounted before each element is
+	// appended, so an oversized selection fails closed without materializing
+	// or JSON-encoding the full output.
+	budget := newSelectionOutputBudget()
+	if !budget.addJSONOutputHead(policy.IncludeForeign, policy.IncludeOptional, policy.Keep, len(candIndices) == 0) {
+		return Selection{}, graphLimitError()
+	}
+
 	// Public candidate DTOs, sorted bytewise by name (candIndices order).
 	candidates := make([]Candidate, 0, m)
 	for ci, idx := range candIndices {
@@ -361,7 +371,7 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 		}
 		optionalOf := nonNilStrings(optionalOwners[idx])
 		_, inSync := syncSet[pkg.Name]
-		candidates = append(candidates, Candidate{
+		candidate := Candidate{
 			Name:           pkg.Name,
 			Version:        pkg.Version,
 			Classification: classification,
@@ -370,7 +380,17 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 			Optional:       len(optionalOwners[idx]) > 0,
 			OptionalOf:     optionalOf,
 			RequiredBy:     requiredBy,
-		})
+		}
+		if ci > 0 && !budget.add(1) {
+			return Selection{}, graphLimitError()
+		}
+		if !budget.addJSONCandidate(candidate) {
+			return Selection{}, graphLimitError()
+		}
+		candidates = append(candidates, candidate)
+	}
+	if !budget.addJSONCandidatesEndProtectedStart() {
+		return Selection{}, graphLimitError()
 	}
 
 	// Protected DTOs, sorted bytewise by name (pkgs order).
@@ -410,20 +430,42 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 			}
 			requiredBy = append(requiredBy, pkgs[q].Name)
 		}
-		protected = append(protected, Protected{
+		protectedEntry := Protected{
 			Name:       pkg.Name,
 			Version:    pkg.Version,
 			Reasons:    reasons,
 			RequiredBy: requiredBy,
 			OptionalOf: nonNilStrings(optionalOwners[i]),
-		})
+		}
+		if len(protected) > 0 && !budget.add(1) {
+			return Selection{}, graphLimitError()
+		}
+		if !budget.addJSONProtected(protectedEntry) {
+			return Selection{}, graphLimitError()
+		}
 		if len(holdMatches[i]) > 0 || len(optionalOwners[i]) > 0 {
-			provenance = append(provenance, ProtectedProvenance{
+			provenanceEntry := ProtectedProvenance{
 				Package:        pkg.Name,
 				HoldPatterns:   nonNilStrings(holdMatches[i]),
 				OptionalOwners: nonNilStrings(optionalOwners[i]),
-			})
+			}
+			if len(provenance) == 0 {
+				// Reserve the enclosing JSON array brackets.
+				if !budget.add(2) {
+					return Selection{}, graphLimitError()
+				}
+			} else if !budget.add(1) {
+				return Selection{}, graphLimitError()
+			}
+			if !budget.addJSONProtectedProvenance(provenanceEntry) {
+				return Selection{}, graphLimitError()
+			}
+			provenance = append(provenance, provenanceEntry)
 		}
+		protected = append(protected, protectedEntry)
+	}
+	if !budget.addJSONOutputEnd() {
+		return Selection{}, graphLimitError()
 	}
 
 	holdExclusions := make([]string, 0)
@@ -431,6 +473,9 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 		if pkg.Reason == ReasonDependency && len(holdMatches[i]) > 0 {
 			holdExclusions = append(holdExclusions, pkg.Name)
 		}
+	}
+	if len(holdExclusions) > 0 && !budget.addJSONStringArray(holdExclusions) {
+		return Selection{}, graphLimitError()
 	}
 
 	snapshotDigest, digestErr := SnapshotDigest(s, policy)
@@ -454,9 +499,6 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 		Warnings:          warnings,
 		SnapshotDigest:    snapshotDigest,
 		PolicyFingerprint: policyFingerprint,
-	}
-	if e := checkSelectionOutputSize(sel.Output()); e != nil {
-		return Selection{}, e
 	}
 	return sel, nil
 }
@@ -523,12 +565,24 @@ func compileSelectionHoldPatterns(raw []string) ([]HoldPattern, error) {
 	return out, nil
 }
 
+// holdMatchCells returns deterministic worst-case work units for matching name
+// against pat. Each atom costs one DP cell layer of len(name)+1; a bracket
+// class additionally scans up to len(ranges) inclusive ranges for every
+// position, so its per-atom cost includes that range factor.
 func holdMatchCells(pat HoldPattern, name string) int64 {
-	atoms := int64(len(pat.atoms))
-	if atoms < 1 {
-		atoms = 1
+	width := int64(len(name)) + 1
+	if len(pat.atoms) == 0 {
+		return width
 	}
-	return atoms * int64(len(name)+1)
+	var total int64
+	for _, atom := range pat.atoms {
+		factor := int64(1)
+		if atom.kind == fnAtomClass {
+			factor += int64(len(atom.ranges))
+		}
+		total += width * factor
+	}
+	return total
 }
 
 func checkDependencyPreservation(pkgs []Package, adj [][]int, reach []bool, candidate []bool) *Error {
@@ -624,6 +678,214 @@ func checkSelectionTargets(names []string) *Error {
 		}
 	}
 	return nil
+}
+
+const (
+	jsonOutputHead             = `{"include_foreign":`
+	jsonOutputIncludeOptional  = `,"include_optional":`
+	jsonOutputKeep             = `,"keep":`
+	jsonOutputNoOp             = `,"no_op":`
+	jsonOutputCandidatesOpen   = `,"candidates":[`
+	jsonOutputProtectedOpen    = `],"protected":[`
+	jsonOutputEnd              = `]}`
+	jsonCandidateOpen          = `{"name":`
+	jsonCandidateVersion       = `,"version":`
+	jsonCandidateClass         = `,"classification":`
+	jsonCandidateReason        = `,"reason":`
+	jsonCandidateForeign       = `,"foreign":`
+	jsonCandidateOptional      = `,"optional":`
+	jsonCandidateOptionalOf    = `,"optional_of":`
+	jsonCandidateRequiredBy    = `,"required_by":`
+	jsonProtectedOpen          = `{"name":`
+	jsonProtectedVersion       = `,"version":`
+	jsonProtectedReasons       = `,"reasons":`
+	jsonProtectedRequiredBy    = `,"required_by":`
+	jsonProtectedOptionalOf    = `,"optional_of":`
+	jsonProvenanceOpen         = `{"package":`
+	jsonProvenanceHoldPatterns = `,"hold_patterns":`
+	jsonProvenanceOptional     = `,"optional_owners":`
+	jsonObjectEnd              = `}`
+)
+
+// selectionOutputBudget accumulates JSON-encoded bytes consumed while
+// materializing selection DTOs and fails closed once the fixed cap is reached.
+type selectionOutputBudget struct {
+	used  int64
+	limit int64
+}
+
+func newSelectionOutputBudget() selectionOutputBudget {
+	return selectionOutputBudget{limit: int64(MaxSelectionOutputBytes)}
+}
+
+func (b *selectionOutputBudget) add(n int64) bool {
+	if n < 0 || b.used > b.limit-n {
+		return false
+	}
+	b.used += n
+	return true
+}
+
+func (b *selectionOutputBudget) addJSONString(s string) bool {
+	return b.add(jsonStringEncodedSize(s))
+}
+
+func (b *selectionOutputBudget) addJSONBool(v bool) bool {
+	if v {
+		return b.add(int64(len("true")))
+	}
+	return b.add(int64(len("false")))
+}
+
+// addJSONStringArray accounts a canonical non-nil string slice as JSON [],
+// never as null, matching Selection.Output().
+func (b *selectionOutputBudget) addJSONStringArray(values []string) bool {
+	if !b.add(2) {
+		return false
+	}
+	for i, value := range values {
+		if i > 0 && !b.add(1) {
+			return false
+		}
+		if !b.addJSONString(value) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *selectionOutputBudget) addJSONOutputHead(includeForeign, includeOptional bool, keep []string, noOp bool) bool {
+	if !b.add(int64(len(jsonOutputHead))) || !b.addJSONBool(includeForeign) {
+		return false
+	}
+	if !b.add(int64(len(jsonOutputIncludeOptional))) || !b.addJSONBool(includeOptional) {
+		return false
+	}
+	if !b.add(int64(len(jsonOutputKeep))) || !b.addJSONStringArray(keep) {
+		return false
+	}
+	if !b.add(int64(len(jsonOutputNoOp))) || !b.addJSONBool(noOp) {
+		return false
+	}
+	return b.add(int64(len(jsonOutputCandidatesOpen)))
+}
+
+func (b *selectionOutputBudget) addJSONCandidatesEndProtectedStart() bool {
+	return b.add(int64(len(jsonOutputProtectedOpen)))
+}
+
+func (b *selectionOutputBudget) addJSONOutputEnd() bool {
+	return b.add(int64(len(jsonOutputEnd)))
+}
+
+func (b *selectionOutputBudget) addJSONCandidate(c Candidate) bool {
+	return b.add(int64(len(jsonCandidateOpen))) &&
+		b.addJSONString(c.Name) &&
+		b.add(int64(len(jsonCandidateVersion))) &&
+		b.addJSONString(c.Version) &&
+		b.add(int64(len(jsonCandidateClass))) &&
+		b.addJSONString(string(c.Classification)) &&
+		b.add(int64(len(jsonCandidateReason))) &&
+		b.addJSONString(c.Reason) &&
+		b.add(int64(len(jsonCandidateForeign))) &&
+		b.addJSONBool(c.Foreign) &&
+		b.add(int64(len(jsonCandidateOptional))) &&
+		b.addJSONBool(c.Optional) &&
+		b.add(int64(len(jsonCandidateOptionalOf))) &&
+		b.addJSONStringArray(c.OptionalOf) &&
+		b.add(int64(len(jsonCandidateRequiredBy))) &&
+		b.addJSONStringArray(c.RequiredBy) &&
+		b.add(int64(len(jsonObjectEnd)))
+}
+
+func (b *selectionOutputBudget) addJSONProtected(p Protected) bool {
+	return b.add(int64(len(jsonProtectedOpen))) &&
+		b.addJSONString(p.Name) &&
+		b.add(int64(len(jsonProtectedVersion))) &&
+		b.addJSONString(p.Version) &&
+		b.add(int64(len(jsonProtectedReasons))) &&
+		b.addJSONStringArray(p.Reasons) &&
+		b.add(int64(len(jsonProtectedRequiredBy))) &&
+		b.addJSONStringArray(p.RequiredBy) &&
+		b.add(int64(len(jsonProtectedOptionalOf))) &&
+		b.addJSONStringArray(p.OptionalOf) &&
+		b.add(int64(len(jsonObjectEnd)))
+}
+
+func (b *selectionOutputBudget) addJSONProtectedProvenance(p ProtectedProvenance) bool {
+	return b.add(int64(len(jsonProvenanceOpen))) &&
+		b.addJSONString(p.Package) &&
+		b.add(int64(len(jsonProvenanceHoldPatterns))) &&
+		b.addJSONStringArray(p.HoldPatterns) &&
+		b.add(int64(len(jsonProvenanceOptional))) &&
+		b.addJSONStringArray(p.OptionalOwners) &&
+		b.add(int64(len(jsonObjectEnd)))
+}
+
+// addJSONOutput accounts a complete public orphans DTO exactly as
+// json.Marshal encodes canonical non-nil selection DTOs.
+func (b *selectionOutputBudget) addJSONOutput(out Output) bool {
+	if !b.addJSONOutputHead(out.IncludeForeign, out.IncludeOptional, out.Keep, out.NoOp) {
+		return false
+	}
+	for i, c := range out.Candidates {
+		if i > 0 && !b.add(1) {
+			return false
+		}
+		if !b.addJSONCandidate(c) {
+			return false
+		}
+	}
+	if !b.addJSONCandidatesEndProtectedStart() {
+		return false
+	}
+	for i, p := range out.Protected {
+		if i > 0 && !b.add(1) {
+			return false
+		}
+		if !b.addJSONProtected(p) {
+			return false
+		}
+	}
+	return b.addJSONOutputEnd()
+}
+
+// jsonStringEncodedSize returns the exact byte length of s encoded as a JSON
+// string by encoding/json.Marshal (including quotes and HTML-safe escaping).
+func jsonStringEncodedSize(s string) int64 {
+	size := int64(2)
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '\\' || c == '"':
+				size += 2
+			case c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t':
+				size += 2
+			case c < 0x20 || c == 0x7f || c == '<' || c == '>' || c == '&':
+				size += 6
+			default:
+				size++
+			}
+			i++
+			continue
+		}
+		r, runeSize := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && runeSize == 1 {
+			// Conservative across encoding/json v1 (\ufffd) and v2 (literal
+			// U+FFFD): charge the longer escaped form.
+			size += 6
+			i++
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			size += 6
+		} else {
+			size += int64(runeSize)
+		}
+		i += runeSize
+	}
+	return size
 }
 
 func checkSelectionOutputSize(out Output) *Error {
