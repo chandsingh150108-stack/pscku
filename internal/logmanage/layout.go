@@ -251,15 +251,6 @@ func classifyEntry(name string) entryClass {
 	return entryClass{kind: entryUnknown}
 }
 
-func parseDirentNames(buf []byte) ([]string, error) {
-	var names []string
-	names, _, err := appendDirentNamesBounded(buf, names, 0, false)
-	if err != nil {
-		return nil, err
-	}
-	return names, nil
-}
-
 // appendDirentNamesBounded parses raw dirent records from buf into names,
 // stopping as soon as one more named entry than maxNames would be examined.
 // It processes at most the remaining limit+1 raw named entries and never

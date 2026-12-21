@@ -631,7 +631,7 @@ existing registry state that is unreadable, corrupt, or insecure fails closed
 without truncation or repair.
 
 - `pscku source add <id> <location> [--kind manifest]
-  [--fingerprint <hex>]... [--allowed-origin <https-origin>]...
+  --fingerprint <hex> ... [--allowed-origin <https-origin>]...
   [--key-file <path>]...`
   - `<id>` validates as above; duplicate id is `source.exists` (`5`).
   - `--kind` defaults to and accepts only `"manifest"` in v1. `--kind

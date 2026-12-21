@@ -160,16 +160,6 @@ func logsPurgeCancelledFailure(reason string) *appFailure {
 	)
 }
 
-func logsCancelledFailure(operation, reason string) *appFailure {
-	return newFailure(
-		errs.CodeCancelled,
-		"pscku logs operation was cancelled",
-		"",
-		map[string]any{"operation": operation, "reason": reason},
-		errs.ExitPolicy,
-	)
-}
-
 func logsIOErrorFailure(operation string) *appFailure {
 	return newFailure(
 		errs.CodeIOError,
