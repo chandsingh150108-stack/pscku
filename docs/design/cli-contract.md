@@ -1,6 +1,6 @@
 # pscku CLI v1 contract
 
-**Status:** Design contract for implementation; **v0.4.0** is the current
+**Status:** Design contract for implementation; **v0.5.0** is the current
 implementation target in this repository. The **v0.3.0** narrowed baseline and
 its historical notes are preserved below. v0.3 implements the
 documented read-only official/AUR surface, official mutations, source
@@ -33,13 +33,15 @@ use namespaces/tmpfs/a 30-minute timeout/artifact caps; external manifests are
 identity-only (`description:null`) and artifacts are never downloaded or
 installed; `aur install` remains fail-closed. No new `pscku.config.v1` keys are
 introduced. Normative v1 behavior remains the target where not narrowed by
-v0.3 or v0.4; `README.md` and `docs/usage.md` define actual v0.4 behavior;
+v0.3, v0.4, or v0.5; `README.md` and `docs/usage.md` define actual v0.5 behavior;
 normative v0.3 cache/AUR/offline rules are in
 [`cache-offline-v0.3.md`](cache-offline-v0.3.md),
 [`cache-cli-test-v0.3.md`](cache-cli-test-v0.3.md), and the authoritative
 [`cache-audit-resolutions.md`](cache-audit-resolutions.md); normative v0.4
 logging/logs rules are in the implementation notes below. Examples use
 illustrative package versions and outputs.
+
+**v0.5.0 implementation notes:** v0.5 adds the additive unprivileged `remove --orphans` mode with `--include-foreign`, `--include-optional`, and repeatable `--keep <pkg>` (zero operands; `--keep` is per-invocation only; at most 1024 raw occurrences, 64 KiB raw value bytes before dedup, and 256 distinct names). Deterministic protected-root selection protects explicit/missing reason, `--keep`, `HoldPkg` (resolved via strict host config and the orphan fnmatch subset), foreign packages (default-protected), and optional dependencies (default-protected) with explicit opt-in warnings; unknown/other install reason and self-dependency (including via own `provides`; self-`provides` alone is harmless) are fail-closed blockers. Ordinary named-target `remove`, the fixed helper (`/usr/lib/pscku/pscku-helper`, closed `install`/`remove`/`full-upgrade` actions, exact target list to `pacman -R --color never -- ...`), and the v0.4 logging schema/events/fields (`schema_version`/`redaction_version` `"1"`) are unchanged. Orphan acquisition uses the single injected runner in exact order `pacman -Qii --color never` then `pacman -Slq --color never` (no shell/operands/`--`/refresh/config/root/dbpath overrides) after strict host config via `pacmanconf.LoadStrict` and fd-based read-only no-follow preflight (no writes/locks/`db.lck` probes/directory creation); production execution uses bounded `LimitedExecRunner` with fixed `/usr/bin/pacman`, `cwd` `/`, stdin `nil`, environment only `LC_ALL=C`/`LANG=C`, fixed caps/deadlines, and cancellation propagation; there is no production config-path override seam. Every executed `remove --orphans` invocation (including `--dry-run`, zero-candidate no-op, and post-syntax operands) refuses euid `0` at validation step 6 with `policy.root_execution_denied` (`5`, details exactly `{"command":"remove"}`) before environment lookup/path stat/config/runner/prompt/stdin, using an environment-free emitter and no root read-only admission/logger; `--root` with `--orphans` is `usage.unsupported_flag` (`2`, command `"remove"`, option `"--root"`) at step 4, and non-host/alternate resolved roots fail `policy.root_override_denied` (`5`, details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`) before any query. Orphan planning fails closed on corrupt/unreadable/invalid local/sync DB, unknown install reason, malformed metadata, zero configured repositories, or empty/invalid `-Slq` output (`--include-foreign` never overrides this), with deterministic bytewise ordering, fixed caps/blockers, domain-separated snapshot/plan digests (ordinary remove canonical JSON/digests byte-identical), pre-elevation revalidation (`plan_digest_mismatch`/`revalidation_failed`/`plan_context_drift`), exact optional `orphans` output only in orphan mode (dry-run keeps `plan_digest`+`freshness`; completed has neither `freshness` nor top-level `plan_digest`), fixed warning order and stderr format `pscku: warning: <message> [<code>]`, and unchanged four-event logging eligibility only after confirmation/revalidation/elevation-request construction for successful real non-empty plans. Normative v0.5 contracts and the authoritative audit-resolution appendix are [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md), [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md), [`orphans-test-v0.5.md`](orphans-test-v0.5.md), [`orphans-release-v0.5.md`](orphans-release-v0.5.md), and [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md).
 
 **v0.4.0 implementation notes:** v0.4 adds the additive unprivileged `logs`
 command group (`logs.status` read-only metadata-only zero-write, `logs.show`
@@ -190,6 +192,7 @@ supersede them.
    flag or credential config field. pscku performs no GUI password, askpass,
    `zenity`/`kdialog`, or `sudo -S` handling; authentication belongs solely to the
    administrator-configured fixed system elevator.
+7. **Orphan selection is deterministic, conservative, and fail-closed.** `remove --orphans` derives a pure bytewise-ordered plan from read-only pacman outputs and strict host configuration only; it never uses a shell/pipe, refreshes sync databases, accesses the network, mutates the pacman DB/`%REASON%`, or writes a durable requested/keep store. Corrupt/unreadable/invalid inputs, unknown install reason, self-dependency, malformed metadata, zero configured repositories, and empty/invalid sync output block with no executable plan; `--include-foreign`/`--include-optional` are explicit opt-ins only, and protected roots/`--keep`/`HoldPkg` are never silently removed.
 
 ## 2. Invocation grammar and parsing
 
@@ -199,6 +202,7 @@ pscku source <add|list|remove|enable|disable> [options] [--] [operands...]
 pscku aur <search|info|review|build|install> [options] [--] [operands...]
 pscku cache <status|verify|prune> [options] [--] [operands...]
 pscku logs <status|show|purge> [options] [--] [operands...]
+pscku remove --orphans [options] [--]   # no operands; --include-foreign/--include-optional/--keep only here
 pscku help [command...]
 ```
 
@@ -229,7 +233,8 @@ pscku help [command...]
   `pscku logs --help`, `pscku help source`, `pscku help aur`,
   `pscku help cache`, `pscku help logs`, and per-command
   `pscku <command> --help`/`-h` (including `pscku logs status --help`,
-  `pscku logs show --help`, `pscku logs purge --help`). A dotted top-level
+  `pscku logs show --help`, `pscku logs purge --help`, and `pscku remove --help`,
+  which shows both the ordinary and orphan usage lines). A dotted top-level
   `pscku cache.status` or `pscku logs.status` token without `help` is an
   unknown top-level command (`usage.unknown_command`, `2`); dotted cache/logs
   paths are valid help topics only. An unknown topic is
@@ -331,6 +336,32 @@ mutations that fail step 3 never read config, validate operands, or perform
 network resolution/elevation. Real mutations that fail later gates never
 perform network resolution or elevation.
 
+**Exact v0.5 `remove --orphans` validation order (supersedes the generic order
+for orphan mode; see [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md) and the
+authoritative [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md)
+§2.2):**
+
+| Step | Check | Failure |
+| --- | --- | --- |
+| 1 | Pure argv/value syntax, unknown commands/options, missing values, boolean `=value`, help/version short-circuit; no env/path/config access. | `usage.*` (`2`), or help/version exit `0`. |
+| 2 | Duplicate/conflict checks (repeated single-occurrence options including `--orphans`/`--include-foreign`/`--include-optional`; duplicate `--keep` is allowed and deduplicated only after each value validates). | `usage.conflict` (`2`). |
+| 3 | Existing pre-config source/kind policy exceptions (`--source external\|aur`, `--kind pacman-repo`). | `policy.source_unsupported` (`5`) as baseline. |
+| 4 | Applicability, including `--root` combined with `--orphans` (always pure applicability, valid root value; parser syntax/duplicate errors are earlier) and `--orphans` accepted only on `remove`. | `usage.unsupported_flag` (`2`, command `"remove"`, option `"--root"`). |
+| 5 | Option dependencies: `--include-foreign`/`--include-optional`/`--keep` without `--orphans` on `remove`. | `usage.missing_argument` (`2`, `missing:"--orphans"`), preceding `Unsupported`. |
+| 6 | euid-0 gate for every executed orphan invocation including `--dry-run`/no-op/post-syntax operands; environment-free emitter (no `LookupEnv`), no path/config/runner/prompt/stdin. | `policy.root_execution_denied` (`5`, details exactly `{"command":"remove"}`). |
+| 7 | Real (not `--dry-run`) pre-config mutation gates in existing order: CLI `--offline`, non-TTY/`--no-input`/unattended, missing elevation boundary. | `offline.refused` (`3`), `policy.unattended_unsupported` (`5`), `elevation.unavailable` (`3`). |
+| 8 | Config/environment load (strict orphan config `pacmanconf.LoadStrict`) and effective-config real offline refusal. | `config.*` (`3`) / `offline.refused` (`3`). |
+| 9 | Operand and keep validation: any operand with `--orphans` (including after `--`) fails `usage.invalid_argument` details `{"command":"remove","option":"--orphans","argument_index":<first operand index>}`; keep syntax/value/dedup/raw caps (1024 occurrences, 64 KiB raw bytes, 256 distinct). | `usage.invalid_argument`/`usage.invalid_target` (`2`); caps `{"option":"--keep","reason":"too_many_values"\|"value_bytes_exceeded"}`. |
+| 10 | Read-only snapshot acquisition (`pacman -Qii --color never` then `pacman -Slq --color never`) + plan + keep-installed lookup; missing keep name. | `source.*`/`config.*`/`policy.refused` as §8.2.2; missing keep `package.not_found` (`4`, details `{"operation":"remove","targets":[<sorted missing keep names>]}`). |
+| 11 | Supplied `--plan-digest` comparison. | `plan.stale` (`5`, reason `plan_digest_mismatch`) before prompt/second snapshot/elevation/logs. |
+| 12 | Dry-run/no-op return, or real preview -> confirmation unless `--yes` -> second full snapshot/plan revalidation. | `cancelled`/`plan.stale` (`5`, `revalidation_failed` or `plan_context_drift`). |
+| 13 | Execution and post-boundary logging via the unchanged helper `remove` action. | Existing helper/elevation/transaction mappings. |
+
+Real non-TTY/euid gates (steps 6-7) precede step 9; dry-run config errors
+(step 8) precede step 9. Supplied-digest mismatch (step 11) precedes prompt,
+second snapshot, elevation, and logs. Help/version short-circuits exit `0`
+before the euid gate.
+
 ## 3. Commands
 
 | Command | Operands | Effect | Notes |
@@ -338,7 +369,7 @@ perform network resolution or elevation.
 | `search <term>...` | One to sixteen search terms | Read-only | Searches selected sources via `--source`; no elevation. Literal fixed-string AND matching for official sources; empty matches are success. |
 | `info <target>...` | One or more package targets | Read-only | Shows available/installed metadata; no elevation. AUR lookups are batched. |
 | `install <target>...` | One or more official package targets | Mutating unless `--dry-run` | Official repositories only; never searches/selects/builds AUR or external sources. Interactive TTY only for real mutations; plan digest binding applies. |
-| `remove <pkg>...` | One or more exact installed package names | Mutating unless `--dry-run` | Official/local installed names only; default `pacman -R` preserving `.pacsave`. Recursive/no-save options are deferred. |
+| `remove <pkg>...` / `remove --orphans [--include-foreign] [--include-optional] [--keep <pkg>]...` | Ordinary: one or more exact installed names. Orphan mode: **zero operands**. | Mutating unless `--dry-run` | Ordinary exact-name removal maps to unchanged helper `remove`/`pacman -R --color never -- <names>` preserving `.pacsave`; `--recursive`/`--no-save` remain `usage.unknown_flag` (`2`). v0.5 orphan mode computes a deterministic fail-closed plan from strict host config + read-only `-Qii`/`-Slq` acquisition, protects explicit/unknown/`--keep`/`HoldPkg`/foreign/optional roots, opts in explicitly with warnings, refuses euid `0` including dry-run, rejects `--root`/alternate roots, and sends only the exact sorted target list to the unchanged helper. See §3.4 and [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md). |
 | `upgrade` | None | Mutating unless `--dry-run` | Full official system upgrade only; never standalone sync-database refresh. |
 | `upgradeable` | None | Read-only | Lists available upgrades from existing sync databases; never refreshes; cites sync-database age/staleness. |
 | `list` | None | Read-only | Lists installed packages from the local package database. |
@@ -491,38 +522,175 @@ perform network resolution or elevation.
 
 ### 3.4 `remove`
 
-- Usage: `pscku remove <pkg>...` with `--dry-run`, `--yes`,
+```text
+pscku remove [options] [--] <pkg>...
+pscku remove --orphans [--include-foreign] [--include-optional] [--keep <pkg>]... [options] [--]
+```
+
+- **Ordinary `remove` is unchanged.** Usage accepts `--dry-run`, `--yes`,
   `--plan-digest <sha256>`, `--config`/`--no-config`/`--profile`, `--offline`,
-  `--root` (read-only/dry-run only), and output flags. `--recursive` and
-  `--no-save` are not v1 options; supplying them is `usage.unknown_flag` (`2`).
-- Targets are exact installed package names only: no repository qualification,
-  version constraints, groups, paths, or option-looking strings; group targets
-  are rejected as `usage.invalid_target` (`2`). A missing target is
-  `package.not_found` (`4`).
-- Default and only v1 remove semantics use the helper action
-  `remove <exact installed names...>` mapping to
-  `pacman -R --color never -- <names>`. Dependencies remain installed and
-  modified backup files are preserved as `.pacsave` by pacman. `--recursive`,
-  `--no-save`, and any `--include-foreign`/`--include-optional` behavior are
-  deferred until reviewed chroot/helper action variants and the protected-root
-  remove-orphans policy exist. The CLI does not expose, simulate, or promise them
-  in v1, and planner requests expose no recursive/no-save options for this CLI.
-- `HoldPkg` protection is removal-only. Interactive TTY removals of held targets
-  report the warning `planner.hold.target`/plan flag and proceed to pacman's
-  preserved default-No `HoldPkg` prompt; pscku never passes `--noconfirm`, and
-  `--yes` cannot pre-answer or bypass pacman's prompt. CLI unattended/non-TTY/
-  `--no-input` mutations fail deterministically with
-  `policy.unattended_unsupported` (`5`) before config/planner resolution,
-  including held removals; `policy.holdpkg`/`planner.hold.refused` applies only
-  to planner/API-level noninteractive held-removal evaluation outside the CLI
-  unattended gate.
-- A dry-run plan lists explicit removals and backup-file risk (`.pacsave`), is
-  advisory, includes `plan_digest`, and is re-resolved and digest-revalidated
-  immediately before any real execution. Real mutations require an interactive TTY
-  and fail closed with `policy.unattended_unsupported` (`5`) otherwise. Plan-digest
-  binding and `plan.stale` behavior are the same as Section 3.3.
-- `--offline` real removals fail `offline.refused` (`3`); `--root` real removals
-  fail `policy.root_override_denied` (`5`).
+  `--root` (read-only/dry-run only), and output flags. Targets are exact installed
+  package names only: no repository qualification, version constraints, groups,
+  paths, or option-looking strings; group targets are rejected as
+  `usage.invalid_target` (`2`) and a missing target is `package.not_found` (`4`).
+  It maps to the unchanged helper action `remove <exact installed names...>` ->
+  `pacman -R --color never -- <names>`, preserving `.pacsave`; dependencies remain
+  installed. `--recursive` and `--no-save` are not v1/v0.5 options and supplied
+  anywhere are `usage.unknown_flag` (`2`), including with `--orphans`. A dry-run
+  plan lists explicit removals/backup-file risk, includes `plan_digest`, and is
+  re-resolved/digest-revalidated before any real execution. `--offline` real
+  removals fail `offline.refused` (`3`); `--root` real removals fail
+  `policy.root_override_denied` (`5`); ordinary `remove --dry-run --root` remains
+  supported under Section 6.8.
+- **v0.5 orphan surface and options.** `--orphans`, `--include-foreign`,
+  `--include-optional`, and repeatable `--keep <pkg>` are accepted only on
+  `remove --orphans`; `--include-foreign`, `--include-optional`, and `--keep`
+  without `--orphans` on `remove` are `usage.missing_argument` (`2`, missing
+  `"--orphans"`) at validation step 5. New options are ignored on help/version,
+  `Allowed` only on the orphan path, and unsupported elsewhere; `remove` help
+  shows both ordinary and orphan usage lines. `remove --orphans` takes **zero
+  operands**: any operand (including after `--`) is `usage.invalid_argument`
+  (`2`) with details `{"command":"remove","option":"--orphans","argument_index":<first
+  operand index>}` at validation step 9. Repeated single-occurrence options
+  (including `--orphans`, `--include-foreign`, `--include-optional`) are
+  `usage.conflict` (`2`). Duplicate `--keep` values are allowed and deduplicated
+  only after each value validates; a separate-form `--keep` value beginning with
+  `-` is parser `usage.missing_argument`, an empty/control-containing value is
+  `usage.invalid_argument`, and malformed names fail `usage.invalid_target` with
+  details `{"option":"--keep","value_index":<1-based keep occurrence>}`. Raw
+  bounds at step 9: at most 1024 raw occurrences, 64 KiB total raw `--keep` value
+  bytes before dedup, and 256 distinct names after dedup; violations are
+  `usage.invalid_argument` (`2`) with details
+  `{"option":"--keep","reason":"too_many_values"}` or
+  `{"option":"--keep","reason":"value_bytes_exceeded"}` and never truncate.
+  Parser Option/Result structures retain occurrence and argument/value index
+  metadata sufficient to emit the exact step-9+ `argument_index`/`value_index`
+  details.
+- **Exact validation order.** Every executed `remove --orphans` invocation follows
+  the 13-step order in Section 2.1 (euid-0 gate at step 6; real pre-config gates
+  at step 7; strict config load at step 8; operand/keep validation at step 9;
+  snapshot/plan at step 10; supplied `--plan-digest` comparison at step 11;
+  dry-run/no-op or preview/confirmation/revalidation at step 12; execution and
+  post-boundary logging at step 13). `--root` with `--orphans` is always
+  `usage.unsupported_flag` (`2`, command `"remove"`, option `"--root"`) at step 4
+  before euid/config/alternate DB access, with parser syntax/duplicate errors
+  earlier; after config resolution a non-host resolved root fails
+  `policy.root_override_denied` (`5`). Real non-TTY/euid gates precede step 9;
+  dry-run config errors precede step 9; supplied-digest mismatch precedes
+  prompt/second snapshot/elevation/logs.
+- **Orphan protections and policy.** Protected roots are: installed packages
+  with explicit install reason (`%REASON%` missing or `0`), `--keep` names,
+  `HoldPkg` matches (resolved from strict host config and compiled with the
+  orphan fnmatch subset, never hardcoded), and — unless opted in — foreign
+  packages (literal name absent from configured sync names) and optional
+  dependencies (matching an installed package's `optdepends`). Unknown/other
+  install reason values are a fail-closed blocker (`installed_reason_unknown`,
+  exit `5`), never healthy or protected success. `--include-foreign` and
+  `--include-optional` permit candidate removal of those classes with fixed
+  warnings; they never disable fail-closed handling of zero repositories or
+  empty/invalid sync output. All satisfiers for `provides`/versioned provides
+  are retained conservatively (no single-provider invention); `replaces`,
+  `conflicts`, `makedepends`, and `checkdepends` never create edges. A package
+  depending on itself (including via its own `provides`) is a hard
+  `installed_metadata_invalid` blocker with no plan; self-`provides` without a
+  self-dependency is harmless. Candidate classification is `seed`, `cascade`, or
+  `cycle` with precedence `cycle` > `seed` > `cascade` and `reason` always
+  `"dependency"`; ordering is bytewise deterministic. Foreign classification
+  never implies AUR. `--keep` is per-invocation only; no durable requested/keep
+  store exists.
+- **Strict config, read-only acquisition, and fail-closed inputs.** Before any
+  pacman query, read-only fd/no-follow preflight verifies host `/` root identity,
+  absolute/clean `DBPath`, `<DBPath>/local` and `<DBPath>/sync` real directories,
+  `<DBPath>/local/ALPM_DB_VERSION` regular readable file size 1..32 decimal
+  digits, and each configured `<DBPath>/sync/<repo>.db` regular non-symlink file
+  size `>= 1`; it writes nothing, takes no locks, probes no `db.lck`, and creates
+  no directories. Acquisition uses the single injected runner in exact order
+  `pacman -Qii --color never` then `pacman -Slq --color never` (same runner,
+  first failure prevents the second; no shell/operands/`--`/refresh/config/root/
+  dbpath overrides); production uses bounded `LimitedExecRunner` (fixed
+  `/usr/bin/pacman`, cwd `/`, stdin `nil`, env only `LC_ALL=C`/`LANG=C`, fixed
+  caps and 10 s per-query/20 s total deadlines, cancellation propagation).
+  Host config is loaded via additive `pacmanconf.LoadStrict` through the injected
+  loader (default `LoadStrict("/etc/pacman.conf")`): unmatched `Include` globs and
+  duplicate repository section names are rejected; non-absolute explicit
+  `DBPath`, empty/missing `Architecture` (no host fallback), and
+  invalid/unsupported/over-limit `HoldPkg` patterns fail `config.syntax` (`3`);
+  ordinary planner `path.Match` behavior is unchanged. There is no production
+  config-path override seam. Clean-stderr malformed `-Qii`/`-Slq` output and
+  parser failures (`ParseQii`/`ParseNameList`, `ErrDuplicatePackage`,
+  `ErrTooManyRecords`, rejected `Architecture None`, exact backup statuses
+  `[modified]/[unmodified]/[unreadable]/[missing]`) fail closed; non-empty
+  stderr OR nonzero exit OR runner error fails closed even on exit 0 without
+  echoing/logging stderr. Zero configured repositories fail
+  `source.unavailable` (`3`, `sync_repository_missing`); configured repositories
+  with empty/invalid sync output fail `source.unavailable` (`3`,
+  `sync_db_unavailable`) and never yield all-foreign/all-removable success;
+  unsupported ALPM marker/DB version fails `local_db_unavailable` (`3`). Missing
+  keep names fail `package.not_found` (`4`, details `{"operation":"remove","targets":[<sorted
+  missing keep names>]}`). Fixed graph/output caps fail `policy.refused` (`5`,
+  `graph_limit_exceeded`/`target_limit_exceeded`) before dry-run success,
+  confirmation, elevation, or logs; keep caps fail usage (`2`). Fixed caps
+  include `MaxQiiInputBytes=16 MiB`, `MaxQiiRecords=16384`,
+  `MaxQiiLineBytes=1 MiB`, `MaxNameListInputBytes=4 MiB`,
+  `MaxNameListRecords=131072`, `MaxInstalledPackages=16384`,
+  `MaxDependencyEdges=262144`, `MaxProvenanceEntries=262144`,
+  `MaxRelationEntriesTotal=131072`, `MaxSelectionOutputBytes=16 MiB`,
+  `MaxKeepOccurrences=1024`, `MaxKeepEntries=256`, `MaxKeepRawBytes=65536`,
+  `MaxSelectionTargets=256`, `MaxSelectionTargetBytes=65536`,
+  `MaxHoldPatterns=64`, `MaxHoldPatternBytes=256`,
+  `MaxHoldTotalPatternBytes=4096`, `MaxHoldMatchWork=67108864`; no derived
+  limit truncates output/lists. Exact constants/parser limits are normative in
+  [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md) and the
+  [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md)
+  appendix (§5-§6).
+- **Digest, freshness, revalidation, and output.** The orphan snapshot/plan
+  digest covers installed semantic fields (name, version, arch, reason, depends,
+  optdepends, provides — **not backup state**), sync literal name set, repository
+  order, `HoldPkg` patterns, config/root/DBPath/architecture fingerprints, policy
+  opt-ins/keep, and an orphan-mode domain separator; it excludes wall-clock/
+  freshness age, backup status, offline mode, dry-run vs real, `--yes`,
+  TTY/presentation, and keep input order/duplicates. Ordinary remove canonical
+  JSON/digests remain byte-identical (new `omitempty` fields appended at end).
+  Dry-run returns existing fields including `plan_digest` and per-repo
+  `freshness` (`fetched_at` UTC from sync-DB mtime or `null` on unknown/rollback,
+  `revision:null`, `age_seconds` from `Now`, `stale = effectiveOffline ||
+  unknown/rollback || age > 24h`, configured repo order; any stale emits
+  `metadata.stale`; never refresh); completed output keeps `completedData` with
+  **no `freshness` and no top-level `plan_digest`**. Both add optional `orphans`
+  only for orphan mode; exact fields/types/order are in Section 7.4. Supplied
+  `--plan-digest` mismatch is `plan.stale` (`5`, `plan_digest_mismatch`) before
+  prompt (also dry-run/no-op); real non-empty preview confirms (default No)
+  unless `--yes`, then revalidates a second snapshot/plan; cancellation maps
+  `cancelled` (`5`), other second-snapshot failure `plan.stale`
+  (`revalidation_failed`), and digest drift `plan.stale` (`plan_context_drift`),
+  with no elevation/logging on failure. Real no-op performs no confirmation,
+  second snapshot, elevation, or logs, but still enforces supplied-digest
+  mismatch.
+- **Interaction, helper boundary, and logging.** Real non-empty orphan execution
+  requires interactive stdin+stderr TTYs without `--no-input` and preserves
+  pacman's final dependency/`HoldPkg` prompts (default No); `--yes` only skips
+  pscku's preview confirmation, never maps to `--noconfirm`, and never answers
+  pacman prompts. The unchanged helper receives the exact sorted target list via
+  its closed `remove` action and preserves `.pacsave`; no `--nosave`, `-Rs`,
+  `-Rns`, `-Rc`, `-Rss`, `--nodeps`, `--dbonly`, `--noscriptlet`, or implicit
+  `--noconfirm` is exposed or generated. Successful real non-empty executions
+  emit only the existing four operational events (`command.start`,
+  `transaction.start`, `transaction.finish`, `command.finish`) with
+  `operation:"remove"`, `backend:"pacman"`, and `target_count` equal to the exact
+  final helper operand count (no names/keep/foreign/optional); eligibility starts
+  only after confirmation, revalidation, and elevation request construction.
+  Dry-run/no-op/refusals/declines/stale/euid/root failures emit nothing and create
+  no logs/lock/state artifacts; logging schema/events/fields remain unchanged.
+  Warnings order/messages/stderr format are in Section 7.4.
+- **Errors.** `policy.root_execution_denied` and `policy.root_override_denied`
+  rows/details, `config.syntax` cases, `policy.refused` reasons,
+  `plan.stale` reasons, and acquisition mappings are exact in Section 8.2.2.
+  Real offline mutations fail `offline.refused` (`3`); dry-run uses only current
+  local/sync DB snapshots with no refresh. Normative v0.5 contracts are
+  [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md) and
+  [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md), with the
+  authoritative [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md)
+  appendix.
 
 ### 3.5 `upgrade`
 
@@ -923,8 +1091,9 @@ install as separate gates. `install` never consults the AUR.
   `pscku source --help`, `pscku aur --help`, `pscku cache --help`,
   `pscku logs --help`, `pscku help source`, `pscku help aur`,
   `pscku help cache`, `pscku help logs`, and per-command
-  `pscku <command> --help`/`-h`. Generates help to stdout and exits `0` without
-  loading config. Unknown topic is exit `2` with `usage.unknown_command`;
+  `pscku <command> --help`/`-h`. `pscku remove --help`/`help remove` shows both
+  the ordinary and orphan usage lines. Generates help to stdout and exits `0`
+  without loading config. Unknown topic is exit `2` with `usage.unknown_command`;
   extra/invalid topic tokens are exit `2` with `usage.invalid_argument`. JSON
   data is `{"topic": string, "text": string}` where `topic` is the canonical
   dotted command path or group path (or `"pscku"` at the root).
@@ -1313,8 +1482,8 @@ config/profile/offline/root/source options.
 | `--config <path>` | path | Operational commands except `source`/`cache`/`logs`; ignored without loading by help/version | Uses only this config file (and its includes). No `~`, env, glob, or URI expansion; `-` is rejected. Mutually exclusive with `--no-config`. Rejected by `cache` and `logs` subcommands as `usage.unsupported_flag` (`2`) without config reads. |
 | `--no-config` | none | Same as `--config`; rejected by `source`, `cache`, and `logs` | Disables config discovery, `PSCKU_CONFIG`, `PSCKU_PROFILE`, profiles, and managed external-source registry for this invocation. Mutually exclusive with `--config`/`--profile`. |
 | `--profile <name>` | `^[a-z0-9][a-z0-9_-]{0,31}$` | Same as `--config`; rejected by `source`, `cache`, and `logs` | Selects a profile per the config contract; unknown profile is `config.profile_unknown` (`3`). Mutually exclusive with `--no-config`. |
-| `--offline` | none | `search`, `info`, `upgradeable`, `list`, `doctor`, `aur search`, `aur info`, `aur review`, `aur build`, `aur install`, and `install`/`remove`/`upgrade` with `--dry-run`; rejected by `source`, `cache`, and `logs` | No network attempts. Real package mutations are refused with `offline.refused` (`3`) before network/elevation; external metadata and AUR `search`/`info` use verified cached metadata only (AUR offline replay is read-only zero-write with `offline:true, stale:true`; missing/corrupt cached AUR metadata fails `offline.metadata_unavailable`, `3`); stale/missing cached metadata blocks new plans requiring fresh data. No silent stale override exists in v1; official sync-DB preview staleness is warned explicitly (Section 6.4). `cache` subcommands reject `--offline` (`usage.unsupported_flag`, `2`), never read `network.offline`/`PSCKU_OFFLINE`, and perform no network I/O. |
-| `--root <path>` | absolute existing directory | `search`, `info`, `list`, `upgradeable`, `doctor`, and `install`/`remove`/`upgrade` with `--dry-run` | Unprivileged read-only alternate package root. Uses consistent `--root`-aware pacman-conf/query resolution; canonical root plus DBPath/CacheDir/db.lck/hook paths are included in plan context/digest. Never forwarded to the helper; real mutations fail `policy.root_override_denied` (`5`); non-host-root plans cannot authorize mutation. Unsupported commands (including all `aur` commands) reject it as `usage.unsupported_flag` (`2`). |
+| `--offline` | none | `search`, `info`, `upgradeable`, `list`, `doctor`, `aur search`, `aur info`, `aur review`, `aur build`, `aur install`, `remove --orphans` (real refused at step 7/8), and `install`/`remove`/`upgrade` with `--dry-run`; rejected by `source`, `cache`, and `logs` | No network attempts. Real package mutations are refused with `offline.refused` (`3`) before network/elevation; external metadata and AUR `search`/`info` use verified cached metadata only (AUR offline replay is read-only zero-write with `offline:true, stale:true`; missing/corrupt cached AUR metadata fails `offline.metadata_unavailable`, `3`); stale/missing cached metadata blocks new plans requiring fresh data. No silent stale override exists in v1; official sync-DB preview staleness is warned explicitly (Section 6.4). `cache` subcommands reject `--offline` (`usage.unsupported_flag`, `2`), never read `network.offline`/`PSCKU_OFFLINE`, and perform no network I/O. |
+| `--root <path>` | absolute existing directory | `search`, `info`, `list`, `upgradeable`, `doctor`, and `install`/`remove`/`upgrade` with `--dry-run`; **rejected with `--orphans`** (`usage.unsupported_flag`, `2`, step 4) | Unprivileged read-only alternate package root. Uses consistent `--root`-aware pacman-conf/query resolution; canonical root plus DBPath/CacheDir/db.lck/hook paths are included in plan context/digest. Never forwarded to the helper; real mutations fail `policy.root_override_denied` (`5`); non-host-root plans cannot authorize mutation. Unsupported commands (including all `aur` commands) reject it as `usage.unsupported_flag` (`2`). |
 
 `source` subcommands reject `--config`, `--no-config`, `--profile`, `--offline`,
 `--root`, `--source`, `--dry-run`, `--yes`, and `--plan-digest` with
@@ -1349,11 +1518,35 @@ always fails closed with `policy.verified_staging_unavailable` (`5`) when
 reached. Help/version accept but ignore operational flags and never load config
 or access cache. `list` and `doctor` accept `--offline` as a no-op because they
 make no network calls.
+**v0.5 `remove --orphans` common-option applicability:** `--config`,
+`--no-config`, and `--profile` select pscku configuration exactly as ordinary
+`remove`; they never select or override the host pacman config, which orphan
+preflight/acquisition always reads via strict `pacmanconf.LoadStrict` through
+the injected loader (default `/etc/pacman.conf`), with no new environment/CLI
+pacman-config path seam. `--offline` (or effective offline mode) refuses real
+`remove --orphans` with `offline.refused` (`3`) at validation step 7/8; the
+dry-run uses only current read-only local/sync snapshots with no sync refresh
+or network and labels staleness from sync-DB mtimes. `--root` combined with
+`--orphans` is always `usage.unsupported_flag` (`2`, command `"remove"`, option
+`"--root"`) at step 4 before euid/config/alternate DB access; a host config
+whose `RootDir` is non-empty/non-`/` or a resolved root that is not host `/`
+fails `policy.root_override_denied` (`5`) before any query. `--yes` only skips
+pscku's own default-No preview confirmation and never maps to `pacman
+--noconfirm` or answers pacman/`HoldPkg` prompts. `--plan-digest` compares the
+resolved orphan plan digest (also on dry-run/no-op) and mismatches fail
+`plan.stale` (`5`, `plan_digest_mismatch`). `--no-input`/non-TTY real orphan
+mutations fail `policy.unattended_unsupported` (`5`) at step 7. Every executed
+orphan invocation including `--dry-run` refuses euid `0` at step 6 (Section
+6.7), with environment-free error emission.
 
 ### 4.2 Local options
 
 | Option | Value | Commands | Behavior |
 | --- | --- | --- | --- |
+| `--orphans` | none | `remove` only (`remove --orphans` takes zero operands) | v0.5 orphan-sweep mode. Selects exact read-only `-Qii`/`-Slq` acquisition, strict host config/preflight, protected-root planning, and exact sorted target list to the unchanged helper `remove` action. Not on ordinary `remove` targets; repeated `--orphans` is `usage.conflict` (`2`); any operand including after `--` is `usage.invalid_argument` (`2`, details `{"command":"remove","option":"--orphans","argument_index":<first operand index>}`) at step 9. `--recursive`/`--no-save` remain `usage.unknown_flag`. Every executed invocation including `--dry-run` refuses euid 0; `--root` with `--orphans` is `usage.unsupported_flag` at step 4. |
+| `--include-foreign` | none | `remove --orphans` only | Explicitly permits candidate removal of foreign packages (literal name absent from configured sync names); default is protected. Valid only with `--orphans`; without it on `remove` is `usage.missing_argument` (`2`, `missing:"--orphans"`) at step 5; repeated is `usage.conflict` (`2`). Emits fixed warning `remove.include_foreign` (`--include-foreign allows removal of foreign packages`) and never overrides fail-closed zero-repo/empty-sync handling. |
+| `--include-optional` | none | `remove --orphans` only | Explicitly permits candidate removal of optional dependencies (matching installed `optdepends`); default is protected. Valid only with `--orphans`; without it on `remove` is `usage.missing_argument` (`2`, `missing:"--orphans"`) at step 5; repeated is `usage.conflict` (`2`). Emits fixed warning `remove.include_optional` (`--include-optional allows removal of optional dependencies`); all satisfiers are handled conservatively. |
+| `--keep <pkg>` | package name, repeatable | `remove --orphans` only | Protects the named installed package(s) for this invocation only (no durable requested/keep store). Valid only with `--orphans`; duplicate values are allowed and deduplicated only after each validates. Separate-form value beginning with `-` is parser `usage.missing_argument`; empty/control value is `usage.invalid_argument`; malformed name is `usage.invalid_target` with details `{"option":"--keep","value_index":<1-based keep occurrence>}`. Step-9 raw bounds: at most 1024 raw occurrences, 64 KiB raw value bytes before dedup, 256 distinct names; violations `usage.invalid_argument` (`2`) with details `{"option":"--keep","reason":"too_many_values"}` or `{"option":"--keep","reason":"value_bytes_exceeded"}`. A missing keep name fails `package.not_found` (`4`, details `{"operation":"remove","targets":[<sorted missing names>]}`). |
 | `--dry-run` | none | `install`, `remove`, `upgrade`, `cache prune`, and `logs purge` only | Read-only preview; for package mutations no confirmation prompt, elevation, or package/config/durable-state mutation (including cache/state/journal/approvals); online mode may perform read-only network metadata requests to build an in-memory snapshot, and with `--yes` still produces only a dry-run. For `cache prune --dry-run`: zero-write, no prompt/TTY/stdin read, no lock/dir/state creation, predicted prune summary with `dry_run:true`; rejected on `cache status`/`cache verify` as `usage.unsupported_flag` (`2`). For `logs purge --dry-run`: zero-write, no prompt/TTY/stdin read, no lock/dir/state creation, predicted purge summary with `dry_run:true`; rejected on `logs status`/`logs show` as `usage.unsupported_flag` (`2`). |
 | `--yes` | none | `install`, `remove`, `upgrade` (rejected on `logs`, `source`, `cache`, and `aur`) | Suppresses pscku's confirmation prompt only for a fully resolved, revalidated plan on an interactive TTY. Binds to the revalidated resolved plan digest; never maps to `pacman --noconfirm`, never answers pacman prompts, and never bypasses unattended policy, provider choices, review, `HoldPkg`, verification, root/offline policy, or authentication. |
 | `--plan-digest <sha256>` | exact `sha256:<64 lowercase hex>` | `install`, `remove`, `upgrade` | Binds execution (or a new dry-run comparison) to a prior preview's exact `plan_digest`. Drift or mismatch fails `plan.stale` (`5`) with no elevation. |
@@ -1368,14 +1561,18 @@ make no network calls.
 | `--acknowledge-operation <operation-id>` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` | `repair` | Explicit acknowledgment of an unresolved operation; malformed id is `usage.invalid_argument` (`2`), missing operation is `state.operation_not_found` (`4`). |
 | `--resolution <no-change-verified\|partial-accepted\|administrator-will-repair>` | enum | `repair` with `--acknowledge-operation` | Evidence/resolution recorded with the acknowledgment; never rewrites prior events. |
 
-Removed/deferred v1 options/selectors: `--aur`, `--no-aur`, `--recursive`,
-`--no-save`, `--include-foreign`, `--include-optional`, any hook-review
-flag/command, any GUI/askpass/elevation selector (`PSCKU_ELEVATE`,
-`PSCKU_DESKTOP_OVERRIDE`), and any silent stale override (`--allow-stale`). No
-arbitrary `pacman`/`makepkg` options are accepted. Supplying `--recursive`,
-`--no-save`, `--include-foreign`, or `--include-optional` to `remove` (or any
-command) deterministically fails `usage.unknown_flag` (`2`) before config loading
-or planner input construction; no such planner options are generated.
+Removed/deferred options/selectors: `--aur`, `--no-aur`, `--recursive`,
+`--no-save`, any hook-review flag/command, any GUI/askpass/elevation selector
+(`PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`), and any silent stale override
+(`--allow-stale`). No arbitrary `pacman`/`makepkg` options are accepted.
+`--include-foreign`, `--include-optional`, and `--keep` are **no longer
+deferred**: in v0.5 they are accepted only with `remove --orphans` (Section 3.4)
+and remain `usage.unsupported_flag` elsewhere; on `remove` without `--orphans`
+the step-5 dependency error `usage.missing_argument` (`missing:"--orphans"`)
+precedes `Unsupported`. `--recursive` and `--no-save` remain non-options and
+supplying them to `remove`/`remove --orphans` (or any command) deterministically
+fails `usage.unknown_flag` (`2`) before config loading or planner input
+construction; no such planner options are generated.
 
 ### 4.3 Placement and conflicts
 
@@ -1397,6 +1594,20 @@ or planner input construction; no such planner options are generated.
 - Offline/root/unattended restrictions are precondition/policy failures
   (`3`/`5`), not usage conflicts, because the option is meaningful for that
   command.
+- **v0.5 orphan placement/conflicts:** `--include-foreign`, `--include-optional`,
+  and repeatable `--keep` may appear only with `remove --orphans`; without
+  `--orphans` on `remove`, step 5 yields `usage.missing_argument`
+  (`missing:"--orphans"`). Duplicate `--keep` values are allowed (validated then
+  deduplicated); repeating `--orphans`, `--include-foreign`, or
+  `--include-optional` is `usage.conflict` (`2`). `--orphans` takes no operands,
+  so `remove --orphans -- <anything>` still fails `usage.invalid_argument` at
+  step 9. `--orphans` with `--dry-run`, `--yes`, `--plan-digest`, `--offline`,
+  or config/profile flags is syntactically allowed and follows the step 6-12
+  gates; `--root` with `--orphans` is always `usage.unsupported_flag` (`2`,
+  option `"--root"`) at step 4, while `--root` + ordinary `remove --dry-run`
+  remains unchanged. `--keep` separate-form values beginning with `-` use the
+  existing parser `usage.missing_argument` (use `--keep=<value>` only if the
+  value itself is a valid name; otherwise it is rejected at step 9).
 - `logs` commands have no `--yes`/unattended purge mode. `--dry-run` + `--yes`
   on `logs purge` is rejected because `--yes` is `usage.unsupported_flag` (`2`);
   repeated/conflicting common options follow existing `usage.conflict` (`2`).
@@ -1421,6 +1632,8 @@ or planner input construction; no such planner options are generated.
 | Operation id | 1-128 ASCII bytes matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; random opaque safe filename (no path separators/leading dot/hyphen); not derived from package names. Used only by `repair --acknowledge-operation`. |
 | Plan digest | Exact canonical string `sha256:` followed by 64 lowercase hexadecimal characters; must match a dry-run `data.plan_digest` exactly. |
 | AUR commit | Exact full 40- or 64-lowercase-hex commit SHA; abbreviated refs and branch names rejected. |
+| Orphan `--keep` value | Must match the package-name grammar; empty or control-containing value is `usage.invalid_argument` (`2`), malformed name is `usage.invalid_target` (`2`, details `{"option":"--keep","value_index":<1-based keep occurrence>}`). Duplicate values validate individually then deduplicate; raw caps at step 9 are 1024 occurrences, 65536 raw value bytes before dedup, and 256 distinct names (`usage.invalid_argument` reasons `too_many_values`/`value_bytes_exceeded`), never truncated. |
+| Orphan operands | `remove --orphans` accepts zero operands; any operand including after `--` is `usage.invalid_argument` (`2`, details `{"command":"remove","option":"--orphans","argument_index":<first operand index>}`) at step 9. |
 | Limits | At most 256 package targets or 16 search terms per invocation; total operand bytes bounded to 64 KiB; remote source locations bounded to 2048 bytes and all source locations/paths bounded to 4096 bytes (loader-mirrored). Exceeding a limit is a usage error, never truncation. |
 
 All validation failures use exit `2` with `usage.invalid_argument`,
@@ -1455,6 +1668,16 @@ index, and rule without echoing unbounded untrusted text or credentials.
   network, elevation, lock, or state operation. Search terms are passed as
   literal fixed strings (escaped/filtered as needed for the backend); user ERE
   syntax is never exposed to official search.
+- **v0.5 orphan execution:** `remove --orphans` validates keep names/raw caps and
+  zero-operand rules at step 9, then acquires strictly read-only inputs via the
+  exact argv vectors `pacman -Qii --color never` and then
+  `pacman -Slq --color never` on the single injected runner (production bounded
+  `LimitedExecRunner`: fixed `/usr/bin/pacman`, cwd `/`, stdin `nil`, env only
+  `LC_ALL=C`/`LANG=C`, no shell/pipe/operands/`--`/refresh/config/root/dbpath
+  overrides). No arbitrary `pacman` option or `-` stdin target is generated;
+  the unchanged helper `remove` action receives only the exact sorted final
+  names with `--`. There is no new helper action/request field and no production
+  config-path override seam.
 
 ## 6. Source selection, offline behavior, and source-specific gates
 
@@ -1628,6 +1851,24 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
 - `--dry-run` never prompts or creates approvals. A blocked preview returns
   `ok: false`/`data: null` with structured diagnostics in `error.details`; it does
   not return a success envelope with a blocked `data.plan`.
+- **v0.5 `remove --orphans` offline/staleness:** orphan planning performs no
+  network access and never refreshes sync databases. Real `remove --orphans`
+  offline (CLI `--offline`, effective `network.offline`, or `PSCKU_OFFLINE`)
+  fails `offline.refused` (`3`) at step 7/8 before snapshot/helper/elevation.
+  `--dry-run` uses only the current read-only local/sync DB snapshot, with
+  per-configured-repository `freshness` entries in configured order
+  (`fetched_at` UTC from sync-DB mtime or `null` on unknown/rollback,
+  `revision:null`, `age_seconds` from app `Now`, `stale = effectiveOffline ||
+  unknown/rollback || age_seconds > 24h`); any stale entry emits `metadata.stale`
+  with message `using existing sync databases; orphan classification may be
+  stale; refresh is never automatic`, advisory only. Dry-run fails closed if
+  foreign status cannot be determined: zero configured repositories fail
+  `source.unavailable` (`3`, `sync_repository_missing`), and configured repos
+  with empty/invalid `-Slq` output fail `source.unavailable` (`3`,
+  `sync_db_unavailable`); `--include-foreign` never overrides these failures and
+  never turns them into all-foreign/all-removable success. Missing/corrupt local
+  or sync DB fails closed (`source.unavailable`/`policy.refused`); no sync
+  refresh, `pacman -Sy`, or network fallback is attempted.
 
 ### 6.5 Search and info semantics
 
@@ -1782,6 +2023,18 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   pscku audit record is the helper audit sink written by the helper itself
   (`/var/log/pscku/helper-audit.jsonl`, Section 9.2). The root helper never reads
   user config, source registry, keyring, state, cache, or logs.
+- **Orphan-only euid-0 supersession (v0.5):** for `remove --orphans` **only**,
+  every executed invocation — including `--dry-run`, a zero-candidate no-op, and
+  invocations that will later fail post-syntax operand validation — refuses euid
+  `0` at validation step 6 with `policy.root_execution_denied` (exit `5`) and
+  details exactly `{"command":"remove"}`. This occurs before environment lookup
+  (the emitter MUST be environment-free, performing no `LookupEnv` such as
+  `NO_COLOR`/`TERM`), path resolution/stat, config load, runner/pacman
+  invocation, prompt, or stdin read. Root read-only path admission is never used
+  for orphan mode and root creates no logger or state/log/lock artifact; help/
+  version short-circuits still exit `0` before this gate. This explicitly
+  supersedes prior root read-only admission wording for `remove --dry-run` when
+  `--orphans` is present; ordinary commands retain their prior euid rules.
 
 ### 6.8 `--root` semantics and plan context
 
@@ -1799,6 +2052,19 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   `--root` fail `policy.root_override_denied` (`5`) before elevation; any
   non-host-root plan can never authorize mutation even if a digest matches. Under
   euid 0, the alternate root must be root-owned and satisfy Section 6.7.
+- **Orphan-mode `--root` and alternate-root denial (v0.5):** `--root <path>`
+  combined with `--orphans` is always pure applicability `usage.unsupported_flag`
+  (exit `2`) at validation step 4, before euid/config/alternate DB access, with
+  details `{"command":"remove","option":"--root",...}` (valid root value required;
+  parser syntax/duplicate errors are earlier). It never reads an alternate
+  DB/config and is never forwarded to the helper, for both dry-run and real
+  execution. After config resolution, if the host pacman config `RootDir` is
+  non-empty and not `/`, or the adapted resolved root is not host `/` (including
+  root identity not `HOST`, `RootPath != "/"`, or `AllowsHostMutation != true`),
+  fail `policy.root_override_denied` (exit `5`) with details exactly
+  `{"operation":"remove","reason":"alternate_root_unsupported"}` before any
+  query; `DBPath` must be absolute and clean. Ordinary `remove --dry-run --root`
+  retains its existing behavior.
 
 ## 7. Streams, human output, and JSON envelope
 
@@ -1838,6 +2104,12 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   only for interactive stderr and never in `--json`, `--quiet`, or `TERM=dumb`.
 - Human output is line-oriented and not a stable machine API. Scripts must use
   `--json` and exit codes, not tables or prose.
+- **v0.5 orphan-mode streams:** human dry-run preview writes stdout; human real
+  non-empty preview writes stderr before prompt; JSON real execution still writes
+  preview and prompt to stderr while stdout receives only the final JSON envelope.
+  Dry-run and no-op never prompt. Real no-op writes its exact two-line text as
+  requested output (human stdout) with no prompt. Warning stderr lines use exact
+  format `pscku: warning: <message> [<code>]` (Section 7.4).
 
 ### 7.2 JSON envelope
 
@@ -2012,6 +2284,109 @@ Rules:
 - `Source`: all `pscku.sources.v1` fields in `source add/list/enable/disable`
   responses (`id`, `kind`, `location`, `fingerprints`, `allowed_origins`,
   `enabled`, `limits`).
+- **v0.5 orphan-mode extension:** both dry-run and completed `remove --orphans`
+  data add an optional `orphans` object only for orphan mode (absent on ordinary
+  `remove`) with exact fields/types/order, freshness, human preview/no-op, and
+  warnings in Section 7.4. Dry-run keeps existing dry-run fields including
+  `plan_digest`/`freshness`; completed has no `freshness` and no top-level
+  `plan_digest`.
+
+### 7.4 v0.5 orphan-mode output, preview, and warnings
+
+- **Optional `orphans` object:** both dry-run and completed v0.5 `remove
+  --orphans` data add an optional `orphans` object only for orphan mode (absent
+  on ordinary `remove`). Its shape is exact:
+
+  ```json
+  {
+    "include_foreign": false,
+    "include_optional": false,
+    "keep": [],
+    "no_op": false,
+    "candidates": [
+      {
+        "name": "lib",
+        "version": "1.2.3-1",
+        "classification": "seed",
+        "reason": "dependency",
+        "foreign": false,
+        "optional": false,
+        "optional_of": [],
+        "required_by": []
+      }
+    ],
+    "protected": [
+      {
+        "name": "app",
+        "version": "4.5.6-1",
+        "reasons": ["explicit"],
+        "required_by": [],
+        "optional_of": []
+      }
+    ]
+  }
+  ```
+
+  `include_foreign`, `include_optional`, and `no_op` are booleans; `keep` is a
+  sorted unique string array; `no_op` is true iff `candidates` is empty;
+  `candidates` is sorted by `name` bytewise with exact fields `name`, `version`,
+  `classification` in `seed|cascade|cycle`, `reason` always `"dependency"`,
+  `foreign` and `optional` booleans, `optional_of` and `required_by` sorted
+  unique string arrays; `protected` is sorted by `name` bytewise with exact
+  fields `name`, `version`, `reasons` (sorted unique tokens from
+  `explicit|foreign|hold|keep|optional|required_by`), `required_by`, and
+  `optional_of`. All arrays are non-null (empty `[]`).
+- **Dry-run vs completed fields:** dry-run keeps existing `dryRunData` fields
+  including `plan_digest` and `freshness`; completed keeps existing
+  `completedData` fields with **no `freshness` and no top-level `plan_digest`**.
+  Dry-run `freshness` has one entry per configured sync repository in configured
+  order: `fetched_at` UTC from sync-DB mtime (`null` when unknown/rollback),
+  `revision` `null`, `age_seconds` from app `Now`, and `stale = effectiveOffline
+  || unknown/rollback || age_seconds > 24h`; any stale entry emits
+  `metadata.stale`; nothing is refreshed. Local DB snapshot freshness is not a
+  network freshness label.
+- **Exact human preview:** non-empty plan (rows in candidate sort order; the
+  `protected (<M>):` header is always printed including `protected (0):` with no
+  placeholder row when `M == 0`; empty row list fields render `-`; `opt-in:`
+  lines only when that opt-in is enabled; `backup:` line for every non-empty plan
+  regardless of backup metadata):
+
+  ```text
+  remove --orphans plan <plan_digest>
+  include_foreign=<true|false> include_optional=<true|false> keep=<comma-list|none>
+  will remove (<N>):
+    <name> <version> classification=<seed|cascade|cycle> reason=dependency foreign=<true|false> optional=<true|false> optional_of=<comma-list|-> required_by=<comma-list|->
+  protected (<M>):
+    <name> <version> reasons=<comma-list|-> required_by=<comma-list|-> optional_of=<comma-list|->
+  hold exclusions: <comma-list|none>
+  opt-in: --include-foreign permits removal of foreign packages
+  opt-in: --include-optional permits removal of optional dependencies
+  backup: modified backup files may be saved as .pacsave during removal
+  ```
+
+  `hold exclusions` lists sorted installed dependency-reason packages protected
+  by a `HoldPkg` match (`none` when empty). Empty plan exact two-line text (no
+  `will remove`, `protected`, hold, opt-in, or backup lines):
+
+  ```text
+  remove --orphans plan <plan_digest>
+  no orphan candidates; nothing to remove
+  ```
+- **Warnings (successful orphan outcomes):** fixed order, each at most once,
+  with config warnings prepended in their existing order:
+
+  | Order | Code | Exact message |
+  | --- | --- | --- |
+  | 1 | `metadata.stale` | `using existing sync databases; orphan classification may be stale; refresh is never automatic` |
+  | 2 | `remove.include_foreign` | `--include-foreign allows removal of foreign packages` |
+  | 3 | `remove.include_optional` | `--include-optional allows removal of optional dependencies` |
+  | 4 | `remove.hold_excluded` | `one or more dependency packages matching HoldPkg were protected` |
+  | 5 | `remove.backup_files` | `modified backup files may be saved as .pacsave during removal` (only when `no_op` is false; last) |
+
+  Stale, opt-in, and hold warnings may appear on a no-op; `remove.backup_files`
+  never appears on a no-op. Warning stderr text is exactly
+  `pscku: warning: <message> [<code>]`. Internal `planner.orphan.*` diagnostics
+  are never user-facing.
 
 ## 8. Exit codes and errors
 
@@ -2021,10 +2396,10 @@ Rules:
 | --- | --- | --- |
 | `0` | Success | Completed operation; empty search/list/upgradeable/doctor-warning result; resolved `--dry-run` plan; help/version; idempotent no-op. |
 | `1` | General/runtime failure | Unclassified child/transaction failure, I/O/state/cache corruption (`cache.corrupt`, `state.corrupt`), cache limit (`cache.limit`), log corruption (`logs.corrupt`, v0.4), internal/build/upstream failure, doctor error findings, partial/unknown interrupted transaction. |
-| `2` | Command-line usage error | Unknown command/flag, missing/extra operand, invalid package/path/digest/value, conflicting/unsupported option, bare no-command in non-TTY. |
-| `3` | Environment/precondition/config failure | Invalid config/env, missing required tool, unsafe state/cache/log permission (`environment.permission`, including `logs_dir_unsafe`/`entry_unsafe`/`lock_unsafe`), unresolvable logs path (`environment.state_unavailable`, `logs_unavailable`), elevation/sandbox/source/offline metadata unavailable (`offline.metadata_unavailable`), offline-refused mutation, lock busy (including `logs` aggregate purge lock timeout with `wait_ms`). |
-| `4` | Requested target/resource not found | Missing package, repository, external source, dependency, review/approval record, AUR commit, or operation id (`state.operation_not_found`). |
-| `5` | Refused/policy/consent/review/cancelled | Unattended/non-TTY/`--no-input` mutation (including held removals), unresolved provider choice, missing `--yes`, AUR review required, planner/API-only noninteractive held-removal refusal (`policy.holdpkg`; CLI unattended mutations use `policy.unattended_unsupported`), root override/root execution denial (including euid-0 `cache prune` real/`--dry-run` and every executed `logs.*` command including `logs purge --dry-run`), non-official selection, verified staging unavailable, stale plan, unresolved operation, verification failure, user cancellation, duplicate source, source removal unconfirmed, real `cache prune`/`logs purge` non-TTY/`--no-input` (`consent.required`), prune/logs purge decline/EOF/`plan_changed` (`cancelled`). |
+| `2` | Command-line usage error | Unknown command/flag (including `--recursive`/`--no-save`), missing/extra operand (including any operand on `remove --orphans`), invalid package/path/digest/value (including `--keep` values/caps), conflicting/unsupported option (including `--root` with `--orphans`), bare no-command in non-TTY. |
+| `3` | Environment/precondition/config failure | Invalid config/env (including strict orphan `config.syntax` cases), missing required tool (`environment.missing_tool` including missing fixed pacman/nil orphan runner), unsafe state/cache/log/orphan-preflight permission (`environment.permission`, including `logs_dir_unsafe`/`entry_unsafe`/`lock_unsafe`/`orphan_preflight_permission`), unresolvable logs path (`environment.state_unavailable`, `logs_unavailable`), elevation/sandbox/source/offline metadata unavailable (`offline.metadata_unavailable`, `source.unavailable` including zero-repo/empty-sync/local-sync DB failure), offline-refused real mutation (including `remove --orphans`), lock busy (including `logs` aggregate purge lock timeout with `wait_ms`). |
+| `4` | Requested target/resource not found | Missing package (including missing `--keep` names), repository, external source, dependency, review/approval record, AUR commit, or operation id (`state.operation_not_found`). |
+| `5` | Refused/policy/consent/review/cancelled | Unattended/non-TTY/`--no-input` mutation (including held removals and `remove --orphans`), unresolved provider choice, missing `--yes`, AUR review required, planner/API-only noninteractive held-removal refusal (`policy.holdpkg`; CLI unattended mutations use `policy.unattended_unsupported`), root override/root execution denial (including euid-0 `cache prune` real/`--dry-run`, every executed `logs.*` command including `logs purge --dry-run`, and every executed `remove --orphans` including `--dry-run`/no-op/post-syntax operands), non-official selection, verified staging unavailable, orphan `policy.refused` blockers (self-dependency/malformed metadata/unknown reason/dependency preservation/caps) and `plan.stale` (digest mismatch/revalidation failure/context drift), unresolved operation, verification failure, user cancellation, duplicate source, source removal unconfirmed, real `cache prune`/`logs purge` non-TTY/`--no-input` (`consent.required`), prune/logs purge decline/EOF/`plan_changed` (`cancelled`). |
 | `130` | Interrupted before an unresolved mutation | SIGINT converted to a clean cancellation; shell convention `128 + 2`. An interrupted package mutation that may have changed the host reports `1` (`transaction.partial`/`transaction.unknown`) instead of success. |
 
 Raw child exit statuses (including pacman `1`/`127`, `makepkg`, or elevator
@@ -2093,6 +2468,41 @@ absolute host paths, environment dumps, or causes. `logs.status` never returns
 | `consent.required` | `5` | Real `logs.purge` without stdin TTY, without stderr TTY, with `--no-input`, or prompt environment unavailable | `{"operation":"logs.purge","reason":"stdin_not_tty"|"stderr_not_tty"|"no_input"|"prompt_unavailable"}` before scan/preview/prompt/stdin. |
 | `cancelled` | `5` | Real purge decline/empty/EOF/overlong/invalid input; preflight/execution drift; context cancellation at gates/loops/preview/prompt/execution; `logs.show`/`logs.status` context cancellation | Purge: `{"operation":"logs.purge","reason":"declined"|"empty_input"|"eof"|"invalid_input"|"overlong_input"|"context_cancelled"|"plan_changed"}`; show/status: `{"operation":"logs.show"|"logs.status","reason":"context_cancelled"}`. |
 
+
+### 8.2.2 v0.5 `remove --orphans` error and details mapping
+
+v0.5 adds no new error-code families or exit statuses. Both new CLI error rows
+(`policy.root_execution_denied`, `policy.root_override_denied`) use existing
+families with the exact details below. All details are bounded and never
+include raw DB dumps, stderr text, environment, secrets, or unbounded names.
+
+| Code | Exit | Trigger | Exact `details` |
+| --- | --- | --- | --- |
+| `usage.invalid_argument` | `2` | Any operand on `remove --orphans` (including after `--`) at step 9; empty/control-containing `--keep` value | Operand: exactly `{"command":"remove","option":"--orphans","argument_index":<first operand index>}`. `--keep` value: bounded option/index details without echoing raw unbounded text. |
+| `usage.invalid_target` | `2` | Malformed `--keep` package name | `{"option":"--keep","value_index":<1-based keep occurrence>}`. |
+| `usage.invalid_argument` (`--keep` caps) | `2` | More than 1024 raw `--keep` occurrences or more than 256 distinct names after dedup; more than 64 KiB raw value bytes before dedup | `{"option":"--keep","reason":"too_many_values"}` or `{"option":"--keep","reason":"value_bytes_exceeded"}`. |
+| `usage.missing_argument` | `2` | `--include-foreign`/`--include-optional`/`--keep` without `--orphans` on `remove` (step 5); `--keep` separate-form value beginning with `-` | Dependency: missing `"--orphans"`; value syntax: existing missing-option-value shape. |
+| `usage.unsupported_flag` | `2` | `--root` combined with `--orphans` at applicability step 4 (dry-run and real), valid root value; no env/path/config/alternate DB access | Command `"remove"`, option `"--root"` (parser syntax/duplicate errors are earlier). |
+| `usage.unknown_flag` | `2` | `--recursive` or `--no-save` supplied to ordinary `remove` or `remove --orphans` | Existing bounded unknown-flag shape (never `=value` echo). |
+| `policy.root_execution_denied` | `5` | Any executed `remove --orphans` invocation under euid `0`, including `--dry-run`, zero-candidate no-op, and post-syntax-operand cases; environment-free at step 6 before env/path/config/runner/prompt/stdin | Exactly `{"command":"remove"}`. |
+| `policy.root_override_denied` | `5` | After config resolution, host config `RootDir` non-empty and not `/`, or adapted resolved root not host `/` (root identity not `HOST`, `RootPath != "/"`, or `AllowsHostMutation != true`), before any query | Exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`. |
+| `config.syntax` | `3` | Strict orphan config (`pacmanconf.LoadStrict`): unmatched `Include` globs or duplicate repository section names; non-absolute explicit `DBPath`; empty or missing `Architecture` (no host fallback); invalid/unsupported/over-limit `HoldPkg` patterns | Bounded config path/field/reason details (no raw config dump). |
+| `source.unavailable` | `3` | `-Qii` nonzero/stderr/runner failure; `-Slq` nonzero/stderr/runner failure; zero configured repositories; configured repos with empty/invalid `-Slq` names; missing/unsafe preflight local/sync DB or unsupported ALPM marker/DB version | `local_db_unavailable`, `sync_db_unavailable`, `sync_repository_missing`, or `local_db_version_invalid` (`local_db_unavailable` for unsupported ALPM marker/DB version); bounded reason/operation. |
+| `environment.permission` | `3` | Preflight `EACCES`/`EPERM` | Reason `orphan_preflight_permission` (bounded operation). |
+| `environment.missing_tool` | `3` | Missing fixed `/usr/bin/pacman` or missing/nil runner | Bounded missing-tool reason. |
+| `policy.refused` | `5` | Self-dependency (including via own `provides`) or malformed relation/version/provides/self-edge metadata; unknown/other install reason; dependency-preservation invariant violation; graph/output caps (installed packages, edges, provenance, relation entries, selection output bytes, HoldPkg match work) | Reasons `installed_metadata_invalid`, `installed_reason_unknown`, `dependency_preservation_failed`, `graph_limit_exceeded`, or `target_limit_exceeded`; no executable plan. |
+| `package.not_found` | `4` | `--keep` name(s) not installed at snapshot/keep lookup (step 10) | Exactly `{"operation":"remove","targets":[<sorted missing keep names>]}`. |
+| `plan.stale` | `5` | Supplied `--plan-digest` mismatch (including dry-run/no-op, before prompt); second full snapshot/plan failure other than cancellation; second digest drift | Reasons `plan_digest_mismatch`, `revalidation_failed`, or `plan_context_drift`; no elevation/logging. |
+| `offline.refused` | `3` | Real `remove --orphans` with CLI `--offline`, effective config offline, or `PSCKU_OFFLINE` | Existing bounded operation/reason (`remove`). |
+| `policy.unattended_unsupported` | `5` | Real non-TTY stdin/stderr, unattended, or `--no-input` | Existing bounded operation/reason (`remove`). |
+| `elevation.unavailable` | `3` | Missing fixed elevation boundary at pre-config step 7 | Existing bounded elevation details. |
+| `cancelled` | `5` | Caller context cancellation during acquisition/planning/revalidation, including second-snapshot cancellation | Bounded cancellation details (existing context-cancelled shape). |
+
+Acquisition `-Qii` nonzero/stderr/runner failure maps `source.unavailable` (`3`,
+`local_db_unavailable`); `-Slq` failure maps `source.unavailable` (`3`,
+`sync_db_unavailable`); non-empty stderr is fail-closed even with exit 0 and is
+never echoed/logged. `--include-foreign` never overrides zero-repo/empty-invalid
+sync failure.
 
 ### 8.3 Planner-to-CLI code and exit mapping
 
@@ -2200,6 +2610,17 @@ maps to `verification.failed` (`5`) with diagnostic
 `usage.unknown_flag` (`2`); internal planner `planner.action.*` rejections map to
 `policy.refused` (`5`).
 
+**v0.5 orphan mapping:** `remove --orphans` option grammar, zero-operand/keep
+validation, euid/root/alternate-root gates, strict config/preflight, and
+acquisition errors happen at the CLI/acquisition boundary before planner input
+construction and map exactly per Section 8.2.2 (no new top-level codes).
+`--recursive`/`--no-save` remain CLI-layer `usage.unknown_flag` (`2`) everywhere;
+internal `planner.orphan.*` diagnostics are never user-facing and all orphan
+plan blockers map to `policy.refused`/`plan.stale` reasons listed in Section
+8.2.2, never yielding executable nodes/plan. The orphan snapshot/plan digest is
+domain-separated from ordinary remove; ordinary canonical bytes/digests and the
+unchanged helper mapping remain.
+
 This table is the exact shared canonical mapping mirrored by the planner,
 including the planner extension rows (`planner.external.metadata_unavailable`,
 `planner.policy.ignored_explicit`, `planner.review.not_found`,
@@ -2281,6 +2702,15 @@ hint; verbose detail stays on stderr and remains redacted.
   can never be executed if its digest no longer matches. On `--dry-run`,
   `--plan-digest` (if supplied) compares against the newly resolved dry-run plan
   and fails `plan.stale` on mismatch.
+- **v0.5 orphan interaction:** dry-run and zero-candidate no-op never prompt.
+  Real non-empty `remove --orphans` prints the exact preview, asks for
+  default-No confirmation on stderr unless `--yes`, then performs second
+  snapshot/plan revalidation before elevation; `--yes` only skips pscku's
+  confirmation and never maps to `pacman --noconfirm`, answers pacman prompts,
+  or bypasses `HoldPkg`. Pacman's final dependency/`HoldPkg` prompt (default No)
+  and `.pacsave` backup behavior remain preserved; a held package/`HoldPkg`
+  warning is advisory and never silently removes held packages. No
+  `--nosave`, `--recursive`, `-Rs`, `-Rns`, `-Rc`, or `-Rss` path exists.
 
 ### 9.2 Fixed helper, elevation, and password boundaries
 
@@ -2305,6 +2735,13 @@ hint; verbose detail stays on stderr and remains redacted.
   executes from `/` with fixed minimal allowlisted environment and fixed absolute
   pacman path, no shell, and `--` before operands as shown. It requires euid 0 and
   never self-elevates or prompts for authentication/passwords itself.
+  **v0.5 orphan helper boundary:** the helper is unchanged (same path, closed
+  grammar `install`/`remove`/`full-upgrade`, no new action/wire/audit fields).
+  Orphan planning computes candidates unprivileged and sends only the exact
+  sorted final target list to the existing `remove` action -> `pacman -R --color
+  never -- <names>`, never a group, provider list, keep/opt-in metadata, or raw
+  flag. Pacman remains final authority for dependencies, `HoldPkg` prompts, and
+  `.pacsave`; helper audit is unchanged and separate.
 - **Prompt preservation:** interactive mutations preserve pacman's TTY streams
   so pacman's own prompts (as they occur, including `HoldPkg`/confirmation) remain
   intact; pscku does not add group/conflict choice surfaces. pscku never passes
@@ -2402,7 +2839,24 @@ Additional rules:
 - `--root` affects only the read-only alternate package root used by unprivileged
   queries and previews. It never changes config/state/cache/source paths, is never
   passed to a privileged helper, and contributes root/DB/cache/lock/hook identity
-  to plan context/digest (Section 6.8).
+  to plan context/digest (Section 6.8). For `remove --orphans`, `--root` is
+  rejected at step 4 and alternate host roots fail `policy.root_override_denied`
+  before any query (Sections 6.8/8.2.2).
+- **v0.5 orphan read-only inputs and zero new state:** orphan planning reads the
+  configured host pacman config via strict `pacmanconf.LoadStrict` (default
+  `/etc/pacman.conf`, injected app seam only), and read-only pacman DB inputs
+  (`<DBPath>/local`, `<DBPath>/local/ALPM_DB_VERSION`, each configured
+  `<DBPath>/sync/<repo>.db`, plus the existing local DB through exact
+  `pacman -Qii --color never` and sync names through `pacman -Slq --color never`
+  using the single injected runner/bounded `LimitedExecRunner`). Preflight uses
+  fd-based no-follow opens/fstat and creates/changes nothing: no writes, no
+  locks, no `db.lck` probes, no directory creation on failure; root identity
+  must be host `/` and `DBPath` absolute/clean. Orphan mode has no new pscku
+  config keys, state paths, cache, locks, or durable requested/keep store
+  (`--keep` is per-invocation only), never rewrites pacman DB/`%REASON%`, and
+  adds no production config-path override seam. Successful real non-empty
+  logging remains the existing user-local logs path; root never creates a
+  logger.
 - Root invocation never reads/writes user config/state/cache/logs except as
   defined for root-owned paths in Section 6.7; the helper audit sink is the only
   root-written pscku sink, written by the helper.
@@ -2514,6 +2968,17 @@ switch exists: there is no logging-disable env var (for example
 `PSCKU_OFFLINE`). Unknown `PSCKU_*` variables are ignored (except allowlisted
 ones above); they are never settings.
 
+**v0.5 orphan environment/config boundary:** no new environment variable is
+introduced; there is no environment or CLI pacman-config path selector for
+orphan mode (`pacmanconf.LoadStrict("/etc/pacman.conf")` via the app's injected
+`LoadOrphanConfig` seam only), and `--keep`/opt-in state is never persisted in
+config/state/env. The euid-0 orphan refusal emitter at step 6 is
+environment-free and performs no `LookupEnv` (including `NO_COLOR`/`TERM`).
+Existing allowlisted variables retain their ordinary meanings for pscku config,
+except that `--offline`/`PSCKU_OFFLINE` refuses real orphan mutation and
+dry-run uses only existing local/sync snapshots. No new logging switch/env
+exists.
+
 Config/source value precedence is CLI flag > allowlisted environment > active
 profile > user config > system config > built-in default, as defined in the
 config contract; color follows the special precedence in Section 7.1. No
@@ -2588,6 +3053,22 @@ paths.
   `logs.*` refuses euid 0 with `policy.root_execution_denied` (`5`) before
   environment/path/scan/lock/prompt/stdin, and root never constructs a logger or
   reads/writes user logs.
+- **v0.5 orphan logging invariants:** only successful real non-empty
+  `remove --orphans` executions become eligible for operational logging, and
+  only after confirmation, second-snapshot revalidation, and elevation request
+  construction. They emit exactly the existing four events `command.start`,
+  `transaction.start`, `transaction.finish`, `command.finish` with
+  `operation:"remove"`, `backend:"pacman"`, and `target_count` equal to the exact
+  final helper operand count; package/keep/foreign/optional/optional_of/
+  required_by names and raw snapshot data are never logged. Schema/redaction
+  versions remain `"1"`, with no new events/fields/`MaxAttributes`/disable
+  switch. Dry-run, zero-candidate no-op, refusals, declines, stale/digest/
+  revalidation failures, euid-0/root/offline/unattended paths and pre-boundary
+  failures emit nothing and create no log/lock/state artifacts; post-boundary
+  helper failures/cancellations emit finish events once each with existing
+  `result`/`error_code`/`exit_code` mapping; logging failures are non-fatal.
+  Special output/human preview and warnings remain CLI presentation only;
+  helper audit remains separate and unchanged.
 
 ## 12. Concrete examples
 
@@ -2929,6 +3410,120 @@ pscku --json --dry-run upgrade
 }
 ```
 
+**v0.5 `remove --orphans` dry-run/no-op examples (illustrative, not test results):**
+
+```sh
+pscku --dry-run remove --orphans
+```
+
+Human stdout preview (exact template; `protected (0):` has zero rows when empty):
+
+```text
+remove --orphans plan sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+include_foreign=false include_optional=false keep=none
+will remove (1):
+  lib 1.2.3-1 classification=seed reason=dependency foreign=false optional=false optional_of=- required_by=-
+protected (1):
+  app 4.5.6-1 reasons=explicit required_by=- optional_of=-
+hold exclusions: none
+backup: modified backup files may be saved as .pacsave during removal
+```
+
+Warning stderr line (exact format):
+
+```text
+pscku: warning: modified backup files may be saved as .pacsave during removal [remove.backup_files]
+```
+
+```sh
+pscku --json --dry-run remove --orphans
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "remove",
+  "data": {
+    "dry_run": true,
+    "operation": "remove",
+    "plan_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "requires_confirmation": true,
+    "requires_review": false,
+    "changes": {
+      "install": [],
+      "upgrade": [],
+      "remove": [
+        {"name": "lib", "version": "1.2.3-1", "source": null, "action": "remove"}
+      ]
+    },
+    "manual_effect_flags": [],
+    "freshness": [
+      {
+        "source": {"kind": "official", "id": "extra"},
+        "offline": false,
+        "stale": false,
+        "fetched_at": "2026-12-20T10:00:00Z",
+        "revision": null,
+        "age_seconds": 120
+      }
+    ],
+    "orphans": {
+      "include_foreign": false,
+      "include_optional": false,
+      "keep": [],
+      "no_op": false,
+      "candidates": [
+        {
+          "name": "lib",
+          "version": "1.2.3-1",
+          "classification": "seed",
+          "reason": "dependency",
+          "foreign": false,
+          "optional": false,
+          "optional_of": [],
+          "required_by": []
+        }
+      ],
+      "protected": [
+        {
+          "name": "app",
+          "version": "4.5.6-1",
+          "reasons": ["explicit"],
+          "required_by": [],
+          "optional_of": []
+        }
+      ]
+    }
+  },
+  "error": null,
+  "warnings": [
+    {
+      "code": "remove.backup_files",
+      "message": "modified backup files may be saved as .pacsave during removal"
+    }
+  ]
+}
+```
+
+Zero-candidate dry-run human output is exactly two lines (no prompt; JSON
+contains `orphans.no_op: true` and empty non-null arrays):
+
+```text
+remove --orphans plan sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+no orphan candidates; nothing to remove
+```
+
+Completed real non-empty output uses the existing `completedData` fields with
+**no `freshness` and no top-level `plan_digest`**, plus the same optional
+`orphans` object. `--include-foreign`/`--include-optional` add their fixed
+warnings in order; `metadata.stale` (if stale) is first; `remove.backup_files`
+is last and absent on a no-op. A held dependency matching `HoldPkg` appears in
+`protected` with reason token `hold` and in `hold exclusions`; a non-empty
+preview includes the `opt-in:` lines only for enabled opt-ins, and real
+execution proceeds to pacman's preserved default-No `HoldPkg` prompt
+(`--yes` never pre-answers it).
+
 ### 12.4 AUR review and separate install
 
 AUR review requires an interactive TTY and typed `approve`; non-interactive runs
@@ -3126,7 +3721,7 @@ pscku --json version
   "schema": "pscku.output.v1",
   "ok": true,
   "command": "version",
-  "data": {"name": "pscku", "version": "0.4.0"},
+  "data": {"name": "pscku", "version": "0.5.0"},
   "error": null,
   "warnings": []
 }
@@ -3206,6 +3801,100 @@ pscku --json repair --acknowledge-operation op-abc123 --resolution no-change-ver
 # exit status: 5; code consent.required (or cancelled) unless confirmed on a TTY
 ```
 
+**v0.5 orphan validation, root, fail-closed examples (illustrative):**
+
+```sh
+pscku --json --dry-run remove --orphans -- firefox
+# exit status: 2; code usage.invalid_argument; details include command "remove", option "--orphans", argument_index for the first operand
+pscku --json --root /mnt/target --dry-run remove --orphans
+# exit status: 2; code usage.unsupported_flag; command "remove", option "--root"; rejected at step 4 before euid/config/alternate DB
+pscku --json --dry-run remove --recursive -- firefox
+# exit status: 2; code usage.unknown_flag
+pscku --json --dry-run remove --no-save -- firefox
+# exit status: 2; code usage.unknown_flag
+pscku --dry-run remove --orphans --keep=lib --keep=lib --keep=extra
+# duplicate keep values validate then deduplicate; missing keep names fail package.not_found (4) with sorted missing names
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "remove",
+  "data": null,
+  "error": {
+    "code": "usage.invalid_argument",
+    "message": "remove --orphans takes no operands",
+    "details": {
+      "command": "remove",
+      "option": "--orphans",
+      "argument_index": 1
+    }
+  },
+  "warnings": []
+}
+```
+
+Running any executed `remove --orphans` (including `--dry-run`, a zero-candidate
+no-op, or one with post-syntax operands) under euid 0 fails before environment/
+path/config/runner/prompt/stdin with environment-free emission:
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "remove",
+  "data": null,
+  "error": {
+    "code": "policy.root_execution_denied",
+    "message": "remove --orphans must not run as root",
+    "details": {"command": "remove"}
+  },
+  "warnings": []
+}
+```
+
+After config resolution, a non-host/alternate resolved root fails with details
+exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`:
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": false,
+  "command": "remove",
+  "data": null,
+  "error": {
+    "code": "policy.root_override_denied",
+    "message": "alternate roots are not supported for remove --orphans",
+    "details": {"operation": "remove", "reason": "alternate_root_unsupported"}
+  },
+  "warnings": []
+}
+```
+
+Fail-closed planning examples (all with `ok:false`, `data:null`, no executable
+plan, no elevation/logging): unknown install reason ->
+`policy.refused` (`5`) reason `installed_reason_unknown`; self-dependency or
+malformed metadata -> `policy.refused` (`5`) reason `installed_metadata_invalid`;
+graph/output caps -> `policy.refused` (`5`) reason `graph_limit_exceeded`;
+target caps -> `policy.refused` (`5`) reason `target_limit_exceeded`; zero
+configured repositories -> `source.unavailable` (`3`) reason
+`sync_repository_missing`; configured repos with empty/invalid `-Slq` output ->
+`source.unavailable` (`3`) reason `sync_db_unavailable` (never all-foreign
+success, `--include-foreign` never overrides); unsupported ALPM marker/DB
+version -> `source.unavailable` (`3`) reason `local_db_unavailable`; missing
+keep names -> `package.not_found` (`4`, details
+`{"operation":"remove","targets":[<sorted missing keep names>]}`); `--keep` caps
+-> `usage.invalid_argument` (`2`) reason `too_many_values` or
+`value_bytes_exceeded`; supplied digest mismatch -> `plan.stale` (`5`) reason
+`plan_digest_mismatch`; second snapshot failure -> `plan.stale` (`5`) reason
+`revalidation_failed`; digest drift -> `plan.stale` (`5`) reason
+`plan_context_drift`; acquisition `-Qii` failure -> `source.unavailable` (`3`)
+reason `local_db_unavailable`; `-Slq` failure -> `source.unavailable` (`3`)
+reason `sync_db_unavailable`; preflight `EACCES`/`EPERM` ->
+`environment.permission` (`3`) reason `orphan_preflight_permission`. Exact
+error rows/details are in Section 8.2.2.
+
 ### 12.8 Logs lifecycle (v0.4, illustrative)
 
 The following synthetic examples illustrate the v0.4 `logs` surface; exact
@@ -3283,7 +3972,7 @@ A schema-valid record example:
           "ts": "2026-12-20T15:04:05.123Z",
           "level": "WARN",
           "event": "build.finish",
-          "app_version": "0.4.0",
+          "app_version": "0.5.0",
           "component": "builder",
           "invocation_id": "c1f6b7e2a4d94e2f8b3c5a6d7e8f9012",
           "seq": 42,
@@ -3367,10 +4056,29 @@ executed `logs.*` commands under euid 0 fail `policy.root_execution_denied`
   upload in v0.4; local logs are user-owned, not tamper-proof, and `logs show`
   is strict structural validation/display only (bounded prefix; corruption after
   the stop point is undetected).
-- `remove --recursive`, `remove --no-save`, and all `--include-foreign`/
-  `--include-optional` behavior are deferred until reviewed chroot/helper action
-  variants and the protected-root remove-orphans policy exist. v1 remove is
-  exact installed names via `pacman -R` only.
+- **v0.5 adds only `remove --orphans`** (zero operands; `--include-foreign`,
+  `--include-optional`, per-invocation `--keep`) with strict read-only
+  `-Qii`/`-Slq` acquisition, strict `pacmanconf.LoadStrict`/preflight,
+  protected-root/default foreign/optional policy, self-dependency/unknown-reason
+  and malformed-metadata blockers, fixed caps, domain-separated plan digests and
+  revalidation, exact preview/output/warnings, euid-0 refusal including dry-run,
+  `--root` rejection and alternate-root denial, and the unchanged helper close
+  grammar plus unchanged v0.4 logging schema/events; no new config keys/env/
+  durable requested-keep store and no production config-path seam. It adds no
+  `--recursive`, `--no-save`, `--nosave`, `-Rs`, `-Rns`, `-Rc`, `-Rss`,
+  `--nodeps`, `--dbonly`, `--noscriptlet`, `--noconfirm`, sync refresh/network,
+  DB/`%REASON%` rewrite, or rollback. Normative v0.5 contracts are
+  [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md),
+  [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md),
+  [`orphans-test-v0.5.md`](orphans-test-v0.5.md),
+  [`orphans-release-v0.5.md`](orphans-release-v0.5.md), and the authoritative
+  [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md)
+  appendix.
+- `remove --recursive` and `remove --no-save` remain deferred/rejected
+  (`usage.unknown_flag`, `2`) until separately reviewed helper action variants
+  exist; ordinary `remove` still accepts exact installed names only via the
+  unchanged `pacman -R` action and `remove --orphans` sends only the exact sorted
+  target list to that same action.
 - Real package mutations are interactive-only in v1; there is no unattended,
   non-TTY, or `--no-input` mutation path (`policy.unattended_unsupported`, `5`).
 - External-source and AUR artifact installation remain gated on a separately
@@ -3403,19 +4111,27 @@ executed `logs.*` commands under euid 0 fail `policy.root_execution_denied`
 - Exact human formatting, pager policy, localization, and optional future JSON
   streaming/JSON Lines event output are not v1 compatibility promises. Scripts
   must rely on the envelope, exit codes, and stable fields documented above.
-- The full v1 contract surface is not entirely implemented or verified; v0.4.0
-  implements the narrowed subset documented in `README.md`/`docs/usage.md`
-  (including the v0.3 cache/AUR/offline contracts and the v0.4 `logs` lifecycle
+- The full v1 contract surface is not entirely implemented or verified; v0.5.0
+  is the current implementation target documented in `README.md`/`docs/usage.md`
+  (including the v0.3 cache/AUR/offline contracts, the v0.4 `logs` lifecycle
   and structured logging contracts in
   [`logs-cli-v0.4.md`](logs-cli-v0.4.md),
   [`logging-integration-v0.4.md`](logging-integration-v0.4.md),
   [`logging-architecture-v0.4.md`](logging-architecture-v0.4.md),
   [`logging-audit-resolutions-v0.4.md`](logging-audit-resolutions-v0.4.md),
-  and [`logging-test-v0.4.md`](logging-test-v0.4.md)), while broader behaviors
-  still require the implementation tests described here and in those contracts,
-  including canary-secret leakage tests for argv, stderr/stdout, JSON, logs,
-  state, keyring, and cache, plus helper/TTY/unattended/plan-digest/source-
-  registry/offline/cache-lifecycle/log-lifecycle/logging-integration fixtures.
+  and [`logging-test-v0.4.md`](logging-test-v0.4.md), and the v0.5 orphan
+  contracts [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md),
+  [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md),
+  [`orphans-test-v0.5.md`](orphans-test-v0.5.md),
+  [`orphans-release-v0.5.md`](orphans-release-v0.5.md), and the authoritative
+  [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md)
+  appendix), while broader behaviors still require the implementation tests
+  described here and in those contracts, including canary-secret leakage tests
+  for argv, stderr/stdout, JSON, logs, state, keyring, and cache, plus helper/
+  TTY/unattended/plan-digest/source-registry/offline/cache-lifecycle/log-
+  lifecycle/logging-integration and v0.5 orphan strict-acquisition/preflight/
+  protected-root/digest-revalidation/euid-root/refusal fixtures. This status
+  header and contract make no test-result claim.
   Tests must cover helper/child stdio mapping (pacman stdout redirected to pscku
   stderr, stdout reserved for data/envelope, unrelated fds closed), canonical
   `Diagnostic` schema/lowercase stages, provider-only choices, AUR approval mode/
@@ -3445,14 +4161,25 @@ historical research/planner versions being superseded, not current
    `policy.unattended_unsupported` (`5`). Earlier "run pscku as root or re-exec
    pacman through sudo/doas/pkexec" proposals in `pacman-backend.md` and the
    direct elevator-to-pacman topology in `minimal-runtime.md` are superseded.
-2. **Remove semantics narrowed (supersedes `cli-ux.md`, `pacman-backend.md`, and
-   planner `recursive_remove`/`no_save` request options for CLI v1).**
-   `--recursive`, `--no-save`, and `--include-foreign`/`--include-optional`
-   promises are removed/deferred until reviewed chroot/helper action variants and
-   the protected-root remove-orphans policy exist. v1 remove accepts exact
+   v0.5 keeps that helper unchanged and still requires the exact-name target
+   list; `remove --orphans` computes targets unprivileged and passes only the
+   exact sorted candidate names to the same `remove` action (no new action/wire/
+   request/audit fields).
+2. **Remove semantics narrowed, then amended for v0.5 orphan mode (supersedes
+   `cli-ux.md`, `pacman-backend.md`, and planner `recursive_remove`/`no_save`
+   request options for CLI v1 where conflicting).** v1 remove accepts exact
    installed names and maps to `pacman -R --color never -- <names>`, preserving
-   `.pacsave`. CLI supply of `--recursive` or `--no-save` consistently fails
-   `usage.unknown_flag` (`2`) before planner input construction.
+   `.pacsave`; CLI supply of `--recursive` or `--no-save` consistently fails
+   `usage.unknown_flag` (`2`) before planner input construction and remains
+   deferred. **v0.5 supersedes the deferred `--include-foreign`/
+   `--include-optional`/protected-root orphan-policy wording for `remove
+   --orphans` only:** those options plus per-invocation `--keep` are implemented
+   with zero operands (`remove --orphans`), deterministic protected-root
+   selection (explicit/unknown-reason blocker/`--keep`/`HoldPkg`/default foreign/
+   optional protection), fail-closed strict config/acquisition, and the unchanged
+   exact-target `pacman -R` helper semantics; they are not available to ordinary
+   `remove` or other commands. `--recursive`/`--no-save` remain deferred/unknown
+   and the exact `pacman -R` target-list semantics remain.
 3. **AUR is never part of `install` and has no automatic fallback (supersedes
    historical `external-sources.md` AUR fallback precedence, historical
    `transaction-planner.md` `AUR_FALLBACK`/AUR-selector-in-install behavior, and
@@ -3691,3 +4418,41 @@ historical research/planner versions being superseded, not current
     [`logging-audit-resolutions-v0.4.md`](logging-audit-resolutions-v0.4.md),
     [`logging-test-v0.4.md`](logging-test-v0.4.md), and
     [`../research/logging-privacy.md`](../research/logging-privacy.md).
+
+18. **v0.5 orphan-removal contracts (adds to v0.3/v0.4; supersedes conflicting deferred
+    remove wording).** v0.5 adds only `remove --orphans` with
+    `--include-foreign`, `--include-optional`, and repeatable per-invocation
+    `--keep`: zero operands; protection for explicit install reason, `--keep`,
+    `HoldPkg` (strict config/fnmatch subset), foreign, and optional dependencies
+    with explicit opt-ins/warnings; unknown reason, self-dependency (including
+    via own `provides`; self-`provides` alone harmless), malformed metadata,
+    corrupt/unreadable inputs, zero repositories, and empty/invalid sync output
+    fail closed; no `%REASON%` rewrite, sync refresh/network, shell/pipe, durable
+    requested/keep store, new config/env/lock/cache/state, or production
+    config-path override seam. Acquisition is exactly `pacman -Qii --color
+    never` then `pacman -Slq --color never` through one injected runner (bounded
+    `LimitedExecRunner` in production) after strict `pacmanconf.LoadStrict` and
+    fd no-follow read-only preflight. Plan digests are domain-separated and
+    revalidated with reasons `plan_digest_mismatch`/`revalidation_failed`/
+    `plan_context_drift`; dry-run keeps `plan_digest`+`freshness`, completed has
+    neither `freshness` nor top-level `plan_digest`, and both add optional
+    `orphans` only in orphan mode. The helper and logging schema/events/fields
+    are unchanged; successful real non-empty executions emit only the existing
+    four events after confirmation/revalidation/elevation request construction
+    with `target_count` equal to the exact final helper operand count and no
+    names. **Orphan-only euid/root supersession:** for `remove --orphans` only,
+    every executed invocation including `--dry-run` refuses euid `0` with
+    `policy.root_execution_denied` (exit `5`, details exactly
+    `{"command":"remove"}`) at step 6 before env/path/config/runner/prompt/stdin
+    via an environment-free emitter with no root read-only admission/logger;
+    `--root` with `--orphans` is `usage.unsupported_flag` (exit `2`, command
+    `"remove"`, option `"--root"`) at step 4; alternate/root config is
+    `policy.root_override_denied` (exit `5`, details exactly
+    `{"operation":"remove","reason":"alternate_root_unsupported"}`) before any
+    query. Ordinary commands retain prior rules. See
+    [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md),
+    [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md),
+    [`orphans-test-v0.5.md`](orphans-test-v0.5.md),
+    [`orphans-release-v0.5.md`](orphans-release-v0.5.md), and the normative
+    [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md)
+    appendix.
