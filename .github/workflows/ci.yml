@@ -36,11 +36,21 @@ jobs:
       - name: Vet
         run: make vet
 
+      - name: Test
+        run: make test
+
       - name: Test with race detector
         run: go test -race -count=1 ./...
 
       - name: Build
+        env:
+          PSCKU_VERSION: 0.3.0
         run: make build
+
+      - name: Verify version
+        run: |
+          ./dist/pscku version | grep -Eq '^pscku 0\.3\.0( |$)'
+          ./dist/pscku --json version | grep -F '"name":"pscku","version":"0.3.0"'
 
       - name: Verify checksums
         run: cd dist && sha256sum -c SHA256SUMS

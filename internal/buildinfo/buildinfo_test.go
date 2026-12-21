@@ -26,8 +26,8 @@ func expectedGoVersion() string {
 }
 
 func TestDefaults(t *testing.T) {
-	if Version != "0.2.0" {
-		t.Fatalf("default Version = %q, want %q", Version, "0.2.0")
+	if Version != "0.3.0" {
+		t.Fatalf("default Version = %q, want %q", Version, "0.3.0")
 	}
 	if Commit != "" {
 		t.Errorf("default Commit = %q, want empty", Commit)
@@ -43,8 +43,8 @@ func TestDefaults(t *testing.T) {
 	if info.Name != Name {
 		t.Errorf("Info().Name = %q, want %q", info.Name, Name)
 	}
-	if info.Version != "0.2.0" {
-		t.Errorf("Info().Version = %q, want %q", info.Version, "0.2.0")
+	if info.Version != "0.3.0" {
+		t.Errorf("Info().Version = %q, want %q", info.Version, "0.3.0")
 	}
 	if info.Commit != Unknown {
 		t.Errorf("Info().Commit = %q, want %q", info.Commit, Unknown)
@@ -56,10 +56,10 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("Info().GoVersion = %q, want %q", info.GoVersion, want)
 	}
 
-	if got := VersionString(); got != "0.2.0" {
-		t.Errorf("VersionString() = %q, want %q", got, "0.2.0")
+	if got := VersionString(); got != "0.3.0" {
+		t.Errorf("VersionString() = %q, want %q", got, "0.3.0")
 	}
-	if got, want := Text(), "pscku 0.2.0"; got != want {
+	if got, want := Text(), "pscku 0.3.0"; got != want {
 		t.Errorf("Text() = %q, want %q", got, want)
 	}
 	if strings.ContainsAny(Text(), "\r\n") {
@@ -67,7 +67,7 @@ func TestDefaults(t *testing.T) {
 	}
 
 	gotData := Data()
-	wantData := VersionData{Name: "pscku", Version: "0.2.0"}
+	wantData := VersionData{Name: "pscku", Version: "0.3.0"}
 	if gotData != wantData {
 		t.Errorf("Data() = %#v, want %#v", gotData, wantData)
 	}
