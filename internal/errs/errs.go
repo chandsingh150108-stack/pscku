@@ -145,6 +145,8 @@ const (
 	CodeTransactionUnknown     = "transaction.unknown"
 	CodeTransactionInterrupted = "transaction.interrupted"
 	CodeStateCorrupt           = "state.corrupt"
+	CodeCacheCorrupt           = "cache.corrupt"
+	CodeCacheLimit             = "cache.limit"
 	CodeDoctorFindings         = "doctor.findings"
 
 	// Interrupted (exit 130).
@@ -229,6 +231,8 @@ var canonicalFamilies = map[string]string{
 	CodeTransactionUnknown:     FamilyRuntime,
 	CodeTransactionInterrupted: FamilyRuntime,
 	CodeStateCorrupt:           FamilyRuntime,
+	CodeCacheCorrupt:           FamilyRuntime,
+	CodeCacheLimit:             FamilyRuntime,
 	CodeDoctorFindings:         FamilyRuntime,
 
 	// Interrupted.

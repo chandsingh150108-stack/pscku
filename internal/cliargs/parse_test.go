@@ -606,12 +606,25 @@ func TestHelpTopicsAndVersion(t *testing.T) {
 		{"root help command", []string{"help"}, "pscku", HelpRoot, "help", false, false, "Usage:"},
 		{"help group source", []string{"help", "source"}, "source", HelpGroup, "help", false, false, "source"},
 		{"help group aur", []string{"help", "aur"}, "aur", HelpGroup, "help", false, false, "aur"},
+		{"help group cache", []string{"help", "cache"}, "cache", HelpGroup, "help", false, false, "cache"},
+		{"help space cache status", []string{"help", "cache", "status"}, "cache.status", HelpCommand, "help", false, false, "cache status"},
+		{"help space cache verify", []string{"help", "cache", "verify"}, "cache.verify", HelpCommand, "help", false, false, "cache verify"},
+		{"help space cache prune", []string{"help", "cache", "prune"}, "cache.prune", HelpCommand, "help", false, false, "cache prune"},
+		{"help dotted cache.status", []string{"help", "cache.status"}, "cache.status", HelpCommand, "help", false, false, "cache status"},
+		{"help dotted cache.verify", []string{"help", "cache.verify"}, "cache.verify", HelpCommand, "help", false, false, "cache verify"},
+		{"help dotted cache.prune", []string{"help", "cache.prune"}, "cache.prune", HelpCommand, "help", false, false, "cache prune"},
 		{"help space command", []string{"help", "source", "add"}, "source.add", HelpCommand, "help", false, false, "source add"},
 		{"help space aur review", []string{"help", "aur", "review"}, "aur.review", HelpCommand, "help", false, false, "aur review"},
 		{"help dotted source.add", []string{"help", "source.add"}, "source.add", HelpCommand, "help", false, false, "source add"},
 		{"help dotted aur.review", []string{"help", "aur.review"}, "aur.review", HelpCommand, "help", false, false, "aur review"},
 		{"group source --help", []string{"source", "--help"}, "source", HelpGroup, "source", true, false, "source"},
 		{"group aur --help", []string{"aur", "--help"}, "aur", HelpGroup, "aur", true, false, "aur"},
+		{"group cache --help", []string{"cache", "--help"}, "cache", HelpGroup, "cache", true, false, "cache"},
+		{"group cache -h", []string{"cache", "-h"}, "cache", HelpGroup, "cache", true, false, "cache"},
+		{"command cache status --help", []string{"cache", "status", "--help"}, "cache.status", HelpCommand, "cache.status", false, false, "cache status"},
+		{"command cache verify --help", []string{"cache", "verify", "--help"}, "cache.verify", HelpCommand, "cache.verify", false, false, "cache verify"},
+		{"command cache prune --help", []string{"cache", "prune", "--help", "--bogus"}, "cache.prune", HelpCommand, "cache.prune", false, false, "cache prune"},
+		{"command cache prune -h", []string{"cache", "prune", "-h"}, "cache.prune", HelpCommand, "cache.prune", false, false, "cache prune"},
 		{"command source add --help", []string{"source", "add", "--help"}, "source.add", HelpCommand, "source.add", false, false, "source add"},
 		{"command search -h", []string{"search", "-h"}, "search", HelpCommand, "search", false, false, "search"},
 		{"help before command", []string{"--help", "search"}, "search", HelpCommand, "search", false, false, "search"},
@@ -656,6 +669,11 @@ func TestHelpTopicsAndVersion(t *testing.T) {
 		}{
 			{"unknown topic", []string{"help", "bogus"}, CodeUnknownCommand},
 			{"unknown subcommand topic", []string{"help", "source", "bogus"}, CodeUnknownCommand},
+			{"unknown cache topic", []string{"help", "cache", "bogus"}, CodeUnknownCommand},
+			{"unknown dotted cache topic", []string{"help", "cache.bogus"}, CodeUnknownCommand},
+			{"extra cache token", []string{"help", "cache", "status", "extra"}, CodeInvalidArgument},
+			{"extra dotted cache token", []string{"help", "cache.status.extra"}, CodeInvalidArgument},
+			{"empty dotted cache segment", []string{"help", "cache..status"}, CodeInvalidArgument},
 			{"extra space token", []string{"help", "search", "extra"}, CodeInvalidArgument},
 			{"extra group token", []string{"help", "source", "add", "extra"}, CodeInvalidArgument},
 			{"extra dotted segment", []string{"help", "source.add.extra"}, CodeInvalidArgument},
@@ -791,6 +809,11 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 	}
 	matrix["aur.review"] = expect{allowed: allowedBase(append(append([]string{}, configGroup...), "--offline", "--commit")...)}
 	matrix["aur.build"] = expect{allowed: allowedBase(append(append([]string{}, configGroup...), "--offline", "--commit", "--allow-network")...)}
+	// cache group
+	for _, command := range []string{"cache.status", "cache.verify"} {
+		matrix[command] = expect{allowed: allowedBase()}
+	}
+	matrix["cache.prune"] = expect{allowed: allowedBase("--dry-run")}
 	// repair
 	matrix["repair"] = expect{allowed: allowedBase(
 		"--config", "--no-config", "--profile",
@@ -806,8 +829,8 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 	}
 
 	commands := AllCommands()
-	if len(commands) != 21 {
-		t.Fatalf("command count = %d, want 21", len(commands))
+	if len(commands) != 24 {
+		t.Fatalf("command count = %d, want 24", len(commands))
 	}
 	if len(matrix) != len(commands) {
 		t.Fatalf("matrix entries = %d, want %d", len(matrix), len(commands))
@@ -883,6 +906,38 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 		{"aur build rejects root", []string{"aur", "build", "pkg", "--root", "/mnt"}},
 		{"aur build rejects source", []string{"aur", "build", "pkg", "--source", "official"}},
 		{"aur install rejects root", []string{"aur", "install", "pkg", "--root", "/mnt"}},
+		{"cache status rejects dry-run", []string{"cache", "status", "--dry-run"}},
+		{"cache verify rejects dry-run", []string{"cache", "verify", "--dry-run"}},
+		{"cache status rejects config", []string{"cache", "status", "--config", "a.json"}},
+		{"cache status rejects no-config", []string{"cache", "status", "--no-config"}},
+		{"cache status rejects profile", []string{"cache", "status", "--profile", "work"}},
+		{"cache status rejects offline", []string{"cache", "status", "--offline"}},
+		{"cache status rejects root", []string{"cache", "status", "--root", "/mnt"}},
+		{"cache status rejects source", []string{"cache", "status", "--source", "official"}},
+		{"cache verify rejects yes", []string{"cache", "verify", "--yes"}},
+		{"cache verify rejects plan-digest", []string{"cache", "verify", "--plan-digest", planDigest}},
+		{"cache prune rejects yes", []string{"cache", "prune", "--yes"}},
+		{"cache prune rejects plan-digest", []string{"cache", "prune", "--plan-digest", planDigest}},
+		{"cache prune rejects offline", []string{"cache", "prune", "--offline"}},
+		{"cache prune rejects config", []string{"cache", "prune", "--config", "a.json"}},
+		{"cache prune rejects no-config", []string{"cache", "prune", "--no-config"}},
+		{"cache prune rejects profile", []string{"cache", "prune", "--profile", "work"}},
+		{"cache prune rejects root", []string{"cache", "prune", "--root", "/mnt"}},
+		{"cache prune rejects source", []string{"cache", "prune", "--source", "official"}},
+		{"cache status rejects commit", []string{"cache", "status", "--commit", sha40}},
+		{"cache status rejects allow-network", []string{"cache", "status", "--allow-network"}},
+		{"cache status rejects kind", []string{"cache", "status", "--kind", "manifest"}},
+		{"cache status rejects kind pacman-repo as unsupported", []string{"cache", "status", "--kind", "pacman-repo"}},
+		{"cache prune rejects kind pacman-repo as unsupported", []string{"cache", "prune", "--kind", "pacman-repo"}},
+		{"cache verify rejects fingerprint", []string{"cache", "verify", "--fingerprint", fp40}},
+		{"cache verify rejects allowed-origin", []string{"cache", "verify", "--allowed-origin", "https://example.invalid"}},
+		{"cache prune rejects key-file", []string{"cache", "prune", "--key-file", "/tmp/key.asc"}},
+		{"cache prune rejects checkpoint", []string{"cache", "prune", "--checkpoint"}},
+		{"cache verify rejects quarantine", []string{"cache", "verify", "--quarantine"}},
+		{"cache status rejects release-pins", []string{"cache", "status", "--release-pins"}},
+		{"cache status rejects cache-maintenance", []string{"cache", "status", "--cache-maintenance"}},
+		{"cache status rejects acknowledge-operation", []string{"cache", "status", "--acknowledge-operation", "op-1"}},
+		{"cache status rejects resolution", []string{"cache", "status", "--resolution", "no-change-verified"}},
 		{"repair rejects offline", []string{"repair", "--checkpoint", "--offline"}},
 		{"repair rejects root", []string{"repair", "--checkpoint", "--root", "/mnt"}},
 		{"repair rejects yes", []string{"repair", "--checkpoint", "--yes"}},
@@ -900,6 +955,10 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 
 	// Supported representative invocations for local families.
 	supported := [][]string{
+		{"cache", "status"},
+		{"cache", "verify", "--no-input"},
+		{"cache", "prune", "--dry-run"},
+		{"cache", "prune", "--dry-run", "--no-input", "--json", "--quiet", "--color=always"},
 		{"aur", "review", "pkg", "--commit", sha40},
 		{"aur", "build", "pkg", "--commit", sha64, "--allow-network"},
 		{"source", "add", "id", "loc", "--fingerprint", fp40, "--kind", "manifest", "--allowed-origin", "https://example.invalid", "--key-file", "/tmp/key.asc"},
@@ -1130,6 +1189,7 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 		"search", "info", "install", "remove", "upgrade", "upgradeable", "list",
 		"source.add", "source.list", "source.remove", "source.enable", "source.disable",
 		"aur.search", "aur.info", "aur.review", "aur.build", "aur.install",
+		"cache.status", "cache.verify", "cache.prune",
 		"repair", "doctor", "version", "help",
 	}
 	if len(commands) != len(wantCommands) {
@@ -1158,16 +1218,25 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	}
 
 	groups := AllGroups()
-	if len(groups) != 2 || groups[0].Name != "source" || groups[1].Name != "aur" {
+	if len(groups) != 3 || groups[0].Name != "source" || groups[1].Name != "aur" || groups[2].Name != "cache" {
 		t.Fatalf("groups = %+v", groups)
 	}
 	wantSourceSubs := []string{"source.add", "source.list", "source.remove", "source.enable", "source.disable"}
 	wantAURSubs := []string{"aur.search", "aur.info", "aur.review", "aur.build", "aur.install"}
+	wantCacheSubs := []string{"cache.status", "cache.verify", "cache.prune"}
 	if !equalStrings(groups[0].Subcommands, wantSourceSubs) {
 		t.Fatalf("source subcommands = %q", groups[0].Subcommands)
 	}
 	if !equalStrings(groups[1].Subcommands, wantAURSubs) {
 		t.Fatalf("aur subcommands = %q", groups[1].Subcommands)
+	}
+	if !equalStrings(groups[2].Subcommands, wantCacheSubs) {
+		t.Fatalf("cache subcommands = %q", groups[2].Subcommands)
+	}
+	for _, token := range []string{"cache", "status", "verify", "prune"} {
+		if !strings.Contains(groups[2].Summary, token) {
+			t.Fatalf("cache group summary %q missing %q", groups[2].Summary, token)
+		}
 	}
 
 	options := AllOptions()
@@ -1240,9 +1309,24 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	// Root help lists all top-level commands/groups and common options.
 	root := makeHelpTopic(nil, HelpRoot)
 	rootText = root.Text
-	for _, name := range []string{"search", "info", "install", "remove", "upgrade", "upgradeable", "list", "source", "aur", "repair", "doctor", "version", "help"} {
+	for _, name := range []string{"search", "info", "install", "remove", "upgrade", "upgradeable", "list", "source", "aur", "cache", "repair", "doctor", "version", "help"} {
 		if !strings.Contains(rootText, name) {
 			t.Fatalf("root help missing %q", name)
+		}
+	}
+	var cacheLine string
+	for _, line := range strings.Split(rootText, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "cache ") {
+			cacheLine = line
+			break
+		}
+	}
+	if cacheLine == "" {
+		t.Fatalf("root help missing cache group line:\n%s", rootText)
+	}
+	for _, token := range []string{"cache", "status", "verify", "prune"} {
+		if !strings.Contains(cacheLine, token) {
+			t.Fatalf("root help cache line %q missing %q", cacheLine, token)
 		}
 	}
 	for _, flag := range []string{"-h, --help", "--version", "--json", "--color", "--no-color", "--quiet", "--verbose", "--no-input", "--config", "--no-config", "--profile", "--offline", "--root"} {
@@ -1279,6 +1363,22 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	}
 	if strings.Contains(aurHelp.Text, "--root") || strings.Contains(aurHelp.Text, "--allow-network") {
 		t.Fatalf("aur group help should only list options common to all subcommands:\n%s", aurHelp.Text)
+	}
+	cacheHelp := makeHelpTopic([]string{"cache"}, HelpGroup)
+	for _, sub := range []string{"status", "verify", "prune"} {
+		if !strings.Contains(cacheHelp.Text, sub) {
+			t.Fatalf("cache group help missing subcommand %q", sub)
+		}
+	}
+	for _, flag := range []string{"-h, --help", "--version", "--json", "--color", "--no-color", "--quiet", "--verbose", "--no-input"} {
+		if !strings.Contains(cacheHelp.Text, flag) {
+			t.Fatalf("cache group help missing %q", flag)
+		}
+	}
+	for _, flag := range []string{"--config", "--no-config", "--profile", "--offline", "--root", "--source", "--yes", "--plan-digest", "--dry-run"} {
+		if strings.Contains(cacheHelp.Text, flag) {
+			t.Fatalf("cache group help should not advertise %q:\n%s", flag, cacheHelp.Text)
+		}
 	}
 
 	// Every command resolves in space and dotted forms; command help lists
@@ -1360,6 +1460,27 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 						t.Fatalf("repair help missing %q", flag)
 					}
 				}
+			case "cache.status", "cache.verify":
+				if !strings.Contains(spaceTopic.Text, "Read-only command.") {
+					t.Fatalf("%s help should state read-only", cmd.Dotted)
+				}
+				for _, flag := range []string{"--dry-run", "--yes", "--config", "--offline", "--root", "--source", "--kind", "--commit", "--allow-network", "--key-file"} {
+					if strings.Contains(spaceTopic.Text, flag) {
+						t.Fatalf("%s help includes rejected %q", cmd.Dotted, flag)
+					}
+				}
+			case "cache.prune":
+				if !strings.Contains(spaceTopic.Text, "This command can mutate") {
+					t.Fatal("cache prune help should state mutation")
+				}
+				if !strings.Contains(spaceTopic.Text, "--dry-run") {
+					t.Fatal("cache prune help missing --dry-run")
+				}
+				for _, flag := range []string{"--yes", "--plan-digest", "--config", "--offline", "--root", "--source", "--kind", "--commit", "--allow-network", "--key-file", "--checkpoint"} {
+					if strings.Contains(spaceTopic.Text, flag) {
+						t.Fatalf("cache prune help includes rejected %q", flag)
+					}
+				}
 			case "doctor":
 				if strings.Contains(spaceTopic.Text, "--commit") || strings.Contains(spaceTopic.Text, "--checkpoint") {
 					t.Fatal("doctor help includes unrelated local option")
@@ -1378,6 +1499,248 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	if topic, err := ResolveHelp([]string{"aur"}); err != nil || topic.Topic != "aur" || topic.Kind != HelpGroup {
 		t.Fatalf("aur group ResolveHelp = %+v err=%v", topic, err)
 	}
+	if topic, err := ResolveHelp([]string{"cache"}); err != nil || topic.Topic != "cache" || topic.Kind != HelpGroup {
+		t.Fatalf("cache group ResolveHelp = %+v err=%v", topic, err)
+	}
+	if g, ok := LookupGroup("cache"); !ok || g.Name != "cache" {
+		t.Fatalf("LookupGroup cache = %+v ok=%v", g, ok)
+	}
+}
+
+func TestCacheGroupCLIContract(t *testing.T) {
+	t.Run("metadata", func(t *testing.T) {
+		want := []struct {
+			dotted   string
+			path     []string
+			group    string
+			usage    string
+			mutating bool
+		}{
+			{"cache.status", []string{"cache", "status"}, "cache", "pscku cache status [options]", false},
+			{"cache.verify", []string{"cache", "verify"}, "cache", "pscku cache verify [options]", false},
+			{"cache.prune", []string{"cache", "prune"}, "cache", "pscku cache prune [--dry-run] [options]", true},
+		}
+		for _, tc := range want {
+			spec, ok := LookupCommandDotted(tc.dotted)
+			if !ok {
+				t.Fatalf("LookupCommandDotted(%q) not found", tc.dotted)
+			}
+			if !equalStrings(spec.Path, tc.path) || spec.Group != tc.group || spec.Usage != tc.usage {
+				t.Fatalf("command %q metadata = %+v", tc.dotted, spec)
+			}
+			if spec.Mutating != tc.mutating {
+				t.Fatalf("command %q Mutating = %v, want %v", tc.dotted, spec.Mutating, tc.mutating)
+			}
+			if spec.Operands != "" {
+				t.Fatalf("command %q Operands = %q, want empty", tc.dotted, spec.Operands)
+			}
+			if spec.Summary == "" {
+				t.Fatalf("command %q missing Summary", tc.dotted)
+			}
+			if got, ok := LookupCommand(tc.path); !ok || got.Dotted != tc.dotted {
+				t.Fatalf("LookupCommand(%q) = %+v ok=%v", tc.path, got, ok)
+			}
+		}
+		group, ok := LookupGroup("cache")
+		if !ok || group.Name != "cache" {
+			t.Fatalf("LookupGroup(cache) = %+v ok=%v", group, ok)
+		}
+		if !equalStrings(group.Subcommands, []string{"cache.status", "cache.verify", "cache.prune"}) {
+			t.Fatalf("cache subcommands = %q", group.Subcommands)
+		}
+		for _, token := range []string{"cache", "status", "verify", "prune"} {
+			if !strings.Contains(group.Summary, token) {
+				t.Fatalf("cache summary %q missing %q", group.Summary, token)
+			}
+		}
+	})
+
+	t.Run("accepted presentation flags and dry-run", func(t *testing.T) {
+		common := []string{"--json", "--color=never", "--no-color", "--quiet", "--no-input"}
+		for _, name := range []string{"status", "verify"} {
+			argv := append([]string{"cache", name}, common...)
+			res := parseMustOK(t, argv)
+			if res.Command != "cache."+name || res.Outcome != OutcomeExecute {
+				t.Fatalf("cache %s result = %+v", name, res)
+			}
+		}
+		res := parseMustOK(t, append([]string{"cache", "prune", "--dry-run"}, common...))
+		if !res.Options.DryRun || res.Command != "cache.prune" {
+			t.Fatalf("cache prune dry-run result = %+v", res)
+		}
+		parseMustOK(t, []string{"--verbose", "--version", "cache", "prune"})
+	})
+
+	t.Run("dry-run and local flags rejected", func(t *testing.T) {
+		for _, argv := range [][]string{
+			{"cache", "status", "--dry-run"},
+			{"cache", "verify", "--dry-run"},
+			{"cache", "status", "--yes"},
+			{"cache", "verify", "--yes"},
+			{"cache", "prune", "--yes"},
+			{"cache", "prune", "--plan-digest", planDigest},
+			{"cache", "status", "--config", "a.json"},
+			{"cache", "verify", "--no-config"},
+			{"cache", "prune", "--profile", "work"},
+			{"cache", "status", "--offline"},
+			{"cache", "verify", "--root", "/mnt"},
+			{"cache", "prune", "--source", "official"},
+			{"cache", "status", "--commit", sha40},
+			{"cache", "verify", "--allow-network"},
+			{"cache", "prune", "--kind", "manifest"},
+			{"cache", "status", "--fingerprint", fp40},
+			{"cache", "verify", "--allowed-origin", "https://example.invalid"},
+			{"cache", "prune", "--key-file", "/tmp/key.asc"},
+			{"cache", "status", "--checkpoint"},
+			{"cache", "verify", "--quarantine"},
+			{"cache", "prune", "--release-pins"},
+			{"cache", "status", "--cache-maintenance"},
+			{"cache", "verify", "--acknowledge-operation", "op-1"},
+			{"cache", "prune", "--resolution", "no-change-verified"},
+		} {
+			parseMustErr(t, argv, CodeUnsupportedFlag, ExitUsage)
+		}
+	})
+
+	t.Run("unknown flags and kind pacman-repo exemption", func(t *testing.T) {
+		parseMustErr(t, []string{"cache", "status", "--bogus"}, CodeUnknownFlag, ExitUsage)
+		parseMustErr(t, []string{"cache", "prune", "--bogus=secret"}, CodeUnknownFlag, ExitUsage)
+		parseMustErr(t, []string{"cache", "verify", "--dry-run=1"}, CodeInvalidArgument, ExitUsage)
+		parseMustErr(t, []string{"cache", "status", "--json=true"}, CodeInvalidArgument, ExitUsage)
+
+		// cache.* is exempt from the --kind pacman-repo pre-config policy;
+		// it falls through to applicability and returns usage.unsupported_flag.
+		for _, argv := range [][]string{
+			{"cache", "status", "--kind", "pacman-repo"},
+			{"cache", "verify", "--kind=pacman-repo"},
+			{"cache", "prune", "--dry-run", "--kind", "pacman-repo"},
+		} {
+			res, _ := parseMustErr(t, argv, CodeUnsupportedFlag, ExitUsage)
+			if res.Command == "" || !strings.HasPrefix(res.Command, "cache.") {
+				t.Fatalf("command field = %q for %q", res.Command, argv)
+			}
+		}
+		// Existing pre-config policy behavior for non-cache commands remains.
+		parseMustErr(t, []string{"--kind", "pacman-repo", "search", "foo"}, CodePolicySourceUnsupported, ExitPolicy)
+		parseMustErr(t, []string{"search", "--kind", "pacman-repo", "foo"}, CodePolicySourceUnsupported, ExitPolicy)
+		parseMustErr(t, []string{"--kind", "pacman-repo", "aur", "search", "foo"}, CodePolicySourceUnsupported, ExitPolicy)
+	})
+
+	t.Run("repeats and conflicts precede applicability", func(t *testing.T) {
+		for _, argv := range [][]string{
+			{"cache", "status", "--json", "--json"},
+			{"cache", "prune", "--dry-run", "--dry-run"},
+			{"cache", "prune", "--color", "always", "--color", "never"},
+			{"cache", "status", "--config", "a.json", "--no-config"},
+			{"cache", "verify", "--profile", "work", "--no-config"},
+			{"cache", "prune", "--quiet", "--verbose"},
+			{"cache", "status", "--no-color", "--color=always"},
+			{"cache", "status", "--dry-run", "--dry-run", "--offline"},
+		} {
+			parseMustErr(t, argv, CodeConflict, ExitUsage)
+		}
+	})
+
+	t.Run("missing unknown and dotted command paths", func(t *testing.T) {
+		res, err := parseMustErr(t, []string{"cache"}, CodeMissingArgument, ExitUsage)
+		if res.Command != "cache" || !res.IsGroup {
+			t.Fatalf("missing subcommand result = %+v", res)
+		}
+		if err.Details["command"] != "cache" {
+			t.Fatalf("missing subcommand details = %#v", err.Details)
+		}
+		parseMustErr(t, []string{"cache", "--"}, CodeMissingArgument, ExitUsage)
+		parseMustErr(t, []string{"--json", "cache"}, CodeMissingArgument, ExitUsage)
+
+		parseMustErr(t, []string{"cache", "bogus"}, CodeUnknownCommand, ExitUsage)
+		parseMustErr(t, []string{"cache", "statuz"}, CodeUnknownCommand, ExitUsage)
+		parseMustErr(t, []string{"cache", "bogus", "--help"}, CodeUnknownCommand, ExitUsage)
+
+		for _, argv := range [][]string{
+			{"cache.status"},
+			{"cache.verify"},
+			{"cache.prune"},
+			{"cache.bogus"},
+		} {
+			res, _ := parseMustErr(t, argv, CodeUnknownCommand, ExitUsage)
+			if res.Command != "" {
+				t.Fatalf("dotted token %q resolved command = %q, want empty", argv, res.Command)
+			}
+		}
+	})
+
+	t.Run("operands are returned for app rejection", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			argv         []string
+			wantCommand  string
+			wantOperands []string
+			wantTerm     bool
+		}{
+			{"status extra", []string{"cache", "status", "extra"}, "cache.status", []string{"extra"}, false},
+			{"verify after terminator", []string{"cache", "verify", "--", "extra"}, "cache.verify", []string{"extra"}, true},
+			{"prune operand", []string{"cache", "prune", "foo"}, "cache.prune", []string{"foo"}, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := parseMustOK(t, tc.argv)
+				if res.Outcome != OutcomeExecute || res.Command != tc.wantCommand {
+					t.Fatalf("result = %+v", res)
+				}
+				if !equalStrings(res.Operands, tc.wantOperands) {
+					t.Fatalf("operands = %q, want %q", res.Operands, tc.wantOperands)
+				}
+				if res.Terminated != tc.wantTerm {
+					t.Fatalf("terminated = %v, want %v", res.Terminated, tc.wantTerm)
+				}
+			})
+		}
+	})
+
+	t.Run("help version short-circuits", func(t *testing.T) {
+		res := parseMustOK(t, []string{"cache", "prune", "--help", "--bogus", "--offline", "extra"})
+		if res.Outcome != OutcomeHelp || res.Help == nil || res.Help.Topic != "cache.prune" {
+			t.Fatalf("cache prune help = %+v help=%+v", res, res.Help)
+		}
+		res = parseMustOK(t, []string{"cache", "--help", "--bogus"})
+		if res.Outcome != OutcomeHelp || res.Help == nil || res.Help.Topic != "cache" || res.Help.Kind != HelpGroup {
+			t.Fatalf("cache group help = %+v help=%+v", res, res.Help)
+		}
+		res = parseMustOK(t, []string{"cache", "--version"})
+		if res.Outcome != OutcomeVersion {
+			t.Fatalf("cache --version outcome = %q", res.Outcome)
+		}
+		res = parseMustOK(t, []string{"cache", "status", "--version", "--dry-run"})
+		if res.Outcome != OutcomeVersion || res.Command != "cache.status" {
+			t.Fatalf("cache status version = %+v", res)
+		}
+		parseMustErr(t, []string{"cache", "status", "--version", "--bogus"}, CodeUnknownFlag, ExitUsage)
+		parseMustErr(t, []string{"--version", "--bogus", "cache", "status"}, CodeUnknownFlag, ExitUsage)
+	})
+
+	t.Run("option metadata for cache commands", func(t *testing.T) {
+		for _, cmd := range []string{"cache.status", "cache.verify", "cache.prune"} {
+			opts := OptionsForCommand(cmd)
+			wantCommon := []string{"--help", "--version", "--json", "--color", "--no-color", "--quiet", "--verbose", "--no-input"}
+			for _, name := range wantCommon {
+				if !containsOptionNamed(opts, name) {
+					t.Fatalf("%s missing allowed option %s", cmd, name)
+				}
+			}
+			for _, name := range []string{"--config", "--no-config", "--profile", "--offline", "--root", "--source", "--yes", "--plan-digest", "--commit", "--allow-network", "--kind", "--fingerprint", "--allowed-origin", "--key-file", "--checkpoint", "--quarantine", "--release-pins", "--cache-maintenance", "--acknowledge-operation", "--resolution"} {
+				if containsOptionNamed(opts, name) {
+					t.Fatalf("%s unexpectedly includes %s", cmd, name)
+				}
+			}
+			if cmd == "cache.prune" {
+				if !containsOptionNamed(opts, "--dry-run") {
+					t.Fatal("cache.prune missing allowed --dry-run")
+				}
+			} else if containsOptionNamed(opts, "--dry-run") {
+				t.Fatalf("%s unexpectedly includes --dry-run", cmd)
+			}
+		}
+	})
 }
 
 func TestAllOptionMetadataApplicabilityCoverage(t *testing.T) {

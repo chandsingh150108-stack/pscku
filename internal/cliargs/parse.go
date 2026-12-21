@@ -696,6 +696,31 @@ var commandSpecs = []CommandSpec{
 		Mutating: true,
 	},
 	{
+		Path:    []string{"cache", "status"},
+		Name:    "status",
+		Dotted:  "cache.status",
+		Group:   "cache",
+		Summary: "Inspect cache areas, entries, and capacity without mutating the cache",
+		Usage:   "pscku cache status [options]",
+	},
+	{
+		Path:    []string{"cache", "verify"},
+		Name:    "verify",
+		Dotted:  "cache.verify",
+		Group:   "cache",
+		Summary: "Verify cache entries, blobs, and layout integrity read-only",
+		Usage:   "pscku cache verify [options]",
+	},
+	{
+		Path:     []string{"cache", "prune"},
+		Name:     "prune",
+		Dotted:   "cache.prune",
+		Group:    "cache",
+		Summary:  "Prune disposable cache temp, quarantine, corrupt entries, and orphan blobs",
+		Usage:    "pscku cache prune [--dry-run] [options]",
+		Mutating: true,
+	},
+	{
 		Path:     []string{"repair"},
 		Name:     "repair",
 		Dotted:   "repair",
@@ -736,6 +761,11 @@ var groupSpecs = []GroupSpec{
 		Name:        "aur",
 		Summary:     "Search, inspect, review, and build AUR packages",
 		Subcommands: []string{"aur.search", "aur.info", "aur.review", "aur.build", "aur.install"},
+	},
+	{
+		Name:        "cache",
+		Summary:     "Inspect, verify, or prune the pscku cache (status, verify, prune)",
+		Subcommands: []string{"cache.status", "cache.verify", "cache.prune"},
 	},
 }
 
@@ -898,6 +928,10 @@ func isAURCommand(command string) bool {
 	return strings.HasPrefix(command, "aur.")
 }
 
+func isCacheCommand(command string) bool {
+	return strings.HasPrefix(command, "cache.")
+}
+
 func isHelpOrVersionCommand(command string) bool {
 	return command == "help" || command == "version"
 }
@@ -912,7 +946,7 @@ func applicabilityFor(optionName, command string) Applicability {
 		}
 		return ApplicabilityAllowed
 	case "--config", "--no-config", "--profile":
-		if isSourceCommand(command) {
+		if isSourceCommand(command) || isCacheCommand(command) {
 			return ApplicabilityUnsupported
 		}
 		if isHelpOrVersionCommand(command) {
@@ -952,7 +986,17 @@ func applicabilityFor(optionName, command string) Applicability {
 		default:
 			return ApplicabilityUnsupported
 		}
-	case "--dry-run", "--yes", "--plan-digest":
+	case "--dry-run":
+		if isHelpOrVersionCommand(command) {
+			return ApplicabilityIgnored
+		}
+		switch command {
+		case "install", "remove", "upgrade", "cache.prune":
+			return ApplicabilityAllowed
+		default:
+			return ApplicabilityUnsupported
+		}
+	case "--yes", "--plan-digest":
 		if isHelpOrVersionCommand(command) {
 			return ApplicabilityIgnored
 		}
@@ -1490,7 +1534,7 @@ func conflictPairError(a, b string) *Error {
 }
 
 func checkPreConfigPolicy(opts *Options, command string) *Error {
-	if opts.KindSet && opts.Kind == "pacman-repo" {
+	if opts.KindSet && opts.Kind == "pacman-repo" && !isCacheCommand(command) {
 		return policyError(
 			CodePolicySourceUnsupported,
 			"source kind 'pacman-repo' is recognized but unsupported in v1",
@@ -1556,6 +1600,12 @@ func checkApplicability(occurrences []occurrence, command string) *Error {
 func unsupportedFlagHint(command, option string) string {
 	if isSourceCommand(command) {
 		return "source subcommands accept only common presentation flags and source add options"
+	}
+	if isCacheCommand(command) {
+		if command == "cache.prune" && option == "--yes" {
+			return "cache prune supports --dry-run for read-only previews and does not accept --yes"
+		}
+		return "cache subcommands accept only common presentation flags and --dry-run on cache prune"
 	}
 	if isAURCommand(command) && (option == "--root" || option == "--source") {
 		return "aur commands do not accept --root or --source"
@@ -2300,8 +2350,10 @@ func topLevelRootOrder() []rootEntry {
 		}
 		if spec.Name == "repair" {
 			// Place groups before repair/doctor/version/help in contract order.
-			entries = append(entries, rootEntry{name: "source", summary: groupByName["source"].Summary, group: groupByName["source"]})
-			entries = append(entries, rootEntry{name: "aur", summary: groupByName["aur"].Summary, group: groupByName["aur"]})
+			for _, groupName := range []string{"source", "aur", "cache"} {
+				group := groupByName[groupName]
+				entries = append(entries, rootEntry{name: group.Name, summary: group.Summary, group: group})
+			}
 		}
 		entries = append(entries, rootEntry{name: spec.Name, summary: spec.Summary, command: spec})
 	}

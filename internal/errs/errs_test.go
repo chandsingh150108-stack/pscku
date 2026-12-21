@@ -92,6 +92,8 @@ func TestCanonicalCodeMapping(t *testing.T) {
 		{CodeTransactionUnknown, FamilyRuntime, ExitRuntime},
 		{CodeTransactionInterrupted, FamilyRuntime, ExitRuntime},
 		{CodeStateCorrupt, FamilyRuntime, ExitRuntime},
+		{CodeCacheCorrupt, FamilyRuntime, ExitRuntime},
+		{CodeCacheLimit, FamilyRuntime, ExitRuntime},
 		{CodeDoctorFindings, FamilyRuntime, ExitRuntime},
 
 		// Interrupted.
@@ -133,6 +135,45 @@ func TestCanonicalCodeMapping(t *testing.T) {
 		if got := ExitCode(err); got != tc.exit {
 			t.Errorf("ExitCode(%s) = %d, want %d", tc.code, got, tc.exit)
 		}
+	}
+}
+
+func TestCacheErrorCodesAndStateCorruptPreserved(t *testing.T) {
+	t.Parallel()
+	for _, code := range []string{CodeCacheCorrupt, CodeCacheLimit} {
+		if code != "cache.corrupt" && code != "cache.limit" {
+			t.Fatalf("unexpected cache code constant %q", code)
+		}
+		if !IsCanonicalCode(code) {
+			t.Fatalf("IsCanonicalCode(%q) = false", code)
+		}
+		if got := FamilyForCode(code); got != FamilyRuntime {
+			t.Fatalf("FamilyForCode(%q) = %q, want %q", code, got, FamilyRuntime)
+		}
+		if got := ExitForCode(code); got != ExitRuntime {
+			t.Fatalf("ExitForCode(%q) = %d, want %d", code, got, ExitRuntime)
+		}
+		err := NewError(code, "cache failure")
+		if err.Code != code || err.Family != FamilyRuntime || err.ExitCode != ExitRuntime {
+			t.Fatalf("NewError(%q) = %+v", code, err)
+		}
+	}
+	if CodeCacheCorrupt == CodeStateCorrupt || CodeCacheLimit == CodeStateCorrupt {
+		t.Fatal("cache codes must not alias state.corrupt")
+	}
+	if got := FamilyForCode(CodeStateCorrupt); got != FamilyRuntime {
+		t.Fatalf("FamilyForCode(state.corrupt) = %q", got)
+	}
+	if got := ExitForCode(CodeStateCorrupt); got != ExitRuntime {
+		t.Fatalf("ExitForCode(state.corrupt) = %d", got)
+	}
+	stateErr := NewError(CodeStateCorrupt, "repair state corrupt")
+	if stateErr.Code != CodeStateCorrupt || stateErr.Family != FamilyRuntime || stateErr.ExitCode != ExitRuntime {
+		t.Fatalf("state.corrupt mapping changed: %+v", stateErr)
+	}
+	_, err := json.Marshal(NewError(CodeCacheCorrupt, "cache corrupt"))
+	if err != nil {
+		t.Fatalf("marshal cache.corrupt: %v", err)
 	}
 }
 
