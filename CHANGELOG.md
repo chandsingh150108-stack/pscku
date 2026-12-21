@@ -187,13 +187,36 @@ lock schema/file change is introduced.
   durable requested/keep store is added. Historical release notes remain in
   `docs/release/v0.4.0.md` and earlier.
 
-### Verification observed on code commit
+### Verification observed on code commit c7d1e401ed8b9f27347ed8160927c13060c43419
 
-Verification results are recorded in the follow-up documentation commit after
-the commands are actually run on the release code commit; this initial entry
-makes no test-pass claim. See
-[`docs/release/v0.5.0.md`](docs/release/v0.5.0.md) for the full observed table,
-unverified boundaries, and limitations once recorded.
+The following results were observed on code commit `c7d1e401ed8b9f27347ed8160927c13060c43419`
+(2026-12-22) on Linux/amd64 with Go `go1.27.5-X:nodwarf5` and
+`PSCKU_VERSION=0.5.0` where noted. The module remains `go 1.23` with only the
+Go standard library, and CI declares Go `1.23.x`.
+
+| Command | Observed result |
+| --- | --- |
+| `git ls-files -z -- '*.go' \| xargs -0 -r gofmt -l` | Exited `0`; empty output (no unformatted tracked Go files). |
+| `go vet ./...` | Exited `0`. |
+| `go test -count=1 ./...` | Exited `0`; all 55 packages reported `ok` (including new `internal/orphan` and `internal/orphanacq`). |
+| `go test -race -count=1 ./...` | Exited `0`; all 55 packages reported `ok`. |
+| `make fmt-check` | Exited `0`. |
+| `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/opencode/v050/pscku-linux-arm64 ./cmd/pscku` | Exited `0`. |
+| `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/opencode/v050/pscku-helper-linux-arm64 ./cmd/pscku-helper` | Exited `0`. No native arm64 runtime execution was performed. |
+| `env PSCKU_VERSION=0.5.0 make build` | Exited `0` on code commit `c7d1e401ed8b9f27347ed8160927c13060c43419`: reported `built pscku 0.5.0 (commit c7d1e401ed8b9f27347ed8160927c13060c43419, date 2026-12-21T22:47:17Z) -> dist/SHA256SUMS`; built `dist/pscku` and `dist/pscku-helper`. |
+| `cat dist/SHA256SUMS` | `b9dbb31751f50baa40d43c6d8903004af8adf0cec7cbe2d4eaa9403461f45df4  pscku` and `8379450e2615d2b42dbbab0a5804189bcccbfc6d7741c209c8eae386b2e97e08  pscku-helper`. |
+| `cd dist && sha256sum -c SHA256SUMS` | Exited `0`; `pscku: OK` and `pscku-helper: OK`. |
+| `./dist/pscku --version` | Exited `0`; printed `pscku 0.5.0 (commit c7d1e401ed8b9f27347ed8160927c13060c43419, built 2026-12-21T22:47:17Z)`. |
+| `./dist/pscku --json version` | Exited `0`; printed one-line `pscku.output.v1` envelope with `data.name` `pscku` and `data.version` `0.5.0`. |
+| `go test -count=1 -v -run TestV05OrphansReleaseDocsVersion ./internal/e2e` | Exited `0`; test passed and checked 390 relative links/anchors across 13 changed docs with 0 errors. |
+| Isolated built-binary XDG smoke of `dist/pscku` (fresh `HOME`/`XDG_STATE_HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`TMPDIR` under `/tmp/opencode/v050/xdg-smoke-r1`, `env -i`, `LC_ALL=C`, `LANG=C`, `TZ=UTC`, `NO_COLOR=1`, `TERM=dumb`) | `--version`, `--json version`, and `help remove` exited `0` with `pscku 0.5.0` / JSON `0.5.0` / both remove usage lines; `remove --orphans --root <temp>` exited `2` with `usage.unsupported_flag`; `remove --orphans --recursive` exited `2` with `usage.unknown_flag`; `--offline remove --orphans` exited `3` with `offline.refused`; `remove --include-foreign foo` exited `2` with `usage.missing_argument`; the smoke tree was unchanged afterwards (zero created or modified entries). |
+
+An automated relative-link and anchor check over the 13 changed docs checked
+390 relative links/anchors and reported 0 errors. No real root/helper/pacman
+transaction, live network/AUR request, native arm64 runtime execution, local
+Go 1.23 toolchain run, push/publish/deploy/sign, or host config/DB access was
+performed; see [`docs/release/v0.5.0.md`](docs/release/v0.5.0.md) for the full
+observed table, unverified boundaries, and limitations.
 
 ### Known limitations
 
