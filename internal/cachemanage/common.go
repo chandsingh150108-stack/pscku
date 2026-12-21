@@ -138,10 +138,12 @@ type PrunePreview struct {
 }
 
 type prunePlanItem struct {
-	relPath string
-	kind    string
-	size    int64
-	digest  string
+	relPath  string
+	kind     string
+	category string
+	size     int64
+	digest   string
+	meta     fileMeta
 }
 
 // Error is a typed fail-closed lifecycle error carrying a canonical pscku
@@ -538,11 +540,22 @@ func validateRootPath(root string) (string, *Error) {
 	return clean, nil
 }
 
-// listDirNames lists a directory fd deterministically (sorted, no "."/"..").
-func listDirNames(fd int) ([]string, error) {
-	var names []string
+// listDirNames lists a directory fd deterministically (sorted, no "."/".."),
+// reading at most maxNames entries in bounded getdents batches. The caller
+// bounds maxNames by the remaining lifecycle scan budget (typically remaining
+// entries + 1) so a huge directory stops at the limit without accumulating all
+// entries.
+func listDirNames(fd int, maxNames int) ([]string, error) {
+	if maxNames <= 0 {
+		return nil, nil
+	}
+	capHint := maxNames
+	if capHint > 128 {
+		capHint = 128
+	}
+	names := make([]string, 0, capHint)
 	buf := make([]byte, 32*1024)
-	for {
+	for len(names) < maxNames {
 		n, err := syscall.ReadDirent(fd, buf)
 		if err != nil {
 			if errors.Is(err, syscall.EINTR) {
@@ -553,7 +566,11 @@ func listDirNames(fd int) ([]string, error) {
 		if n <= 0 {
 			break
 		}
-		_, _, names = syscall.ParseDirent(buf[:n], -1, names)
+		remaining := maxNames - len(names)
+		_, _, names = syscall.ParseDirent(buf[:n], remaining, names)
+		if len(names) >= maxNames {
+			break
+		}
 	}
 	sort.Strings(names)
 	return names, nil

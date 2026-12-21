@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -525,6 +526,12 @@ func TestSnapshotReadOnlyLimits(t *testing.T) {
 		if ce.Reason != "scan_limit" {
 			t.Fatalf("reason = %q, want scan_limit", ce.Reason)
 		}
+		if ce.ScannedEntries <= 0 || ce.ScannedEntries > 1 || ce.ScanLimit != 1 {
+			t.Fatalf("scan limit context: %+v", ce)
+		}
+		if ce.ReadLimit != defaultMaxReadByte || ce.DepthLimit != defaultMaxDepth {
+			t.Fatalf("scan limit fixed context: %+v", ce)
+		}
 	})
 	t.Run("read_bytes", func(t *testing.T) {
 		state := newState(t)
@@ -532,6 +539,9 @@ func TestSnapshotReadOnlyLimits(t *testing.T) {
 		ce := requireCode(t, err, codeStateCorrupt)
 		if ce.Reason != "read_limit" {
 			t.Fatalf("reason = %q, want read_limit", ce.Reason)
+		}
+		if ce.ScannedEntries <= 0 || ce.ReadLimit != 1 || ce.ScanLimit != defaultMaxEntries {
+			t.Fatalf("read limit context: %+v", ce)
 		}
 	})
 	t.Run("record_bytes", func(t *testing.T) {
@@ -552,6 +562,9 @@ func TestSnapshotReadOnlyLimits(t *testing.T) {
 		if ce.Reason != "depth_limit" {
 			t.Fatalf("reason = %q, want depth_limit", ce.Reason)
 		}
+		if ce.ScannedEntries <= 0 || ce.DepthLimit != 1 || ce.ScanLimit != defaultMaxEntries {
+			t.Fatalf("depth limit context: %+v", ce)
+		}
 	})
 	t.Run("zero_limits_defaults", func(t *testing.T) {
 		state := newState(t)
@@ -563,6 +576,45 @@ func TestSnapshotReadOnlyLimits(t *testing.T) {
 			t.Fatalf("unexpected refs: %+v", refs)
 		}
 	})
+}
+
+func TestNormalizeLimitsClampsAboveFixedMaxima(t *testing.T) {
+	cfg := normalizeLimits(Limits{
+		MaxScanEntries: defaultMaxEntries + 1000,
+		MaxScanDepth:   defaultMaxDepth + 100,
+		MaxReadBytes:   defaultMaxReadByte + 1,
+		MaxRecordBytes: defaultMaxRecord + 1,
+	})
+	if cfg.maxEntries != defaultMaxEntries || cfg.maxDepth != defaultMaxDepth ||
+		cfg.maxReadBytes != defaultMaxReadByte || cfg.maxRecordBytes != defaultMaxRecord {
+		t.Fatalf("over-max limits not clamped: %+v", cfg)
+	}
+	cfg = normalizeLimits(Limits{MaxScanEntries: 7, MaxScanDepth: 3, MaxReadBytes: 9, MaxRecordBytes: 5})
+	if cfg.maxEntries != 7 || cfg.maxDepth != 3 || cfg.maxReadBytes != 9 || cfg.maxRecordBytes != 5 {
+		t.Fatalf("lower positive limits changed: %+v", cfg)
+	}
+}
+
+func TestSnapshotReadOnlyBoundedLargeDirectory(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state", "v1")
+	mkdirPrivate(t, state)
+	pinsDir := filepath.Join(state, "pins")
+	mkdirPrivate(t, pinsDir)
+	for i := 0; i < 300; i++ {
+		writeJSON(t, filepath.Join(pinsDir, fmt.Sprintf("pin-%03d.json", i)), pinRecord{
+			Schema: pinSchema, Digest: dig('a'), ExpiresAt: ts(testNow.Add(time.Hour)),
+		})
+	}
+	before := snapshotTree(t, state)
+	_, err := SnapshotReadOnly(context.Background(), state, testNow, Limits{MaxScanEntries: 10})
+	ce := requireCode(t, err, codeStateCorrupt)
+	if ce.Reason != "scan_limit" {
+		t.Fatalf("reason = %q, want scan_limit", ce.Reason)
+	}
+	if ce.ScannedEntries != 10 || ce.ScanLimit != 10 {
+		t.Fatalf("bounded scan context: %+v", ce)
+	}
+	assertTreeEqual(t, "bounded scan zero-write", before, snapshotTree(t, state))
 }
 
 func TestSnapshotUnderExistingStateLockUnsafeLock(t *testing.T) {

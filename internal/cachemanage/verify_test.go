@@ -432,10 +432,11 @@ func TestVerifyWorkspacesTmpQuarantineContentsSkipped(t *testing.T) {
 	if !rep.Verified {
 		t.Fatalf("expected verified: %+v", rep)
 	}
-	// Top-level dirs and their contents are visited for bounded scan
-	// accounting, but contents produce no findings.
-	if rep.ScannedEntries != 10 {
-		t.Fatalf("scanned_entries=%d want 10 (5 top dirs + 5 opaque children)", rep.ScannedEntries)
+	// Top-level opaque/disposable dirs are counted and lstat-validated only;
+	// their contents are not descended, counted, or reported as findings.
+	// locks/ contents remain counted for bounded scan accounting.
+	if rep.ScannedEntries != 6 {
+		t.Fatalf("scanned_entries=%d want 6 (5 top dirs + 1 locks child)", rep.ScannedEntries)
 	}
 }
 

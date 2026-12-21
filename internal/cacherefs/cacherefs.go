@@ -46,11 +46,16 @@ type Limits struct {
 }
 
 // Error is a typed fail-closed cacherefs error carrying a canonical pscku code.
+// Limit errors additionally carry the observed scan/read bound context.
 type Error struct {
-	Code      string
-	Operation string
-	Reason    string
-	Err       error
+	Code           string
+	Operation      string
+	Reason         string
+	ScannedEntries int
+	ScanLimit      int
+	ReadLimit      int64
+	DepthLimit     int
+	Err            error
 }
 
 func boundedErrorToken(s string, max int) string {
@@ -171,16 +176,16 @@ func normalizeLimits(l Limits) scanConfig {
 		maxReadBytes:   l.MaxReadBytes,
 		maxRecordBytes: l.MaxRecordBytes,
 	}
-	if cfg.maxEntries <= 0 {
+	if cfg.maxEntries <= 0 || cfg.maxEntries > defaultMaxEntries {
 		cfg.maxEntries = defaultMaxEntries
 	}
-	if cfg.maxDepth <= 0 {
+	if cfg.maxDepth <= 0 || cfg.maxDepth > defaultMaxDepth {
 		cfg.maxDepth = defaultMaxDepth
 	}
-	if cfg.maxReadBytes <= 0 {
+	if cfg.maxReadBytes <= 0 || cfg.maxReadBytes > defaultMaxReadByte {
 		cfg.maxReadBytes = defaultMaxReadByte
 	}
-	if cfg.maxRecordBytes <= 0 {
+	if cfg.maxRecordBytes <= 0 || cfg.maxRecordBytes > defaultMaxRecord {
 		cfg.maxRecordBytes = defaultMaxRecord
 	}
 	return cfg
@@ -230,8 +235,8 @@ func SnapshotReadOnly(ctx context.Context, stateRoot string, now time.Time, limi
 	}
 	defer root.close()
 
-	budget := &readBudget{max: cfg.maxReadBytes}
-	lim := &scanLimits{maxEntries: cfg.maxEntries, maxDepth: cfg.maxDepth}
+	lim := &scanLimits{maxEntries: cfg.maxEntries, maxDepth: cfg.maxDepth, maxReadBytes: cfg.maxReadBytes}
+	budget := &readBudget{max: cfg.maxReadBytes, lim: lim}
 	ops, err := scanOperationsDir(ctx, root, lim, budget, cfg)
 	if err != nil {
 		return Refs{}, err
@@ -242,7 +247,8 @@ func SnapshotReadOnly(ctx context.Context, stateRoot string, now time.Time, limi
 	}
 	applyOpRefs(&refs, ops)
 	applyPinRefs(&refs, pins, now.UTC())
-	srcLim := &scanLimits{maxEntries: cfg.maxEntries, maxDepth: cfg.maxDepth}
+	srcLim := &scanLimits{maxEntries: cfg.maxEntries, maxDepth: cfg.maxDepth, maxReadBytes: cfg.maxReadBytes}
+	budget.lim = srcLim
 	if err := protectSourceRefs(ctx, root, &refs, srcLim, budget, cfg); err != nil {
 		return Refs{}, err
 	}
@@ -481,10 +487,38 @@ func (d *fsDir) openChildDir(name string) (*fsDir, error) {
 	return &fsDir{file: f, path: childPath}, nil
 }
 
-func (d *fsDir) listNamesSorted() ([]string, error) {
-	names, err := d.file.Readdirnames(-1)
-	if err != nil && err != io.EOF {
-		return nil, errIO("list_directory", err)
+// listNamesSorted reads at most maxNames directory entries in batches via
+// Readdirnames, then sorts the bounded set deterministically.
+func (d *fsDir) listNamesSorted(ctx context.Context, maxNames int) ([]string, error) {
+	if maxNames < 1 {
+		maxNames = 1
+	}
+	capHint := maxNames
+	if capHint > 256 {
+		capHint = 256
+	}
+	names := make([]string, 0, capHint)
+	for len(names) < maxNames {
+		if err := ctx.Err(); err != nil {
+			return nil, errCancelled("context_cancelled", err)
+		}
+		batch := maxNames - len(names)
+		if batch > 256 {
+			batch = 256
+		}
+		chunk, err := d.file.Readdirnames(batch)
+		if len(chunk) > 0 {
+			names = append(names, chunk...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, errIO("list_directory", err)
+		}
+		if len(chunk) == 0 {
+			break
+		}
 	}
 	sort.Strings(names)
 	return names, nil
@@ -528,6 +562,23 @@ var (
 type readBudget struct {
 	max  int64
 	used int64
+	lim  *scanLimits
+}
+
+func (b *readBudget) limitError(reason string, cause error) *Error {
+	e := &Error{
+		Code:      codeStateCorrupt,
+		Operation: snapshotOperation,
+		Reason:    reason,
+		ReadLimit: b.max,
+		Err:       cause,
+	}
+	if b.lim != nil {
+		e.ScannedEntries = b.lim.count
+		e.ScanLimit = b.lim.maxEntries
+		e.DepthLimit = b.lim.maxDepth
+	}
+	return e
 }
 
 func (b *readBudget) ensure(n int64) *Error {
@@ -535,7 +586,7 @@ func (b *readBudget) ensure(n int64) *Error {
 		return nil
 	}
 	if b.max > 0 && n > b.max-b.used {
-		return errStateCorrupt("read_limit", fmt.Errorf("state read limit %d exceeded", b.max))
+		return b.limitError("read_limit", fmt.Errorf("state read limit %d exceeded", b.max))
 	}
 	return nil
 }
@@ -1076,9 +1127,20 @@ func parseEventFileName(name string) (int64, bool) {
 // ---------------------------------------------------------------------------
 
 type scanLimits struct {
-	maxEntries int
-	maxDepth   int
-	count      int
+	maxEntries   int
+	maxDepth     int
+	maxReadBytes int64
+	count        int
+}
+
+// remainingNames returns the bounded number of names that may still be
+// enumerated, plus one probe entry so callers observe an over-limit condition.
+func (l *scanLimits) remainingNames() int {
+	remaining := l.maxEntries - l.count
+	if remaining < 0 {
+		remaining = 0
+	}
+	return remaining + 1
 }
 
 func (l *scanLimits) add(ctx context.Context) *Error {
@@ -1087,7 +1149,16 @@ func (l *scanLimits) add(ctx context.Context) *Error {
 	}
 	l.count++
 	if l.count > l.maxEntries {
-		return errStateCorrupt("scan_limit", fmt.Errorf("scan exceeded bounded entry limit %d", l.maxEntries))
+		return &Error{
+			Code:           codeStateCorrupt,
+			Operation:      snapshotOperation,
+			Reason:         "scan_limit",
+			ScannedEntries: l.count - 1,
+			ScanLimit:      l.maxEntries,
+			ReadLimit:      l.maxReadBytes,
+			DepthLimit:     l.maxDepth,
+			Err:            fmt.Errorf("scan exceeded bounded entry limit %d", l.maxEntries),
+		}
 	}
 	return nil
 }
@@ -1168,7 +1239,7 @@ func scanOperationsDir(ctx context.Context, root *fsDir, lim *scanLimits, budget
 		return nil, mapOpenDirErr(err)
 	}
 	defer opsDir.close()
-	names, err := opsDir.listNamesSorted()
+	names, err := opsDir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return nil, err
 	}
@@ -1266,7 +1337,7 @@ func scanOneOperation(ctx context.Context, opDir *fsDir, id string, lim *scanLim
 		if err != nil {
 			return opResult{}, mapOpenDirErr(err)
 		}
-		names, err := evDir.listNamesSorted()
+		names, err := evDir.listNamesSorted(ctx, lim.remainingNames())
 		if err != nil {
 			evDir.close()
 			return opResult{}, err
@@ -1436,10 +1507,19 @@ func scanPinsDirs(ctx context.Context, root *fsDir, lim *scanLimits, budget *rea
 
 func walkPinsDir(ctx context.Context, dir *fsDir, kind string, depth int, pins *[]pinEntry, lim *scanLimits, budget *readBudget, cfg scanConfig) error {
 	if depth > cfg.maxDepth {
-		return errStateCorrupt("depth_limit", fmt.Errorf("pin scan exceeded maximum depth %d", cfg.maxDepth))
+		return &Error{
+			Code:           codeStateCorrupt,
+			Operation:      snapshotOperation,
+			Reason:         "depth_limit",
+			ScannedEntries: lim.count,
+			ScanLimit:      lim.maxEntries,
+			ReadLimit:      budget.max,
+			DepthLimit:     cfg.maxDepth,
+			Err:            fmt.Errorf("pin scan exceeded maximum depth %d", cfg.maxDepth),
+		}
 	}
 	_ = kind
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -1536,7 +1616,7 @@ func protectSourceRefs(ctx context.Context, stateRoot *fsDir, refs *Refs, lim *s
 		return err
 	}
 
-	names, err := dir.listNamesSorted()
+	names, err := dir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return err
 	}
@@ -1638,7 +1718,7 @@ func validateSourceLocksDir(ctx context.Context, sourcesDir *fsDir, lim *scanLim
 	if err := checkPrivateSourceDir(rel, openedMeta); err != nil {
 		return err
 	}
-	names, err := lockDir.listNamesSorted()
+	names, err := lockDir.listNamesSorted(ctx, lim.remainingNames())
 	if err != nil {
 		return err
 	}

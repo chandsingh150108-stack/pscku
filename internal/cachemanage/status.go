@@ -32,12 +32,6 @@ func validateFixedCacheLayout(fs *fsRunner, rootFd int, op string) *Error {
 		}
 		switch name {
 		case "blobs":
-			sub, subExists, serr := fs.lstatAt(rootFd, ".", "blobs/sha256")
-			if serr != nil {
-				return newError(codeIOError, op, "inspect_layout", serr)
-			}
-			_ = subExists
-			// Use fd-relative lstat on the actual blobs directory below.
 			fd, ok, unsafe, oerr := openPrivateDirChildAt(fs, rootFd, ".", "blobs", "blobs")
 			if oerr != nil {
 				if unsafe || isUnsafeDirError(oerr) {
@@ -49,15 +43,55 @@ func validateFixedCacheLayout(fs *fsRunner, rootFd int, op string) *Error {
 				sm, sExists, lerr := fs.lstatAt(fd, "blobs", "sha256")
 				if lerr != nil {
 					fs.closeIgnore(fd, "blobs", "blobs")
+					if isUnsafeDirError(lerr) {
+						return newError(codeEnvironmentPermission, op, "unsafe_layout", lerr)
+					}
 					return newError(codeIOError, op, "inspect_layout", lerr)
 				}
 				if sExists && !isPrivateDirMeta(sm) {
 					fs.closeIgnore(fd, "blobs", "blobs")
 					return newError(codeEnvironmentPermission, op, "unsafe_layout", nil)
 				}
+				if sExists {
+					shaFD, shaExists, shaUnsafe, shoerr := openPrivateDirChildAt(fs, fd, "blobs", "sha256", "blobs/sha256")
+					if shoerr != nil {
+						fs.closeIgnore(fd, "blobs", "blobs")
+						if shaUnsafe || isUnsafeDirError(shoerr) {
+							return newError(codeEnvironmentPermission, op, "unsafe_layout", shoerr)
+						}
+						return newError(codeIOError, op, "inspect_layout", shoerr)
+					}
+					if shaExists {
+						names, listErr := listDirNames(shaFD, LifecycleMaxScanEntries+1)
+						if listErr != nil {
+							fs.closeIgnore(shaFD, "blobs/sha256", "blobs/sha256")
+							fs.closeIgnore(fd, "blobs", "blobs")
+							return newError(codeIOError, op, "inspect_layout", listErr)
+						}
+						for _, shardName := range names {
+							if !validLowerHexString(shardName, 2) {
+								continue
+							}
+							shardMeta, shardExists, shardErr := fs.lstatAt(shaFD, "blobs/sha256", shardName)
+							if shardErr != nil {
+								fs.closeIgnore(shaFD, "blobs/sha256", "blobs/sha256")
+								fs.closeIgnore(fd, "blobs", "blobs")
+								if isUnsafeDirError(shardErr) {
+									return newError(codeEnvironmentPermission, op, "unsafe_layout", shardErr)
+								}
+								return newError(codeIOError, op, "inspect_layout", shardErr)
+							}
+							if shardExists && !isPrivateDirMeta(shardMeta) {
+								fs.closeIgnore(shaFD, "blobs/sha256", "blobs/sha256")
+								fs.closeIgnore(fd, "blobs", "blobs")
+								return newError(codeEnvironmentPermission, op, "unsafe_layout", nil)
+							}
+						}
+						fs.closeIgnore(shaFD, "blobs/sha256", "blobs/sha256")
+					}
+				}
 				fs.closeIgnore(fd, "blobs", "blobs")
 			}
-			_ = sub
 		case "entries":
 			fd, ok, unsafe, oerr := openPrivateDirChildAt(fs, rootFd, ".", "entries", "entries")
 			if oerr != nil {
@@ -325,7 +359,15 @@ func (st *statusWalker) validateEntryCandidate(parentFD int, parentLabel, name s
 }
 
 func (st *statusWalker) walkDir(dirFD int, label string, depth int) *Error {
-	names, err := listDirNames(dirFD)
+	remaining := st.lim.maxScanEntries - st.report.ScannedEntries
+	if remaining < 0 {
+		remaining = 0
+	}
+	maxNames := remaining + 1
+	if depth+1 > st.lim.maxScanDepth && maxNames > 1 {
+		maxNames = 1
+	}
+	names, err := listDirNames(dirFD, maxNames)
 	if err != nil {
 		return newError(codeIOError, opStatus, "list_dir", err)
 	}
@@ -351,10 +393,8 @@ func (st *statusWalker) walkDir(dirFD int, label string, depth int) *Error {
 		}
 		st.report.ScannedEntries++
 		rel := joinRel(label, name)
-		if label == "blobs/sha256" && validLowerHexString(name, 2) {
-			if meta.symlink() || (meta.dir() && !isPrivateDirMeta(meta)) {
-				return newError(codeEnvironmentPermission, opStatus, "unsafe_layout", nil)
-			}
+		if label == "blobs/sha256" && validLowerHexString(name, 2) && !isPrivateDirMeta(meta) {
+			return newError(codeEnvironmentPermission, opStatus, "unsafe_layout", nil)
 		}
 		if label == "entries/aur-rpc" {
 			st.report.Classes.AURRPC.Entries++

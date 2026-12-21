@@ -368,10 +368,26 @@ func mapInternalErr(op string, err error) *Error {
 	return newError(codeIOError, op, "inspect_entry", err)
 }
 
-func (vs *verifyState) scanRoot(rootFD int) *Error {
-	names, err := listDirNames(rootFD)
+func (vs *verifyState) listDir(dirFD int, childDepth int) ([]string, *Error) {
+	remaining := vs.lim.maxScanEntries - vs.report.ScannedEntries
+	if remaining < 0 {
+		remaining = 0
+	}
+	maxNames := remaining + 1
+	if childDepth > vs.lim.maxScanDepth && maxNames > 1 {
+		maxNames = 1
+	}
+	names, err := listDirNames(dirFD, maxNames)
 	if err != nil {
-		return newError(codeIOError, opVerify, "list_dir", err)
+		return nil, newError(codeIOError, opVerify, "list_dir", err)
+	}
+	return names, nil
+}
+
+func (vs *verifyState) scanRoot(rootFD int) *Error {
+	names, lerr := vs.listDir(rootFD, 1)
+	if lerr != nil {
+		return lerr
 	}
 	for _, name := range names {
 		ok, cerr := vs.beginChild(0)
@@ -405,6 +421,7 @@ func (vs *verifyState) scanRoot(rootFD int) *Error {
 			}
 		case "blobs":
 			if !vs.validateKnownDir(meta, rel) {
+				vs.unsafeBlobsPath = true
 				continue
 			}
 			fd, ok, oerr := vs.openKnownDir(rootFD, ".", name, rel)
@@ -412,6 +429,7 @@ func (vs *verifyState) scanRoot(rootFD int) *Error {
 				return oerr
 			}
 			if !ok {
+				vs.unsafeBlobsPath = true
 				continue
 			}
 			serr := vs.scanBlobs(fd, rel, 1)
@@ -441,7 +459,11 @@ func (vs *verifyState) scanRoot(rootFD int) *Error {
 			if vs.stop {
 				return nil
 			}
-		case "tmp", "quarantine", "locks", "workspaces", "git":
+		case "tmp", "quarantine", "workspaces", "git":
+			// Opaque/disposable directories: validate top-level metadata only.
+			// Their contents are not findings and are not descended or counted.
+			vs.validateKnownDir(meta, rel)
+		case "locks":
 			if !vs.validateKnownDir(meta, rel) {
 				continue
 			}
@@ -468,9 +490,9 @@ func (vs *verifyState) scanRoot(rootFD int) *Error {
 }
 
 func (vs *verifyState) scanBlobs(dirFD int, relPrefix string, dirDepth int) *Error {
-	names, err := listDirNames(dirFD)
-	if err != nil {
-		return newError(codeIOError, opVerify, "list_dir", err)
+	names, lerr := vs.listDir(dirFD, dirDepth+1)
+	if lerr != nil {
+		return lerr
 	}
 	for _, name := range names {
 		ok, cerr := vs.beginChild(dirDepth)
@@ -511,6 +533,7 @@ func (vs *verifyState) scanBlobs(dirFD int, relPrefix string, dirDepth int) *Err
 			if vs.incomplete {
 				return nil
 			}
+			vs.unsafeBlobsPath = true
 			continue
 		}
 		serr := vs.scanSha256(fd, rel, dirDepth+1)
@@ -526,9 +549,9 @@ func (vs *verifyState) scanBlobs(dirFD int, relPrefix string, dirDepth int) *Err
 }
 
 func (vs *verifyState) scanSha256(dirFD int, relPrefix string, dirDepth int) *Error {
-	names, err := listDirNames(dirFD)
-	if err != nil {
-		return newError(codeIOError, opVerify, "list_dir", err)
+	names, lerr := vs.listDir(dirFD, dirDepth+1)
+	if lerr != nil {
+		return lerr
 	}
 	for _, name := range names {
 		ok, cerr := vs.beginChild(dirDepth)
@@ -585,9 +608,9 @@ func (vs *verifyState) scanSha256(dirFD int, relPrefix string, dirDepth int) *Er
 }
 
 func (vs *verifyState) scanShard(dirFD int, relPrefix, prefix string, dirDepth int) *Error {
-	names, err := listDirNames(dirFD)
-	if err != nil {
-		return newError(codeIOError, opVerify, "list_dir", err)
+	names, lerr := vs.listDir(dirFD, dirDepth+1)
+	if lerr != nil {
+		return lerr
 	}
 	for _, name := range names {
 		ok, cerr := vs.beginChild(dirDepth)
@@ -629,9 +652,9 @@ func (vs *verifyState) scanShard(dirFD int, relPrefix, prefix string, dirDepth i
 // quarantine, locks, workspaces, git) solely for bounded scan accounting. It
 // never emits findings and never follows symlinks.
 func (vs *verifyState) scanOpaqueDir(dirFD int, relPrefix string, dirDepth int) *Error {
-	names, err := listDirNames(dirFD)
-	if err != nil {
-		return newError(codeIOError, opVerify, "list_dir", err)
+	names, lerr := vs.listDir(dirFD, dirDepth+1)
+	if lerr != nil {
+		return lerr
 	}
 	for _, name := range names {
 		ok, cerr := vs.beginChild(dirDepth)
@@ -676,9 +699,9 @@ func (vs *verifyState) scanOpaqueDir(dirFD int, relPrefix string, dirDepth int) 
 }
 
 func (vs *verifyState) scanEntries(dirFD int, relPrefix string, dirDepth int) *Error {
-	names, err := listDirNames(dirFD)
-	if err != nil {
-		return newError(codeIOError, opVerify, "list_dir", err)
+	names, lerr := vs.listDir(dirFD, dirDepth+1)
+	if lerr != nil {
+		return lerr
 	}
 	for _, name := range names {
 		ok, cerr := vs.beginChild(dirDepth)
@@ -736,9 +759,9 @@ func (vs *verifyState) scanEntries(dirFD int, relPrefix string, dirDepth int) *E
 }
 
 func (vs *verifyState) scanAURRPCEntries(dirFD int, relPrefix string, dirDepth int) *Error {
-	names, err := listDirNames(dirFD)
-	if err != nil {
-		return newError(codeIOError, opVerify, "list_dir", err)
+	names, lerr := vs.listDir(dirFD, dirDepth+1)
+	if lerr != nil {
+		return lerr
 	}
 	for _, name := range names {
 		ok, cerr := vs.beginChild(dirDepth)

@@ -20,6 +20,13 @@ const (
 	planKindSymlink = "symlink"
 	planKindOther   = "other"
 	planKindDir     = "dir"
+
+	planCategoryTemp       = "temp"
+	planCategoryQuarantine = "quarantine"
+	planCategoryCorrupt    = "corrupt"
+	planCategoryOrphan     = "orphan"
+	planCategoryEvictEntry = "evict_entry"
+	planCategoryEvictBlob  = "evict_blob"
 )
 
 type planRegularResult struct {
@@ -31,6 +38,7 @@ type pruneBlobCandidate struct {
 	digest string
 	rel    string
 	size   int64
+	meta   fileMeta
 }
 
 type pruneValidAUREntry struct {
@@ -43,6 +51,7 @@ type pruneValidAUREntry struct {
 	createdAt    time.Time
 	fetchedAt    time.Time
 	lastUsedAt   time.Time
+	meta         fileMeta
 }
 
 type snapshotCheckResult struct {
@@ -68,6 +77,7 @@ type prunePlanner struct {
 	evictBlobItems  []prunePlanItem
 
 	blobCandidates   []pruneBlobCandidate
+	blobMeta         map[string]fileMeta
 	validAUREntries  []pruneValidAUREntry
 	validReferenced  map[string]bool
 	legacyReferenced map[string]bool
@@ -126,8 +136,16 @@ func (p *prunePlanner) lstatOrErr(dirFD int, dirLabel, name string) (fileMeta, b
 	return meta, exists, nil
 }
 
-func (p *prunePlanner) listOrErr(dirFD int) ([]string, *Error) {
-	names, err := listDirNames(dirFD)
+func (p *prunePlanner) listOrErr(dirFD int, childDepth int) ([]string, *Error) {
+	remaining := p.lim.maxScanEntries - p.scanned
+	if remaining < 0 {
+		remaining = 0
+	}
+	maxNames := remaining + 1
+	if childDepth > p.lim.maxScanDepth && maxNames > 1 {
+		maxNames = 1
+	}
+	names, err := listDirNames(dirFD, maxNames)
 	if err != nil {
 		return nil, newError(codeIOError, opPrune, "list_dir", err)
 	}
@@ -160,7 +178,7 @@ func (p *prunePlanner) openPlanDir(parentFD int, parentLabel, name, rel string, 
 	return fd, true, nil
 }
 
-func (p *prunePlanner) planRegularFile(parentFD int, parentLabel, name, rel string, meta fileMeta) (prunePlanItem, *Error) {
+func (p *prunePlanner) planRegularFile(parentFD int, parentLabel, name, rel, category string, meta fileMeta) (prunePlanItem, *Error) {
 	if meta.size > p.budget.remaining() {
 		return prunePlanItem{}, p.incomplete("read_limit", nil)
 	}
@@ -200,7 +218,7 @@ func (p *prunePlanner) planRegularFile(parentFD int, parentLabel, name, rel stri
 	if total != meta.size {
 		return prunePlanItem{}, newError(codeIOError, opPrune, "plan_read", nil)
 	}
-	return prunePlanItem{relPath: rel, kind: planKindFile, size: meta.size, digest: digest}, nil
+	return prunePlanItem{relPath: rel, kind: planKindFile, category: category, size: meta.size, digest: digest, meta: meta}, nil
 }
 
 func isTempName(name string) bool {
@@ -240,10 +258,11 @@ func isQuarantineName(name string) bool {
 				return false
 			}
 		}
-		if len(rest)-idx-1 != 4 {
+		suffix := rest[idx+1:]
+		if len(suffix) != 4 && len(suffix) != 8 {
 			return false
 		}
-		return validLowerHexString(rest[idx+1:], 4)
+		return validLowerHexString(suffix, len(suffix))
 	}
 	return false
 }
@@ -276,7 +295,7 @@ func (p *prunePlanner) scanBlobsTree() *Error {
 		return nil
 	}
 	defer p.fs.closeIgnore(fd, "blobs", "blobs")
-	names, err := p.listOrErr(fd)
+	names, err := p.listOrErr(fd, 2)
 	if err != nil {
 		return err
 	}
@@ -312,7 +331,7 @@ func (p *prunePlanner) scanBlobsTree() *Error {
 }
 
 func (p *prunePlanner) scanSha256Tree(dirFD int) *Error {
-	names, err := p.listOrErr(dirFD)
+	names, err := p.listOrErr(dirFD, 3)
 	if err != nil {
 		return err
 	}
@@ -328,8 +347,11 @@ func (p *prunePlanner) scanSha256Tree(dirFD int) *Error {
 			continue
 		}
 		p.scanned++
-		if !validLowerHexString(name, 2) || !isPrivateDirMeta(meta) {
+		if !validLowerHexString(name, 2) {
 			continue
+		}
+		if !isPrivateDirMeta(meta) {
+			return newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
 		}
 		rel := "blobs/sha256/" + name
 		shardFD, ok, oerr := p.openPlanDir(dirFD, "blobs/sha256", name, rel, meta)
@@ -350,7 +372,7 @@ func (p *prunePlanner) scanSha256Tree(dirFD int) *Error {
 
 func (p *prunePlanner) scanShardTree(dirFD int, prefix string) *Error {
 	relPrefix := "blobs/sha256/" + prefix
-	names, err := p.listOrErr(dirFD)
+	names, err := p.listOrErr(dirFD, 4)
 	if err != nil {
 		return err
 	}
@@ -373,10 +395,14 @@ func (p *prunePlanner) scanShardTree(dirFD int, prefix string) *Error {
 			continue
 		}
 		digest := prefix + name
+		if p.blobMeta != nil {
+			p.blobMeta[digest] = meta
+		}
 		p.blobCandidates = append(p.blobCandidates, pruneBlobCandidate{
 			digest: digest,
 			rel:    relPrefix + "/" + name,
 			size:   meta.size,
+			meta:   meta,
 		})
 	}
 	return nil
@@ -391,7 +417,7 @@ func (p *prunePlanner) scanTmp() *Error {
 		return nil
 	}
 	defer p.fs.closeIgnore(fd, "tmp", "tmp")
-	names, err := p.listOrErr(fd)
+	names, err := p.listOrErr(fd, 2)
 	if err != nil {
 		return err
 	}
@@ -413,10 +439,10 @@ func (p *prunePlanner) scanTmp() *Error {
 		rel := "tmp/" + name
 		switch {
 		case meta.symlink():
-			p.tempItems = append(p.tempItems, prunePlanItem{relPath: rel, kind: planKindSymlink, size: meta.size})
+			p.tempItems = append(p.tempItems, prunePlanItem{relPath: rel, kind: planKindSymlink, category: planCategoryTemp, size: meta.size, meta: meta})
 			p.summary.TempFiles++
 		case meta.regular():
-			item, perr := p.planRegularFile(fd, "tmp", name, rel, meta)
+			item, perr := p.planRegularFile(fd, "tmp", name, rel, planCategoryTemp, meta)
 			if perr != nil {
 				return perr
 			}
@@ -435,11 +461,11 @@ func (p *prunePlanner) scanTmp() *Error {
 				continue
 			}
 			p.tempItems = append(p.tempItems, items...)
-			p.tempItems = append(p.tempItems, prunePlanItem{relPath: rel, kind: planKindDir, size: meta.size})
+			p.tempItems = append(p.tempItems, prunePlanItem{relPath: rel, kind: planKindDir, category: planCategoryTemp, size: meta.size, meta: meta})
 			p.summary.TempFiles++
 			p.summary.TempBytes += bytes
 		default:
-			p.tempItems = append(p.tempItems, prunePlanItem{relPath: rel, kind: planKindOther, size: meta.size})
+			p.tempItems = append(p.tempItems, prunePlanItem{relPath: rel, kind: planKindOther, category: planCategoryTemp, size: meta.size, meta: meta})
 			p.summary.TempFiles++
 		}
 	}
@@ -458,7 +484,7 @@ func (p *prunePlanner) collectTempDir(parentFD int, parentLabel, name, rel strin
 		return nil, 0, false, nil
 	}
 	defer p.fs.closeIgnore(fd, rel, rel)
-	names, lerr := p.listOrErr(fd)
+	names, lerr := p.listOrErr(fd, dirDepth+1)
 	if lerr != nil {
 		return nil, 0, false, lerr
 	}
@@ -482,9 +508,9 @@ func (p *prunePlanner) collectTempDir(parentFD int, parentLabel, name, rel strin
 		}
 		switch {
 		case meta.symlink():
-			items = append(items, prunePlanItem{relPath: childRel, kind: planKindSymlink, size: meta.size})
+			items = append(items, prunePlanItem{relPath: childRel, kind: planKindSymlink, category: planCategoryTemp, size: meta.size, meta: meta})
 		case meta.regular():
-			item, perr := p.planRegularFile(fd, rel, child, childRel, meta)
+			item, perr := p.planRegularFile(fd, rel, child, childRel, planCategoryTemp, meta)
 			if perr != nil {
 				return nil, 0, false, perr
 			}
@@ -502,10 +528,10 @@ func (p *prunePlanner) collectTempDir(parentFD int, parentLabel, name, rel strin
 				return nil, 0, false, nil
 			}
 			items = append(items, childItems...)
-			items = append(items, prunePlanItem{relPath: childRel, kind: planKindDir, size: meta.size})
+			items = append(items, prunePlanItem{relPath: childRel, kind: planKindDir, category: planCategoryTemp, size: meta.size, meta: meta})
 			bytes += childBytes
 		default:
-			items = append(items, prunePlanItem{relPath: childRel, kind: planKindOther, size: meta.size})
+			items = append(items, prunePlanItem{relPath: childRel, kind: planKindOther, category: planCategoryTemp, size: meta.size, meta: meta})
 		}
 	}
 	return items, bytes, true, nil
@@ -520,7 +546,7 @@ func (p *prunePlanner) scanQuarantine() *Error {
 		return nil
 	}
 	defer p.fs.closeIgnore(fd, "quarantine", "quarantine")
-	names, err := p.listOrErr(fd)
+	names, err := p.listOrErr(fd, 2)
 	if err != nil {
 		return err
 	}
@@ -542,10 +568,10 @@ func (p *prunePlanner) scanQuarantine() *Error {
 		rel := "quarantine/" + name
 		switch {
 		case meta.symlink():
-			p.quarantineItems = append(p.quarantineItems, prunePlanItem{relPath: rel, kind: planKindSymlink, size: meta.size})
+			p.quarantineItems = append(p.quarantineItems, prunePlanItem{relPath: rel, kind: planKindSymlink, category: planCategoryQuarantine, size: meta.size, meta: meta})
 			p.summary.QuarantineEntries++
 		case meta.regular():
-			item, perr := p.planRegularFile(fd, "quarantine", name, rel, meta)
+			item, perr := p.planRegularFile(fd, "quarantine", name, rel, planCategoryQuarantine, meta)
 			if perr != nil {
 				return perr
 			}
@@ -564,11 +590,11 @@ func (p *prunePlanner) scanQuarantine() *Error {
 				continue
 			}
 			p.quarantineItems = append(p.quarantineItems, items...)
-			p.quarantineItems = append(p.quarantineItems, prunePlanItem{relPath: rel, kind: planKindDir, size: meta.size})
+			p.quarantineItems = append(p.quarantineItems, prunePlanItem{relPath: rel, kind: planKindDir, category: planCategoryQuarantine, size: meta.size, meta: meta})
 			p.summary.QuarantineEntries++
 			p.summary.QuarantineBytes += bytes
 		default:
-			p.quarantineItems = append(p.quarantineItems, prunePlanItem{relPath: rel, kind: planKindOther, size: meta.size})
+			p.quarantineItems = append(p.quarantineItems, prunePlanItem{relPath: rel, kind: planKindOther, category: planCategoryQuarantine, size: meta.size, meta: meta})
 			p.summary.QuarantineEntries++
 		}
 	}
@@ -588,7 +614,7 @@ func (p *prunePlanner) collectQuarantineDir(parentFD int, parentLabel, name, rel
 		return nil, 0, false, nil
 	}
 	defer p.fs.closeIgnore(fd, rel, rel)
-	names, lerr := p.listOrErr(fd)
+	names, lerr := p.listOrErr(fd, dirDepth+1)
 	if lerr != nil {
 		return nil, 0, false, lerr
 	}
@@ -612,9 +638,9 @@ func (p *prunePlanner) collectQuarantineDir(parentFD int, parentLabel, name, rel
 		}
 		switch {
 		case meta.symlink():
-			items = append(items, prunePlanItem{relPath: childRel, kind: planKindSymlink, size: meta.size})
+			items = append(items, prunePlanItem{relPath: childRel, kind: planKindSymlink, category: planCategoryQuarantine, size: meta.size, meta: meta})
 		case meta.regular():
-			item, perr := p.planRegularFile(fd, rel, child, childRel, meta)
+			item, perr := p.planRegularFile(fd, rel, child, childRel, planCategoryQuarantine, meta)
 			if perr != nil {
 				return nil, 0, false, perr
 			}
@@ -632,10 +658,10 @@ func (p *prunePlanner) collectQuarantineDir(parentFD int, parentLabel, name, rel
 				return nil, 0, false, nil
 			}
 			items = append(items, childItems...)
-			items = append(items, prunePlanItem{relPath: childRel, kind: planKindDir, size: meta.size})
+			items = append(items, prunePlanItem{relPath: childRel, kind: planKindDir, category: planCategoryQuarantine, size: meta.size, meta: meta})
 			bytes += childBytes
 		default:
-			items = append(items, prunePlanItem{relPath: childRel, kind: planKindOther, size: meta.size})
+			items = append(items, prunePlanItem{relPath: childRel, kind: planKindOther, category: planCategoryQuarantine, size: meta.size, meta: meta})
 		}
 	}
 	return items, bytes, true, nil
@@ -653,7 +679,7 @@ func (p *prunePlanner) emptyOwnedDirectory(parentFD int, parentLabel, name, rel 
 		return false, newError(codeIOError, opPrune, "inspect_entry_dir", err)
 	}
 	defer p.fs.closeIgnore(fd, rel, rel)
-	names, lerr := listDirNames(fd)
+	names, lerr := listDirNames(fd, 1)
 	if lerr != nil {
 		return false, newError(codeIOError, opPrune, "list_entry_dir", lerr)
 	}
@@ -669,7 +695,7 @@ func (p *prunePlanner) scanEntries() *Error {
 		return nil
 	}
 	defer p.fs.closeIgnore(fd, "entries", "entries")
-	names, err := p.listOrErr(fd)
+	names, err := p.listOrErr(fd, 2)
 	if err != nil {
 		return err
 	}
@@ -716,7 +742,7 @@ func (p *prunePlanner) scanEntries() *Error {
 }
 
 func (p *prunePlanner) scanAURRPC(dirFD int) *Error {
-	names, err := p.listOrErr(dirFD)
+	names, err := p.listOrErr(dirFD, 3)
 	if err != nil {
 		return err
 	}
@@ -744,20 +770,20 @@ func (p *prunePlanner) scanAURRPC(dirFD int) *Error {
 	return nil
 }
 
-func (p *prunePlanner) addCorruptRegular(rel string, size int64, digest string) {
-	p.corruptItems = append(p.corruptItems, prunePlanItem{relPath: rel, kind: planKindFile, size: size, digest: digest})
+func (p *prunePlanner) addCorruptRegular(rel string, meta fileMeta, digest string) {
+	p.corruptItems = append(p.corruptItems, prunePlanItem{relPath: rel, kind: planKindFile, category: planCategoryCorrupt, size: meta.size, digest: digest, meta: meta})
 	p.summary.CorruptEntries++
-	p.summary.CorruptEntryBytes += size
+	p.summary.CorruptEntryBytes += meta.size
 }
 
-func (p *prunePlanner) addCorruptNonRegular(rel, kind string, size int64) {
-	p.corruptItems = append(p.corruptItems, prunePlanItem{relPath: rel, kind: kind, size: size})
+func (p *prunePlanner) addCorruptNonRegular(rel, kind string, meta fileMeta) {
+	p.corruptItems = append(p.corruptItems, prunePlanItem{relPath: rel, kind: kind, category: planCategoryCorrupt, size: meta.size, meta: meta})
 	p.summary.CorruptEntries++
 }
 
 func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel string, meta fileMeta, legacy bool, key string) *Error {
 	if meta.symlink() {
-		p.addCorruptNonRegular(rel, planKindSymlink, meta.size)
+		p.addCorruptNonRegular(rel, planKindSymlink, meta)
 		return nil
 	}
 	if !meta.regular() {
@@ -767,11 +793,11 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 				return eerr
 			}
 			if empty {
-				p.addCorruptNonRegular(rel, planKindDir, meta.size)
+				p.addCorruptNonRegular(rel, planKindDir, meta)
 			}
 			return nil
 		}
-		p.addCorruptNonRegular(rel, planKindOther, meta.size)
+		p.addCorruptNonRegular(rel, planKindOther, meta)
 		return nil
 	}
 	if !isStrictEntryMeta(meta) {
@@ -779,7 +805,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 		return nil
 	}
 	if meta.size > cacheentry.MaxEntryRecordBytes {
-		item, perr := p.planRegularFile(parentFD, parentLabel, name, rel, meta)
+		item, perr := p.planRegularFile(parentFD, parentLabel, name, rel, planCategoryCorrupt, meta)
 		if perr != nil {
 			return perr
 		}
@@ -817,7 +843,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 			return p.incomplete("read_limit", nil)
 		}
 		if errors.Is(rerr, errReadTooLarge) {
-			item, perr := p.planRegularFile(parentFD, parentLabel, name, rel, meta)
+			item, perr := p.planRegularFile(parentFD, parentLabel, name, rel, planCategoryCorrupt, meta)
 			if perr != nil {
 				return perr
 			}
@@ -832,7 +858,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 		return newError(codeIOError, opPrune, "close_entry", cerr)
 	}
 	if int64(len(data)) != meta.size {
-		item, perr := p.planRegularFile(parentFD, parentLabel, name, rel, meta)
+		item, perr := p.planRegularFile(parentFD, parentLabel, name, rel, planCategoryCorrupt, meta)
 		if perr != nil {
 			return perr
 		}
@@ -845,7 +871,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 	if legacy {
 		le, perr := cacheentry.ParseLegacyEntry(data)
 		if perr != nil {
-			p.addCorruptRegular(rel, meta.size, recordDigest)
+			p.addCorruptRegular(rel, meta, recordDigest)
 			return nil
 		}
 		state, blobSize, lerr := lookupCanonicalBlob(p.fs, p.rootFD, le.Digest, opPrune)
@@ -853,7 +879,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 			return lerr
 		}
 		if state != blobSafe || blobSize != le.Size {
-			p.addCorruptRegular(rel, meta.size, recordDigest)
+			p.addCorruptRegular(rel, meta, recordDigest)
 			return nil
 		}
 		p.validReferenced[le.Digest] = true
@@ -862,7 +888,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 	}
 	e, perr := cacheentry.ParseNewEntry(data, cacheentry.KindAURRPC, key)
 	if perr != nil {
-		p.addCorruptRegular(rel, meta.size, recordDigest)
+		p.addCorruptRegular(rel, meta, recordDigest)
 		return nil
 	}
 	state, blobSize, lerr := lookupCanonicalBlob(p.fs, p.rootFD, e.Digest, opPrune)
@@ -870,7 +896,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 		return lerr
 	}
 	if state != blobSafe || blobSize != e.Size {
-		p.addCorruptRegular(rel, meta.size, recordDigest)
+		p.addCorruptRegular(rel, meta, recordDigest)
 		return nil
 	}
 	ok, serr := p.snapshotValid(e.Digest, e.Size)
@@ -878,7 +904,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 		return serr
 	}
 	if !ok {
-		p.addCorruptRegular(rel, meta.size, recordDigest)
+		p.addCorruptRegular(rel, meta, recordDigest)
 		return nil
 	}
 	p.validReferenced[e.Digest] = true
@@ -892,6 +918,7 @@ func (p *prunePlanner) handleEntryCandidate(parentFD int, parentLabel, name, rel
 		createdAt:    e.CreatedAt,
 		fetchedAt:    e.FetchedAt,
 		lastUsedAt:   e.LastUsedAt,
+		meta:         meta,
 	})
 	return nil
 }
@@ -958,10 +985,12 @@ func (p *prunePlanner) planOrphans() {
 			continue
 		}
 		p.orphanItems = append(p.orphanItems, prunePlanItem{
-			relPath: cand.rel,
-			kind:    planKindFile,
-			size:    cand.size,
-			digest:  cand.digest,
+			relPath:  cand.rel,
+			kind:     planKindFile,
+			category: planCategoryOrphan,
+			size:     cand.size,
+			digest:   cand.digest,
+			meta:     cand.meta,
 		})
 		p.summary.OrphanBlobs++
 		p.summary.OrphanBlobBytes += cand.size
@@ -1005,10 +1034,12 @@ func (p *prunePlanner) planLRU() *Error {
 			}
 			evicted[e.rel] = true
 			p.evictEntryItems = append(p.evictEntryItems, prunePlanItem{
-				relPath: e.rel,
-				kind:    planKindFile,
-				size:    e.recordBytes,
-				digest:  e.recordDigest,
+				relPath:  e.rel,
+				kind:     planKindFile,
+				category: planCategoryEvictEntry,
+				size:     e.recordBytes,
+				digest:   e.recordDigest,
+				meta:     e.meta,
 			})
 			p.summary.EvictedAUREntries++
 			p.summary.EvictedAUREntryBytes += e.recordBytes
@@ -1024,10 +1055,12 @@ func (p *prunePlanner) planLRU() *Error {
 						}
 					} else {
 						p.evictBlobItems = append(p.evictBlobItems, prunePlanItem{
-							relPath: canonicalBlobRel(e.digest),
-							kind:    planKindFile,
-							size:    uniqueBlob[e.digest],
-							digest:  e.digest,
+							relPath:  canonicalBlobRel(e.digest),
+							kind:     planKindFile,
+							category: planCategoryEvictBlob,
+							size:     uniqueBlob[e.digest],
+							digest:   e.digest,
+							meta:     p.blobMeta[e.digest],
 						})
 						p.summary.EvictedAURBlobBytes += uniqueBlob[e.digest]
 					}
@@ -1087,6 +1120,7 @@ func buildPrunePlan(ctx context.Context, rootFD int, stateRefs map[string]bool, 
 		legacyReferenced: make(map[string]bool),
 		snapshotCache:    make(map[string]snapshotCheckResult),
 		protectedCounted: make(map[string]bool),
+		blobMeta:         make(map[string]fileMeta),
 	}
 	if err := validateFixedCacheLayout(p.fs, rootFD, opPrune); err != nil {
 		return planRegularResult{}, err
@@ -1140,7 +1174,14 @@ func mapStateSnapshotError(err error, lim resolvedLimits) *Error {
 		switch ce.Reason {
 		case "scan_limit", "read_limit", "depth_limit":
 			if ce.Code == codeStateCorrupt {
-				return pruneIncompleteError(0, lim, ce.Reason, err)
+				out := pruneIncompleteError(ce.ScannedEntries, lim, ce.Reason, err)
+				if ce.ScanLimit > 0 {
+					out.ScanLimit = ce.ScanLimit
+				}
+				if ce.ReadLimit > 0 {
+					out.ReadLimit = ce.ReadLimit
+				}
+				return out
 			}
 		}
 		switch ce.Code {
@@ -1209,6 +1250,16 @@ func PreviewPrune(ctx context.Context, cacheRoot, stateRoot string, now time.Tim
 // Prune (real confirmed execution)
 // ---------------------------------------------------------------------------
 
+func samePlanTarget(a, b prunePlanItem) bool {
+	if a.kind != b.kind || a.category != b.category || a.size != b.size || a.digest != b.digest {
+		return false
+	}
+	return a.meta.typ == b.meta.typ && a.meta.perm == b.meta.perm &&
+		a.meta.size == b.meta.size && a.meta.uid == b.meta.uid &&
+		a.meta.nlink == b.meta.nlink && a.meta.dev == b.meta.dev &&
+		a.meta.ino == b.meta.ino
+}
+
 func planMatches(confirmed, actual []prunePlanItem) bool {
 	byPath := make(map[string]prunePlanItem, len(confirmed))
 	for _, it := range confirmed {
@@ -1227,17 +1278,248 @@ func planMatches(confirmed, actual []prunePlanItem) bool {
 		if !ok {
 			return false
 		}
-		if c.kind != it.kind || c.size != it.size || c.digest != it.digest {
+		if !samePlanTarget(c, it) {
 			return false
 		}
 	}
 	return true
 }
 
-func removePlanItem(fs *fsRunner, rootFD int, it prunePlanItem, ctx context.Context) (bool, *Error) {
+func planItemIsBlob(it prunePlanItem) bool {
+	return it.category == planCategoryOrphan || it.category == planCategoryEvictBlob
+}
+
+func planItemAllowed(it prunePlanItem, parts []string) bool {
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	switch it.category {
+	case planCategoryTemp:
+		if len(parts) < 2 || parts[0] != "tmp" {
+			return false
+		}
+		for _, part := range parts[1:] {
+			if !isTempName(part) {
+				return false
+			}
+		}
+		return true
+	case planCategoryQuarantine:
+		if len(parts) < 2 || parts[0] != "quarantine" || !isQuarantineName(parts[1]) {
+			return false
+		}
+		for _, part := range parts[2:] {
+			if part == "db.lck" {
+				return false
+			}
+		}
+		return true
+	case planCategoryCorrupt:
+		if len(parts) == 2 && parts[0] == "entries" {
+			return strings.HasSuffix(parts[1], ".json")
+		}
+		if len(parts) == 3 && parts[0] == "entries" && parts[1] == "aur-rpc" {
+			_, ok := isRecognizedNewEntryName(parts[2])
+			return ok
+		}
+		return false
+	case planCategoryOrphan, planCategoryEvictBlob:
+		if len(parts) != 4 || parts[0] != "blobs" || parts[1] != "sha256" {
+			return false
+		}
+		if !validLowerHexString(parts[2], 2) || !validLowerHexString(parts[3], 62) {
+			return false
+		}
+		return it.kind == planKindFile && it.digest == parts[2]+parts[3]
+	case planCategoryEvictEntry:
+		if len(parts) != 3 || parts[0] != "entries" || parts[1] != "aur-rpc" {
+			return false
+		}
+		_, ok := isRecognizedNewEntryName(parts[2])
+		return ok
+	default:
+		return false
+	}
+}
+
+const (
+	leafValid = iota
+	leafVanished
+	leafChanged
+)
+
+func sameLeafMeta(a, b fileMeta) bool {
+	return a.typ == b.typ && a.perm == b.perm && a.size == b.size &&
+		a.uid == b.uid && a.nlink == b.nlink && a.dev == b.dev && a.ino == b.ino
+}
+
+// revalidatePlanLeaf verifies the current leaf fd-relative without following
+// symlinks against the planned identity before any unlink.
+func revalidatePlanLeaf(fs *fsRunner, parentFD int, parentLabel, base string, it prunePlanItem, meta fileMeta, ctx context.Context) (int, *Error) {
+	switch it.kind {
+	case planKindFile:
+		if planItemIsBlob(it) {
+			if !meta.regular() {
+				return leafChanged, nil
+			}
+			if !isStrictBlobMeta(meta) {
+				return leafChanged, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
+			}
+			if meta.size != it.size {
+				return leafChanged, nil
+			}
+			fd, err := fs.openAt(parentFD, parentLabel, base, fileROFlags, 0)
+			if err != nil {
+				if errors.Is(err, syscall.ENOENT) {
+					return leafVanished, nil
+				}
+				if isUnsafeDirError(err) {
+					return leafChanged, nil
+				}
+				return leafValid, newError(codeIOError, opPrune, "delete_verify", err)
+			}
+			fm, ferr := fs.fstatFD(fd)
+			if ferr != nil {
+				fs.closeIgnore(fd, parentLabel, base)
+				return leafValid, newError(codeIOError, opPrune, "delete_verify", ferr)
+			}
+			cerr := fs.close(fd, parentLabel, base)
+			if !fm.regular() {
+				return leafChanged, nil
+			}
+			if !isStrictBlobMeta(fm) {
+				return leafChanged, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
+			}
+			if cerr != nil {
+				return leafValid, newError(codeIOError, opPrune, "delete_verify", cerr)
+			}
+			if fm.size != it.size {
+				return leafChanged, nil
+			}
+			return leafValid, nil
+		}
+		if !meta.regular() {
+			return leafChanged, nil
+		}
+		if !sameLeafMeta(meta, it.meta) {
+			return leafChanged, nil
+		}
+		fd, err := fs.openAt(parentFD, parentLabel, base, fileROFlags, 0)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				return leafVanished, nil
+			}
+			if isUnsafeDirError(err) {
+				return leafChanged, nil
+			}
+			return leafValid, newError(codeIOError, opPrune, "delete_verify", err)
+		}
+		fm, ferr := fs.fstatFD(fd)
+		if ferr != nil {
+			fs.closeIgnore(fd, parentLabel, base)
+			return leafValid, newError(codeIOError, opPrune, "delete_verify", ferr)
+		}
+		if !fm.regular() || !sameLeafMeta(fm, it.meta) {
+			fs.closeIgnore(fd, parentLabel, base)
+			return leafChanged, nil
+		}
+		budget := readBudget{max: it.size}
+		digest, _, total, herr := hashFD(fs, fd, it.size, false, &budget, ctx)
+		cerr := fs.close(fd, parentLabel, base)
+		if herr != nil {
+			if ce, ok := herr.(*Error); ok && ce.Code == codeCancelled {
+				return leafValid, ce
+			}
+			if errors.Is(herr, errIncompleteLimit) {
+				return leafChanged, nil
+			}
+			return leafValid, newError(codeIOError, opPrune, "delete_verify", herr)
+		}
+		if cerr != nil {
+			return leafValid, newError(codeIOError, opPrune, "delete_verify", cerr)
+		}
+		if total != it.size || digest != it.digest {
+			return leafChanged, nil
+		}
+		return leafValid, nil
+	case planKindSymlink:
+		if !meta.symlink() {
+			return leafChanged, nil
+		}
+		if !sameLeafMeta(meta, it.meta) {
+			return leafChanged, nil
+		}
+		return leafValid, nil
+	case planKindDir:
+		if !meta.dir() {
+			return leafChanged, nil
+		}
+		if !isPrivateDirMeta(meta) {
+			return leafChanged, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
+		}
+		if meta.dev != it.meta.dev || meta.ino != it.meta.ino ||
+			meta.perm != it.meta.perm || meta.uid != it.meta.uid {
+			return leafChanged, nil
+		}
+		return leafValid, nil
+	case planKindOther:
+		if meta.regular() || meta.dir() || meta.symlink() {
+			return leafChanged, nil
+		}
+		if !sameLeafMeta(meta, it.meta) {
+			return leafChanged, nil
+		}
+		return leafValid, nil
+	default:
+		return leafValid, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
+	}
+}
+
+func subtractSkippedItem(summary *PruneSummary, it prunePlanItem) {
 	parts := strings.Split(it.relPath, "/")
-	if len(parts) == 0 {
-		return false, newError(codeIOError, opPrune, "delete_path", nil)
+	topLevel := len(parts) == 2
+	switch it.category {
+	case planCategoryTemp:
+		if topLevel {
+			summary.TempFiles--
+		}
+		if it.kind == planKindFile {
+			summary.TempBytes -= it.size
+		}
+	case planCategoryQuarantine:
+		if topLevel {
+			summary.QuarantineEntries--
+		}
+		if it.kind == planKindFile {
+			summary.QuarantineBytes -= it.size
+		}
+	case planCategoryCorrupt:
+		summary.CorruptEntries--
+		if it.kind == planKindFile {
+			summary.CorruptEntryBytes -= it.size
+		}
+	case planCategoryOrphan:
+		summary.OrphanBlobs--
+		summary.OrphanBlobBytes -= it.size
+	case planCategoryEvictEntry:
+		summary.EvictedAUREntries--
+		summary.EvictedAUREntryBytes -= it.size
+	case planCategoryEvictBlob:
+		summary.EvictedAURBlobBytes -= it.size
+	}
+}
+
+// inspectConfirmedUnplanned inspects a confirmed preview item that is absent
+// from the re-plan. It returns leafVanished when genuinely gone, leafValid when
+// the same target still exists unchanged (for example because new state
+// protection removed it from the plan), and leafChanged when the path now
+// holds a different target.
+func inspectConfirmedUnplanned(fs *fsRunner, rootFD int, it prunePlanItem, ctx context.Context) (int, *Error) {
+	parts := strings.Split(it.relPath, "/")
+	if len(parts) < 2 || !planItemAllowed(it, parts) {
+		return leafChanged, nil
 	}
 	cur := rootFD
 	var owned []int
@@ -1248,9 +1530,64 @@ func removePlanItem(fs *fsRunner, rootFD int, it prunePlanItem, ctx context.Cont
 	}
 	defer closeAll()
 	parentLabel := "."
-	for _, comp := range parts[:len(parts)-1] {
-		if comp == "" || comp == "." || comp == ".." {
-			return false, newError(codeEnvironmentPermission, opPrune, "delete_path", nil)
+	for i, comp := range parts[:len(parts)-1] {
+		fd, err := fs.openAt(cur, parentLabel, comp, dirOpenFlags, 0)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				return leafVanished, nil
+			}
+			if isUnsafeDirError(err) {
+				return leafValid, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", err)
+			}
+			return leafValid, newError(codeIOError, opPrune, "inspect_path", err)
+		}
+		m, ferr := fs.fstatFD(fd)
+		if ferr != nil {
+			fs.closeIgnore(fd, parentLabel, comp)
+			return leafValid, newError(codeIOError, opPrune, "inspect_path", ferr)
+		}
+		if !isPrivateDirMeta(m) {
+			fs.closeIgnore(fd, parentLabel, comp)
+			return leafValid, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
+		}
+		owned = append(owned, fd)
+		cur = fd
+		parentLabel = strings.Join(parts[:i+1], "/")
+	}
+	meta, exists, lerr := fs.lstatAt(cur, parentLabel, parts[len(parts)-1])
+	if lerr != nil {
+		if isUnsafeDirError(lerr) {
+			return leafValid, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", lerr)
+		}
+		return leafValid, newError(codeIOError, opPrune, "inspect_path", lerr)
+	}
+	if !exists {
+		return leafVanished, nil
+	}
+	return revalidatePlanLeaf(fs, cur, parentLabel, parts[len(parts)-1], it, meta, ctx)
+}
+
+// removePlanItem revalidates a planned target fd-relatively immediately before
+// unlink and skips it if it vanished (ENOENT). Any changed/unconfirmed target
+// aborts with plan_changed and any unsafe layout aborts with
+// environment.permission without further deletion.
+func removePlanItem(fs *fsRunner, rootFD int, it prunePlanItem, ctx context.Context) (bool, *Error) {
+	parts := strings.Split(it.relPath, "/")
+	if len(parts) < 2 || !planItemAllowed(it, parts) {
+		return false, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
+	}
+	cur := rootFD
+	var owned []int
+	closeAll := func() {
+		for i := len(owned) - 1; i >= 0; i-- {
+			fs.closeIgnore(owned[i], ".", ".")
+		}
+	}
+	defer closeAll()
+	parentLabel := "."
+	for i, comp := range parts[:len(parts)-1] {
+		if cerr := wrapContextErr(ctx, opPrune); cerr != nil {
+			return false, cerr
 		}
 		fd, err := fs.openAt(cur, parentLabel, comp, dirOpenFlags, 0)
 		if err != nil {
@@ -1258,7 +1595,7 @@ func removePlanItem(fs *fsRunner, rootFD int, it prunePlanItem, ctx context.Cont
 				return false, nil
 			}
 			if isUnsafeDirError(err) {
-				return false, newError(codeEnvironmentPermission, opPrune, "delete_path", err)
+				return false, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", err)
 			}
 			return false, newError(codeIOError, opPrune, "delete_path", err)
 		}
@@ -1269,18 +1606,35 @@ func removePlanItem(fs *fsRunner, rootFD int, it prunePlanItem, ctx context.Cont
 		}
 		if !isPrivateDirMeta(m) {
 			fs.closeIgnore(fd, parentLabel, comp)
-			return false, newError(codeEnvironmentPermission, opPrune, "delete_path", nil)
+			return false, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", nil)
 		}
 		owned = append(owned, fd)
 		cur = fd
-		parentLabel = comp
+		parentLabel = strings.Join(parts[:i+1], "/")
 	}
 	base := parts[len(parts)-1]
-	if base == "" || base == "." || base == ".." {
-		return false, newError(codeEnvironmentPermission, opPrune, "delete_path", nil)
-	}
 	if cerr := wrapContextErr(ctx, opPrune); cerr != nil {
 		return false, cerr
+	}
+	meta, exists, lerr := fs.lstatAt(cur, parentLabel, base)
+	if lerr != nil {
+		if isUnsafeDirError(lerr) {
+			return false, newError(codeEnvironmentPermission, opPrune, "unsafe_layout", lerr)
+		}
+		return false, newError(codeIOError, opPrune, "delete_path", lerr)
+	}
+	if !exists {
+		return false, nil
+	}
+	state, verr := revalidatePlanLeaf(fs, cur, parentLabel, base, it, meta, ctx)
+	if verr != nil {
+		return false, verr
+	}
+	if state == leafVanished {
+		return false, nil
+	}
+	if state == leafChanged {
+		return false, &Error{Code: codeCancelled, Operation: opPrune, Reason: "plan_changed"}
 	}
 	flags := 0
 	if it.kind == planKindDir {
@@ -1390,16 +1744,36 @@ func Prune(ctx context.Context, cacheRoot, stateRoot string, now time.Time, limi
 	if !planMatches(confirmed.plan, plan.items) {
 		return PruneReport{}, release(&Error{Code: codeCancelled, Operation: opPrune, Reason: "plan_changed"})
 	}
+	replanned := make(map[string]bool, len(plan.items))
+	for _, it := range plan.items {
+		replanned[it.relPath] = true
+	}
+	for _, confirmedItem := range confirmed.plan {
+		if replanned[confirmedItem.relPath] {
+			continue
+		}
+		state, cerr := inspectConfirmedUnplanned(lim.fs, rootFD, confirmedItem, ctx)
+		if cerr != nil {
+			return PruneReport{}, release(cerr)
+		}
+		if state == leafChanged {
+			return PruneReport{}, release(&Error{Code: codeCancelled, Operation: opPrune, Reason: "plan_changed"})
+		}
+	}
 	if cerr := wrapContextErr(ctx, opPrune); cerr != nil {
 		return PruneReport{}, release(cerr)
 	}
+	actual := plan.summary
 	for _, it := range plan.items {
 		if cerr := wrapContextErr(ctx, opPrune); cerr != nil {
 			return PruneReport{}, release(cerr)
 		}
-		_, derr := removePlanItem(lim.fs, rootFD, it, ctx)
+		removed, derr := removePlanItem(lim.fs, rootFD, it, ctx)
 		if derr != nil {
 			return PruneReport{}, release(derr)
+		}
+		if !removed {
+			subtractSkippedItem(&actual, it)
 		}
 	}
 	if cerr := wrapContextErr(ctx, opPrune); cerr != nil {
@@ -1408,5 +1782,5 @@ func Prune(ctx context.Context, cacheRoot, stateRoot string, now time.Time, limi
 	if rerr := release(nil); rerr != nil {
 		return PruneReport{}, rerr
 	}
-	return PruneReport{DryRun: false, Exists: true, Summary: plan.summary}, nil
+	return PruneReport{DryRun: false, Exists: true, Summary: actual}, nil
 }
