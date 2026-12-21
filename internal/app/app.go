@@ -85,6 +85,7 @@ type Deps struct {
 	ReadDir func(string) ([]os.DirEntry, error)
 
 	Runner        pacman.Runner
+	OrphanRunner  pacman.Runner
 	AURClient     aurmeta.Client
 	Elevation     ElevationRunner
 	KeyringRunner keyring.Runner
@@ -98,6 +99,9 @@ type Deps struct {
 
 	PacmanConfig     *pacmanconf.Config
 	LoadPacmanConfig func() (*pacmanconf.Config, error)
+	// LoadOrphanConfig is the strict host pacman configuration seam for orphan
+	// removal. Nil defaults to pacmanconf.LoadStrict("/etc/pacman.conf").
+	LoadOrphanConfig func() (*pacmanconf.Config, error)
 
 	SyncDatabases    map[string]officialsearch.SyncDBMetadata
 	SystemConfigPath string
@@ -178,6 +182,7 @@ func RunMain(ctx context.Context, argv []string) int {
 		Euid:             os.Geteuid,
 		Now:              time.Now,
 		Runner:           pacman.ExecRunner{},
+		OrphanRunner:     pacman.LimitedExecRunner{},
 		AURClient:        aur.New(aur.DefaultBaseURL),
 		Elevation:        elev,
 		KeyringRunner:    keyring.ExecRunner{},
@@ -213,11 +218,12 @@ type outcome struct {
 }
 
 type invocation struct {
-	app  *App
-	opts cliargs.Options
-	eff  *config.Effective
-	p    paths.Paths
-	log  *logSession
+	app            *App
+	opts           cliargs.Options
+	eff            *config.Effective
+	p              paths.Paths
+	log            *logSession
+	operandIndexes []int
 }
 
 func (inv *invocation) effectiveOffline() bool {
@@ -271,6 +277,16 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	// writes structured logs.
 	if strings.HasPrefix(res.Command, "logs.") {
 		return a.runLogs(ctx, res.Command, opts, res.Operands)
+	}
+
+	// Orphan-mode euid-0 refusal is step 6 and must be environment-free: no
+	// LookupEnv, path resolution/stat, config load, runner, prompt, or stdin.
+	if res.Command == "remove" && opts.Orphans && a.deps.Euid() == 0 {
+		return a.emitNoEnv(res.Command, opts, nil, outcome{fail: newFailure(
+			errs.CodePolicyRootExecutionDenied,
+			"refusing to run orphan cleanup as root",
+			"run pscku as an unprivileged user; orphan cleanup is always refused as root",
+			map[string]any{"command": "remove"}, -1)})
 	}
 
 	// Side-effect-free euid-0 gate before config loading for
@@ -328,7 +344,7 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	}
 
 	p, _ := paths.Resolve(a.deps.LookupEnv)
-	inv := &invocation{app: a, opts: opts, eff: eff, p: p}
+	inv := &invocation{app: a, opts: opts, eff: eff, p: p, operandIndexes: append([]int(nil), res.OperandIndexes...)}
 
 	var out outcome
 	switch res.Command {

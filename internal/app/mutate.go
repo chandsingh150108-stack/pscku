@@ -12,10 +12,12 @@ import (
 	"runtime"
 	"strings"
 
+	"pscku/internal/cliargs"
 	"pscku/internal/elevation"
 	"pscku/internal/errs"
 	"pscku/internal/jsonout"
 	"pscku/internal/officialsearch"
+	"pscku/internal/orphan"
 	"pscku/internal/pacmanconf"
 	"pscku/internal/plannerbridge"
 )
@@ -78,9 +80,10 @@ func canonicalDiagnostics(in []plannerbridge.Diagnostic) []errs.Diagnostic {
 }
 
 type planResult struct {
-	plan    *plannerbridge.Plan
-	fresh   []dataFreshness
-	failure *appFailure
+	plan      *plannerbridge.Plan
+	fresh     []dataFreshness
+	selection *orphan.Selection
+	failure   *appFailure
 }
 
 type packageChange struct {
@@ -112,6 +115,7 @@ type dryRunData struct {
 	Changes              dryRunChanges   `json:"changes"`
 	ManualEffectFlags    []string        `json:"manual_effect_flags"`
 	Freshness            []dataFreshness `json:"freshness"`
+	Orphans              *orphan.Output  `json:"orphans,omitempty"`
 }
 
 type completedPackage struct {
@@ -139,6 +143,7 @@ type completedData struct {
 	Completed         bool             `json:"completed"`
 	Changes           completedChanges `json:"changes"`
 	ManualEffectFlags []string         `json:"manual_effect_flags"`
+	Orphans           *orphan.Output   `json:"orphans,omitempty"`
 }
 
 func manualEffectFlags() []string {
@@ -414,7 +419,14 @@ func hostArchitecture() string {
 	}
 }
 
-func (a *App) buildPlan(ctx context.Context, inv *invocation, req plannerbridge.Request, command string) planResult {
+func (a *App) buildPlan(ctx context.Context, inv *invocation, req plannerbridge.Request, command string, preResolved ...*plannerbridge.ResolvedConfig) planResult {
+	if req.Operation == plannerbridge.OperationRemove && req.Selection != nil {
+		var cfg *plannerbridge.ResolvedConfig
+		if len(preResolved) > 0 {
+			cfg = preResolved[0]
+		}
+		return a.buildOrphanPlan(ctx, inv, req, command, cfg)
+	}
 	root, rootFail := a.resolveReadOnlyRoot(inv.opts)
 	if rootFail != nil {
 		return planResult{failure: rootFail}
@@ -593,6 +605,9 @@ func nonInteractiveMutation(inv *invocation) bool {
 }
 
 func (a *App) cmdPackageMutation(ctx context.Context, inv *invocation, command string, operands []string) outcome {
+	if command == "remove" && inv.opts.Orphans {
+		return a.cmdOrphanRemove(ctx, inv, command, operands)
+	}
 	var op plannerbridge.Operation
 	switch command {
 	case "install":
@@ -677,19 +692,170 @@ func (a *App) cmdPackageMutation(ctx context.Context, inv *invocation, command s
 	return a.executeOfficialMutation(ctx, inv, command, req, finalPlan)
 }
 
+// cmdOrphanRemove implements the deterministic remove --orphans flow after
+// pure parsing and the real pre-config gates. Strict orphan configuration is
+// resolved at step 8 before operand/keep validation, acquisition/planning at
+// step 10, supplied-digest checking at step 11, and dry-run/no-op or
+// preview/confirmation/second-plan revalidation at step 12.
+func (a *App) cmdOrphanRemove(ctx context.Context, inv *invocation, command string, operands []string) outcome {
+	preConfig, fail := a.resolveOrphanConfig()
+	if fail != nil {
+		return outcome{fail: fail}
+	}
+	spec, fail := validateOrphanOperandsAndKeep(inv, operands)
+	if fail != nil {
+		return outcome{fail: fail}
+	}
+	req, perr := plannerbridge.ParseRequest(plannerbridge.OperationRemove, nil, plannerbridge.ParseOptions{
+		DryRun:           inv.opts.DryRun,
+		Offline:          inv.effectiveOffline(),
+		NonInteractive:   nonInteractiveMutation(inv),
+		ConsentConfirmed: inv.opts.Yes,
+		Selection:        &spec,
+	})
+	if perr != nil {
+		return outcome{fail: mapOrphanRequestError(perr)}
+	}
+	first := a.buildPlan(ctx, inv, req, command, &preConfig)
+	if first.failure != nil {
+		return outcome{fail: first.failure}
+	}
+	if first.plan == nil || first.selection == nil {
+		return outcome{fail: newFailure(errs.CodeRuntimeError, "orphan planner returned no plan", "re-run the command", nil, errs.ExitRuntime)}
+	}
+	plan := first.plan
+	if inv.opts.DigestSet && plan.PlanDigest != inv.opts.PlanDigest {
+		return outcome{fail: stalePlanFailure(command, inv.opts.PlanDigest, plan.PlanDigest, "plan_digest_mismatch")}
+	}
+	if inv.opts.DryRun {
+		return outcome{
+			data:     buildOrphanDryRunData(plan, command, first.fresh, first.selection),
+			warnings: orphanOutcomeWarnings(plan, first.selection, first.fresh),
+			human: func(w *jsonout.Writer) error {
+				return w.WriteData(orphanPreviewText(plan, first.selection))
+			},
+		}
+	}
+	if first.selection.NoOp {
+		return outcome{
+			data:     buildOrphanCompletedData(plan, command, first.selection),
+			warnings: orphanOutcomeWarnings(plan, first.selection, first.fresh),
+			human: func(w *jsonout.Writer) error {
+				return w.WriteData(orphanPreviewText(plan, first.selection))
+			},
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return outcome{fail: mapError(err)}
+	}
+	if _, err := io.WriteString(a.writerErr(), orphanPreviewText(plan, first.selection)); err != nil {
+		// Stream write failures do not authorize execution; fall through to the
+		// prompt/confirmation path so no mutation occurs without confirmation.
+		_ = err
+	}
+	if !inv.opts.Yes {
+		ok, err := a.confirmOrphan(ctx, inv.opts, fmt.Sprintf("Apply %s plan %s?", command, plan.PlanDigest))
+		if err != nil {
+			return outcome{fail: mapOrphanConfirmError(ctx, err)}
+		}
+		if !ok {
+			return outcome{fail: newFailure(errs.CodeCancelled, "operation was cancelled", "", nil, errs.ExitPolicy)}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return outcome{fail: mapError(err)}
+	}
+	second := a.buildPlan(ctx, inv, req, command)
+	if second.failure != nil {
+		if second.failure.err.Code == errs.CodeCancelled || ctx.Err() != nil {
+			if second.failure.err.Code == errs.CodeCancelled {
+				return outcome{fail: second.failure}
+			}
+			return outcome{fail: mapError(ctx.Err())}
+		}
+		return outcome{fail: orphanRevalidationFailedFailure(command, plan.PlanDigest, second.failure)}
+	}
+	if second.plan == nil || second.selection == nil {
+		return outcome{fail: orphanRevalidationFailedFailure(command, plan.PlanDigest, nil)}
+	}
+	if second.plan.PlanDigest != plan.PlanDigest {
+		return outcome{fail: stalePlanFailure(command, plan.PlanDigest, second.plan.PlanDigest, "plan_context_drift")}
+	}
+	return a.executeOfficialMutation(ctx, inv, command, req, second.plan, &orphanExecutionState{
+		selection: second.selection,
+		fresh:     second.fresh,
+	})
+}
+
+// confirmOrphan prompts on the interactive TTY with default No while
+// respecting context cancellation before and during the prompt.
+func (a *App) confirmOrphan(ctx context.Context, opts cliargs.Options, prompt string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	env := a.ttyEnv(opts)
+	promptWriter := newOrphanPromptWriter(env.Stderr)
+	env.Stderr = promptWriter
+	type promptResult struct {
+		ok  bool
+		err error
+	}
+	done := make(chan promptResult, 1)
+	go func() {
+		ok, err := env.Confirm(prompt)
+		done <- promptResult{ok: ok, err: err}
+	}()
+	select {
+	case result := <-done:
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		return result.ok, result.err
+	case <-ctx.Done():
+		// Wait for any in-flight prompt write to finish so cancellation never
+		// races with later stderr error emission. A blocked stdin read remains
+		// isolated in the prompt goroutine and performs no further writes.
+		select {
+		case <-promptWriter.written:
+		case <-done:
+		}
+		return false, ctx.Err()
+	}
+}
+
+func mapOrphanConfirmError(ctx context.Context, err error) *appFailure {
+	if ctx != nil && ctx.Err() != nil {
+		return mapError(ctx.Err())
+	}
+	fail := mapError(err)
+	if fail == nil {
+		return newFailure(errs.CodeCancelled, "operation was cancelled", "", nil, errs.ExitPolicy)
+	}
+	return fail
+}
+
 // executeOfficialMutation performs the actual helper boundary for a validated
 // real package mutation. It runs only after all gates, confirmation,
 // revalidation, digest checks, request validation, and the elevation gate.
-func (a *App) executeOfficialMutation(ctx context.Context, inv *invocation, command string, req plannerbridge.Request, finalPlan *plannerbridge.Plan) outcome {
+func (a *App) executeOfficialMutation(ctx context.Context, inv *invocation, command string, req plannerbridge.Request, finalPlan *plannerbridge.Plan, orphanFinal ...*orphanExecutionState) outcome {
 	var action elevation.Action
 	var elevOperands []string
+	orphanRequest := req.Operation == plannerbridge.OperationRemove && req.Selection != nil
+	var orphanState *orphanExecutionState
+	if len(orphanFinal) > 0 {
+		orphanState = orphanFinal[0]
+	}
 	switch req.Operation {
 	case plannerbridge.OperationInstall:
 		action = elevation.ActionInstall
 		elevOperands = targetRawList(req)
 	case plannerbridge.OperationRemove:
 		action = elevation.ActionRemove
-		elevOperands = targetRawList(req)
+		if orphanRequest {
+			elevOperands = orphanRemoveTargets(finalPlan)
+		} else {
+			elevOperands = targetRawList(req)
+		}
 	case plannerbridge.OperationFullUpgrade:
 		action = elevation.ActionFullUpgrade
 	}
@@ -707,6 +873,9 @@ func (a *App) executeOfficialMutation(ctx context.Context, inv *invocation, comm
 	// Start records are written before capturing the operation start clock so
 	// their write time is excluded from duration_ms. Logging is non-fatal.
 	targetCount := planTargetCount(finalPlan)
+	if orphanRequest {
+		targetCount = len(elevOperands)
+	}
 	sess := inv.logSession()
 	sess.commandStart(command, targetCount)
 	sess.transactionStart(command, targetCount)
@@ -732,6 +901,12 @@ func (a *App) executeOfficialMutation(ctx context.Context, inv *invocation, comm
 
 	if fail != nil {
 		return outcome{fail: fail}
+	}
+	if orphanState != nil {
+		return outcome{
+			data:     buildOrphanCompletedData(finalPlan, command, orphanState.selection),
+			warnings: orphanOutcomeWarnings(finalPlan, orphanState.selection, orphanState.fresh),
+		}
 	}
 	return outcome{
 		data:     buildCompletedData(finalPlan, command),
