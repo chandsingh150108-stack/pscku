@@ -39,6 +39,8 @@ import (
 	"pscku/internal/jsonout"
 	"pscku/internal/keyring"
 	"pscku/internal/locks"
+	"pscku/internal/logging"
+	"pscku/internal/logmanage"
 	"pscku/internal/officialsearch"
 	"pscku/internal/opsjournal"
 	"pscku/internal/pacman"
@@ -114,6 +116,18 @@ type Deps struct {
 	// filesystem fault injection. The zero value resolves to the fixed
 	// contract defaults; it is never populated from config or CLI input.
 	CacheLimits cachemanage.Limits
+
+	// NewLogger optionally constructs the per-invocation logger. Nil uses
+	// logging.New. It is called lazily at most once per App.Run after
+	// eligibility.
+	NewLogger func(logging.Config) (*logging.Logger, error)
+	// AppVersion optionally overrides buildinfo.VersionString for log records.
+	AppVersion string
+	// InvocationID is passed verbatim in logging.Config; empty lets
+	// logging.New generate one fresh 128-bit hex ID per logger/session.
+	InvocationID string
+	// LogLimits is the optional logmanage limit/fault seam.
+	LogLimits logmanage.Limits
 }
 
 // App is the testable pscku CLI application.
@@ -194,6 +208,7 @@ type outcome struct {
 	data     any
 	warnings []jsonout.Warning
 	human    func(*jsonout.Writer) error
+	verbose  func(*jsonout.Writer) error
 	fail     *appFailure
 }
 
@@ -202,6 +217,7 @@ type invocation struct {
 	opts cliargs.Options
 	eff  *config.Effective
 	p    paths.Paths
+	log  *logSession
 }
 
 func (inv *invocation) effectiveOffline() bool {
@@ -228,7 +244,11 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 			opts = res.Options
 			command = res.Command
 		}
-		return a.emit(command, opts, nil, outcome{fail: mapCLIError(parseErr)})
+		failOut := outcome{fail: mapCLIError(parseErr)}
+		if logsParseInvocation(res, argv) {
+			return a.emitNoEnv(command, opts, nil, failOut)
+		}
+		return a.emit(command, opts, nil, failOut)
 	}
 	opts := res.Options
 	switch res.Outcome {
@@ -244,6 +264,13 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	}
 	if res.Command == "" {
 		return a.emit("", opts, nil, outcome{fail: newFailure(errs.CodeUsageNoCommand, "no command was specified", "run 'pscku --help' for usage", nil, -1)})
+	}
+
+	// logs.* is a dedicated unprivileged branch before config loading and the
+	// generic paths resolution used by other commands. It never loads config or
+	// writes structured logs.
+	if strings.HasPrefix(res.Command, "logs.") {
+		return a.runLogs(ctx, res.Command, opts, res.Operands)
 	}
 
 	// Side-effect-free euid-0 gate before config loading for
@@ -461,6 +488,10 @@ func (a *App) loadConfig(opts cliargs.Options) (*config.Effective, error) {
 }
 
 func (a *App) buildWriterOptions(opts cliargs.Options, eff *config.Effective) jsonout.Options {
+	return a.buildWriterOptionsWithEnv(opts, eff, true)
+}
+
+func (a *App) buildWriterOptionsWithEnv(opts cliargs.Options, eff *config.Effective, readEnv bool) jsonout.Options {
 	colorMode := config.ColorAuto
 	verbosity := config.VerbosityNormal
 	if eff != nil {
@@ -478,12 +509,17 @@ func (a *App) buildWriterOptions(opts cliargs.Options, eff *config.Effective) js
 		verbosity = config.VerbosityVerbose
 	}
 	noColorEnv := false
-	if v, ok := a.deps.LookupEnv("NO_COLOR"); ok && v != "" {
-		noColorEnv = true
-	}
 	termDumb := false
-	if v, ok := a.deps.LookupEnv("TERM"); ok && v == "dumb" {
-		termDumb = true
+	// Only consult presentation environment values when color auto is actually
+	// observable on an interactive stderr. This keeps pre-path refusals free of
+	// environment lookups while preserving precedence behavior.
+	if readEnv && colorMode == config.ColorAuto && !opts.JSON && !opts.NoColor && a.deps.TTY.Stderr {
+		if v, ok := a.deps.LookupEnv("NO_COLOR"); ok && v != "" {
+			noColorEnv = true
+		}
+		if v, ok := a.deps.LookupEnv("TERM"); ok && v == "dumb" {
+			termDumb = true
+		}
 	}
 	var color jsonout.ColorMode
 	switch colorMode {
@@ -494,11 +530,16 @@ func (a *App) buildWriterOptions(opts cliargs.Options, eff *config.Effective) js
 	default:
 		color = jsonout.ColorAuto
 	}
+	noColor := opts.JSON || opts.NoColor || colorMode == config.ColorNever
+	if !readEnv {
+		noColor = true
+		color = jsonout.ColorNever
+	}
 	return jsonout.Options{
 		JSON:        opts.JSON,
 		Quiet:       verbosity == config.VerbosityQuiet,
 		Verbose:     verbosity == config.VerbosityVerbose,
-		NoColor:     opts.JSON || opts.NoColor || colorMode == config.ColorNever,
+		NoColor:     noColor,
 		Color:       color,
 		StdoutIsTTY: a.deps.TTY.Stdout,
 		StderrIsTTY: a.deps.TTY.Stderr,
@@ -508,7 +549,15 @@ func (a *App) buildWriterOptions(opts cliargs.Options, eff *config.Effective) js
 }
 
 func (a *App) emit(command string, opts cliargs.Options, eff *config.Effective, out outcome) int {
-	w := jsonout.New(a.writerOut(), a.writerErr(), a.buildWriterOptions(opts, eff))
+	return a.emitWithEnv(command, opts, eff, out, true)
+}
+
+func (a *App) emitNoEnv(command string, opts cliargs.Options, eff *config.Effective, out outcome) int {
+	return a.emitWithEnv(command, opts, eff, out, false)
+}
+
+func (a *App) emitWithEnv(command string, opts cliargs.Options, eff *config.Effective, out outcome, readEnv bool) int {
+	w := jsonout.New(a.writerOut(), a.writerErr(), a.buildWriterOptionsWithEnv(opts, eff, readEnv))
 	if out.fail != nil {
 		exit := out.fail.exit
 		if exit == 0 {
@@ -516,6 +565,9 @@ func (a *App) emit(command string, opts cliargs.Options, eff *config.Effective, 
 		}
 		_ = w.EmitError(command, out.fail.err, out.warnings...)
 		return exit
+	}
+	if out.verbose != nil {
+		_ = out.verbose(w)
 	}
 	if out.human != nil && !w.JSONMode() {
 		_ = out.human(w)
@@ -1258,6 +1310,9 @@ func mapError(err error) *appFailure {
 			},
 			exit: errs.ExitCode(errsErr),
 		}
+	}
+	if fail := mapLogsError(err); fail != nil {
+		return fail
 	}
 	if fail := mapCacheLibraryError(err); fail != nil {
 		return fail
