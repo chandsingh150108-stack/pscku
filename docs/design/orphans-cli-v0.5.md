@@ -139,8 +139,12 @@ pscku remove -h
 - `--keep` value parsing and bounds:
   - A separate-form value beginning with `-` follows parser
     `usage.missing_argument` (existing missing-value behavior).
-  - A value that is empty or contains control characters is
-    `usage.invalid_argument` (`2`), following existing option-value behavior.
+  - A value that is empty or control-containing is `usage.invalid_argument`
+    (`2`): empty and NUL/ASCII C0/DEL controls are rejected by parser
+    option-value validation, while Unicode control/format characters (Unicode
+    categories Cc/Cf, including C1/bidi format controls) and invalid UTF-8 are
+    rejected at validation step 9. Malformed names remain `usage.invalid_target`
+    with details `{"option":"--keep","value_index":<1-based keep occurrence>}`.
   - Any other malformed package name is `usage.invalid_target` (`2`) with
     details `{"option":"--keep","value_index":<1-based keep occurrence>}`. The
     package-name grammar is the baseline 1–255 byte grammar
@@ -200,12 +204,12 @@ executed invocation.
 | --- | --- | --- |
 | 1 | Pure argv/value syntax, unknown commands/options, missing values, boolean `=value`, help/version short-circuit. | `usage.*` (`2`) or help/version exit `0`; no env/path/config access. |
 | 2 | Duplicate/conflict checks. | `usage.conflict` (`2`). |
-| 3 | Existing pre-config source/kind policy exceptions (`--source external|aur`, `--kind pacman-repo`). | `policy.source_unsupported` (`5`) as baseline. |
+| 3 | Existing pre-config source/kind policy exceptions (`--source external|aur`, `--kind pacman-repo`). Valid `--source auto|official` on mutations reach applicability `usage.unsupported_flag` (`2`) at step 4; unknown/invalid `--source` values fail parser `usage.invalid_argument` (`2`) and missing values `usage.missing_argument` (`2`) at step 1. | `policy.source_unsupported` (`5`) as baseline; other `--source` outcomes per its step. |
 | 4 | Applicability, including `--root` + `--orphans` (`usage.unsupported_flag`, `2`, command `"remove"`, option `"--root"`). | `usage.unsupported_flag` (`2`). |
 | 5 | Option dependencies: `--include-foreign`/`--include-optional`/`--keep` without `--orphans` on `remove`. | `usage.missing_argument` (`2`, `missing:"--orphans"`, earliest offending option with its `argument_index`). |
 | 6 | euid-0 gate (Section 7.1). | `policy.root_execution_denied` (`5`, details exactly `{"command":"remove"}`). |
 | 7 | Real (not `--dry-run`) pre-config mutation gates in existing order: CLI `--offline` (`offline.refused`, `3`), non-TTY/`--no-input`/unattended (`policy.unattended_unsupported`, `5`), missing elevation boundary (`elevation.unavailable`, `3`). | Existing codes/exits; no prompt/elevation/logs. |
-| 8 | Config/environment load (strict orphan config) and effective-config real offline refusal. | `config.*` (`3`) / `offline.refused` (`3`). |
+| 8 | Config/environment load (strict orphan config; syntax/validation `config.syntax`, missing/unreadable loader `config.unreadable`) and effective-config real offline refusal. | `config.syntax`/`config.unreadable` (`3`) / `offline.refused` (`3`). |
 | 9 | Operand and keep validation: any operand with `--orphans` -> `usage.invalid_argument` details `{"command":"remove","option":"--orphans","argument_index":<first operand index>}`; keep syntax/value validation, deduplication, and raw caps (Section 2.1). | `usage.invalid_argument` / `usage.invalid_target` (`2`). |
 | 10 | Read-only snapshot acquisition + plan + keep-installed lookup. Missing keep name -> `package.not_found` (`4`) details `{"operation":"remove","targets":[<sorted missing keep names>]}`. | `source.*`/`config.*`/`policy.refused` as Sections 4–6. |
 | 11 | Supplied `--plan-digest` comparison. | `plan.stale` (`5`, reason `plan_digest_mismatch`). |
@@ -229,7 +233,7 @@ elevation and no logging; cancellation during revalidation maps `cancelled`
 | `--orphans` | flag | `remove` only; selects orphan mode | No operands. Any operand is `usage.invalid_argument` (`2`) at step 9. Single-occurrence; repeat is `usage.conflict` (`2`). `ApplicabilityIgnored` on help/version, `Allowed` only on `remove --orphans`, `Unsupported` elsewhere. Protects explicit, keep, hold, and (by default) foreign and optional roots; candidates are dependency-reason packages outside the protected closure. |
 | `--include-foreign` | flag | `remove --orphans` only | Opt-in disabling foreign-root protection: a literal name absent from configured sync DBs is no longer protected solely for being foreign. Requires `--orphans` (`usage.missing_argument` on ordinary `remove`; `usage.unsupported_flag` elsewhere; ignored on help/version). Emits warning `remove.include_foreign` on a successful orphan plan and human opt-in warning when enabled. |
 | `--include-optional` | flag | `remove --orphans` only | Opt-in disabling optional-reference protection: packages matching installed `optdepends` are no longer protected solely for being optional references. Requires `--orphans`. Emits warning `remove.include_optional` on a successful orphan plan and human opt-in warning when enabled. |
-| `--keep <pkg>` | value, repeatable | `remove --orphans` only | Exact installed package name(s) added as protected roots, regardless of installed reason. Separate-form value beginning with `-` is `usage.missing_argument`; empty/control-containing value is `usage.invalid_argument`; malformed name is `usage.invalid_target` (`2`) details `{"option":"--keep","value_index":<1-based keep occurrence>}`; missing/uninstalled name is `package.not_found` (`4`); duplicate values deduplicated after each value validates; raw bounds 1024 raw occurrences, 64 KiB total raw value bytes before dedup, 256 distinct names after dedup (`usage.invalid_argument`, `2`, reasons `too_many_values`/`value_bytes_exceeded`). Requires `--orphans`. Never rewrites pacman `%REASON%` or durable state. |
+| `--keep <pkg>` | value, repeatable | `remove --orphans` only | Exact installed package name(s) added as protected roots, regardless of installed reason. Separate-form value beginning with `-` is `usage.missing_argument`. Empty/control-containing values are `usage.invalid_argument`: empty and NUL/ASCII C0/DEL controls are rejected by parser option-value validation; Unicode Cc/Cf control/format characters and invalid UTF-8 are rejected at validation step 9. Malformed name is `usage.invalid_target` (`2`) details `{"option":"--keep","value_index":<1-based keep occurrence>}`; missing/uninstalled name is `package.not_found` (`4`); duplicate values deduplicated after each value validates; raw bounds 1024 raw occurrences, 64 KiB total raw value bytes before dedup, 256 distinct names after dedup (`usage.invalid_argument`, `2`, reasons `too_many_values`/`value_bytes_exceeded`). Requires `--orphans`. Never rewrites pacman `%REASON%` or durable state. |
 
 ### 3.2 Baseline options in orphan mode
 
@@ -264,10 +268,13 @@ elevation and no logging; cancellation during revalidation maps `cancelled`
   `policy.root_override_denied` (`5`, details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}`) after config
   resolution and before any query.
-- `--source`: unchanged from baseline `remove` mutation rules:
-  `--source external|aur` is the existing pre-config `policy.source_unsupported`
-  (`5`); other `--source` values are `usage.unsupported_flag` (`2`). It never
-  selects an alternate orphan data source.
+- `--source`: unchanged from baseline `remove` mutation rules. On
+  `remove --orphans`, valid `--source external|aur` is the existing pre-config
+  `policy.source_unsupported` (`5`) at step 3; valid `--source auto|official`
+  fails applicability `usage.unsupported_flag` (`2`) at step 4; unknown/invalid
+  enum values fail parser `usage.invalid_argument` (`2`), and a missing value
+  fails parser `usage.missing_argument` (`2`) at step 1. It never selects an
+  alternate orphan data source.
 - `--no-input`, `--quiet`, `--verbose`, `--json`, `--color`, `--no-color`,
   `-h`/`--help`, `--version`: existing semantics. `--no-input` fails real
   mutations with `policy.unattended_unsupported` (`5`) even with `--yes`.
@@ -290,9 +297,10 @@ elevation and no logging; cancellation during revalidation maps `cancelled`
 | `--include-foreign`/`--include-optional` repeated, or repeated non-repeatable option | `usage.conflict` (`2`) |
 | `--keep` repeated with duplicate values | allowed; deduplicated only after each value validates |
 | Separate-form `--keep` value beginning with `-` | `usage.missing_argument` (`2`) (existing missing-value behavior) |
-| Empty or control-containing `--keep` value | `usage.invalid_argument` (`2`) |
+| Empty or control-containing `--keep` value (empty/NUL/ASCII C0/DEL at parser option validation; Unicode Cc/Cf controls or invalid UTF-8 at step 9) | `usage.invalid_argument` (`2`) |
 | Malformed `--keep` package name (leading `-`/`.`, slash, constraint/group/repo chars, bad chars, oversize 1–255 byte grammar) | `usage.invalid_target` (`2`), details `{"option":"--keep","value_index":<1-based keep occurrence>}` |
 | Raw `--keep` bounds exceeded: >1024 raw occurrences or >256 distinct after dedup; >64 KiB total raw value bytes before dedup | `usage.invalid_argument` (`2`), details `{"option":"--keep","reason":"too_many_values"}` or `{"option":"--keep","reason":"value_bytes_exceeded"}` |
+| Valid `--source auto`/`official` on a mutation | `usage.unsupported_flag` (`2`) at step 4; `--source external`/`aur` remains pre-config `policy.source_unsupported` (`5`) at step 3; unknown/invalid enum values are parser `usage.invalid_argument` (`2`) and missing values parser `usage.missing_argument` (`2`) |
 | `--recursive` / `--no-save` | `usage.unknown_flag` (`2`) |
 | Boolean option with `=value` (for example `--orphans=true`; `--keep` has a value so empty `--keep=` is `usage.invalid_argument`) | `usage.invalid_argument` (`2`) |
 | Unknown option (for example `--bogus`) | `usage.unknown_flag` (`2`); never echoes `=value` |
@@ -312,15 +320,20 @@ fixture examples are in
 
 Orphan planning is pure/read-only over a complete frozen snapshot:
 
-- `L`: every installed package from the resolved local pacman DB, including
-  exact name, version, architecture, install reason (`explicit`, `dependency`,
-  or `unknown`), `depends`, `optdepends`, and `provides`. The snapshot MUST be
-  read from local DB metadata; the CLI MUST NOT rely on `pacman -Q` reason
-  output that reports `unknown` for all packages. Literal `Architecture` `None`
-  is rejected.
-- `S`: the set of literal package names present in configured sync DBs
-  (repository order from resolved pacman configuration). Sync DB metadata is
-  read read-only; no refresh is run. Zero configured repositories fail closed
+- `L`: every installed package parsed from the fixed read-only
+  `pacman -Qii --color never` stdout through the single injected runner
+  (strict `ParseQii` after strict host config and read-only fd/no-follow
+  preflight), including exact name, version, architecture, install reason
+  (`Install Reason` mapping: missing/`0` -> `explicit`, `1` -> `dependency`,
+  any other non-empty -> `unknown`), `depends`, `optdepends`, and `provides`.
+  It does not directly parse `<DBPath>/local/<name>-<version>/desc` files and
+  does not use plain `pacman -Q`; literal `Architecture` `None` is rejected.
+- `S`: the set of literal package names parsed from the fixed read-only
+  `pacman -Slq --color never` stdout (strict `ParseNameList`) through the same
+  runner; preflight verifies the configured sync DB files read-only and records
+  their mtimes for advisory freshness, without directly parsing sync metadata.
+  Repository order comes from resolved pacman configuration; no refresh is
+  run. Zero configured repositories fail closed
   (`source.unavailable`, `3`, reason `sync_repository_missing`); configured
   repositories with empty/invalid sync output fail closed
   (`source.unavailable`, `3`, reason `sync_db_unavailable`). Neither may ever
@@ -351,14 +364,25 @@ are exactly `{p in L | p.reason == dependency} - Reach`, sorted bytewise by
 name. Explicit, held, keep, and protected foreign/optional packages and their
 required closure are never candidates.
 
-**Fail-closed snapshot validation.** Missing/unreadable local DB or a configured
-sync DB, unparseable/corrupt installed metadata, unknown `%REASON%` values,
-malformed relation/version/provides/self-edge metadata, self-dependency,
-unsupported dependency/version/provider matching, unresolvable pacman config or
-`HoldPkg`, rollback, or a dependency-preservation invariant violation fail
-closed before any plan is returned (Sections 4.2, 4.5, and 9). Unknown reason is
-never treated as dependency and never silently protected with a successful
-plan. No blocker produces executable nodes or a plan.
+**Fail-closed snapshot validation.** Preflight/config/query/parser failures
+fail closed before any plan is returned (Sections 4.2, 4.5, and 9): missing or
+unsafe local DB paths -> `source.unavailable` reason `local_db_unavailable`;
+missing/malformed/unsafe `ALPM_DB_VERSION` marker -> `local_db_version_invalid`;
+valid unsupported marker/DB version -> `local_db_unavailable`; missing sync
+dir or missing configured repo DB -> `sync_repository_missing`; symlink/
+non-regular/empty sync DB -> `sync_db_unavailable`; preflight `EACCES`/`EPERM`
+-> `environment.permission` reason `orphan_preflight_permission`;
+`-Qii`/`-Slq` nonzero/stderr/runner failure -> `local_db_unavailable`/
+`sync_db_unavailable`; clean-stderr malformed query output -> `policy.refused`
+reason `installed_metadata_invalid`; strict config parse/validation failure ->
+`config.syntax`, missing/unreadable config or loader I/O failure ->
+`config.unreadable` reason `pacman_config_unreadable`. Unparseable/corrupt
+installed metadata, unknown `%REASON%` values, malformed
+relation/version/provides/self-edge metadata, self-dependency, unsupported
+dependency/version/provider matching, or a dependency-preservation invariant
+violation fail closed with `policy.refused` (`5`) before any plan. Unknown
+reason is never treated as dependency and never silently protected with a
+successful plan. No blocker produces executable nodes or a plan.
 
 ### 4.2 Candidate classification and provenance
 
@@ -534,12 +558,14 @@ or logged.
 | `-Slq` nonzero/stderr/runner failure | `source.unavailable` (`3`) | reason `sync_db_unavailable` |
 | Missing fixed binary or missing/nil runner | `environment.missing_tool` (`3`) | bounded reason |
 | Preflight `EACCES`/`EPERM` | `environment.permission` (`3`) | reason `orphan_preflight_permission` |
-| Missing/unsafe preflight path, marker, or sync DB | `source.unavailable` (`3`) | reasons `local_db_unavailable`, `local_db_version_invalid`, `sync_repository_missing`, or `sync_db_unavailable` |
+| Missing/unsafe preflight path, marker, or sync DB | `source.unavailable` (`3`) | missing/unsafe local dir -> `local_db_unavailable`; missing/malformed/unsafe marker -> `local_db_version_invalid`; missing sync dir or missing configured repo DB -> `sync_repository_missing`; symlink/non-regular/empty sync DB -> `sync_db_unavailable`; unsupported valid marker/DB version -> `local_db_unavailable` |
 | Clean-stderr malformed `-Qii` or `-Slq` output | `policy.refused` (`5`) | reason `installed_metadata_invalid` |
 | Zero configured repositories | `source.unavailable` (`3`) | reason `sync_repository_missing` |
 | Configured repos with empty/invalid `-Slq` names | `source.unavailable` (`3`) | reason `sync_db_unavailable` |
 | Unsupported ALPM marker / pacman DB version | `source.unavailable` (`3`) | reason `local_db_unavailable` |
 | Caller context cancellation/deadline | `cancelled` (`5`) | bounded cancel details |
+| Strict config parse/validation failure (`pacmanconf.StrictSyntaxError`/`ErrStrictSyntax`) | `config.syntax` (`3`) | bounded reason (`pacman_config_syntax` or `invalid_holdpkg_pattern`/`unsupported_holdpkg_pattern`) and field; no raw config |
+| Missing/unreadable host pacman config or loader I/O failure (including nil loader/config) | `config.unreadable` (`3`) | reason `pacman_config_unreadable`; no defaults invented |
 
 Configured repositories with empty/invalid sync output MUST fail closed and
 never yield "all foreign"/all-removable success; `--include-foreign` never
@@ -755,7 +781,7 @@ only in bounded data fields, not warning messages.
 
 | Code | When emitted | Fixed message |
 | --- | --- | --- |
-| `metadata.stale` | Any configured sync DB entry is stale (`effectiveOffline` true, unknown age, clock rollback, or age `> 24h`, Section 6.1). Existing warning code reused. | `using existing sync databases; orphan classification may be stale; refresh is never automatic` |
+| `metadata.stale` | Any configured sync DB entry is stale (`effectiveOffline` true, missing/invalid mtime, clock rollback (`now < mtime`), or age `> 24h`, Section 6.1). Existing warning code reused. | `using existing sync databases; orphan classification may be stale; refresh is never automatic` |
 | `remove.include_foreign` | `--include-foreign` is present on a successful orphan plan (dry-run or completed, including no-op). | `--include-foreign allows removal of foreign packages` |
 | `remove.include_optional` | `--include-optional` is present on a successful orphan plan (dry-run or completed, including no-op). | `--include-optional allows removal of optional dependencies` |
 | `remove.hold_excluded` | At least one installed dependency-reason package is protected by a resolved `HoldPkg` match. | `one or more dependency packages matching HoldPkg were protected` |
@@ -776,19 +802,24 @@ only in bounded data fields, not warning messages.
 
 ### 6.1 Read-only local/sync snapshot and freshness
 
-- Orphan planning reads the resolved local pacman DB and existing configured
-  sync DBs read-only. It MUST NOT run `pacman -Sy`, any network request, any
+- Orphan planning performs strict host config and read-only fd/no-follow
+  preflight over local/sync DB files, then acquires the state snapshot by
+  parsing fixed read-only `pacman -Qii --color never` then `pacman -Slq --color
+  never` stdout through the single injected runner (not direct `desc`-file
+  parsing or plain `pacman -Q`); sync DBs supply only parsed literal names and
+  advisory mtimes. It MUST NOT run `pacman -Sy`, any network request, any
   cache/state write, or any package-manager mutation to classify orphans. This
   is true online, offline, dry-run, and real.
-- If a configured repository's sync DB is missing/unreadable/corrupt, planning
-  fails closed with `source.unavailable` (`3`, reason `sync_db_unavailable`);
-  pscku never guesses native/foreign. Malformed clean-stderr acquisition output
-  fails `policy.refused` (`5`, reason `installed_metadata_invalid`) per Section
-  4.5. If the local DB is missing/unreadable, it fails closed with
-  `source.unavailable` (`3`, reason `local_db_unavailable`). Unsupported ALPM
-  marker/pacman DB version fails `source.unavailable` (`3`, reason
-  `local_db_unavailable`). Invalid/unknown installed metadata fails closed as in
-  Sections 4 and 9.
+- Missing/unsafe local dir -> `source.unavailable` (`3`, reason
+  `local_db_unavailable`); missing/malformed/unsafe `ALPM_DB_VERSION` marker ->
+  `local_db_version_invalid`; unsupported valid ALPM marker/pacman DB version ->
+  `local_db_unavailable`; missing `<DBPath>/sync` or missing configured repo DB ->
+  `sync_repository_missing`; symlinked/non-regular/empty sync DB or empty/invalid
+  `-Slq` output -> `sync_db_unavailable`; preflight `EACCES`/`EPERM` ->
+  `environment.permission` (`3`, `orphan_preflight_permission`). pscku never
+  guesses native/foreign. Malformed clean-stderr acquisition output fails
+  `policy.refused` (`5`, reason `installed_metadata_invalid`) per Section 4.5.
+  Invalid/unknown installed metadata fails closed as in Sections 4 and 9.
 - If zero repositories are configured, planning fails closed with
   `source.unavailable` (`3`, reason `sync_repository_missing`). It never treats
   every package as foreign/all-removable success, and `--include-foreign` never
@@ -799,16 +830,21 @@ only in bounded data fields, not warning messages.
   outside the digest and uses the existing `DataFreshness` shape:
   `{"source":{"kind":"official","id":"<repo>"},"offline":bool,"stale":bool,
   "fetched_at":<UTC RFC 3339|null>,"revision":null,"age_seconds":<int|null>}`.
-  `fetched_at` is UTC from the sync-DB file mtime, `revision` is `null`,
-  `age_seconds` is computed from the app clock `Now`, and `stale =
-  effectiveOffline || unknown/rollback || age > 24h`. Entries follow configured
-  repository order. Any `stale:true` entry emits warning `metadata.stale`.
-  Freshness is inferred from existing sync-DB file mtimes only; there is no
-  refresh, no network metadata, and no guarantee that mtime reflects actual
-  repository state. The warning is advisory; staleness never authorizes a
-  refresh and never changes the candidate set by itself.
-- The local DB snapshot is always read at plan/revalidation time and is bound
-  into the plan digest; it is not represented as cached network freshness.
+  For a valid positive sync-DB mtime, `fetched_at` is UTC RFC 3339 from that
+  mtime; if `now >= mtime`, `age_seconds` is computed in whole seconds from the
+  app clock `Now`; if `now < mtime` (clock rollback), `fetched_at` remains the
+  UTC mtime, `age_seconds` is `null`, and `stale` is `true`. `fetched_at` and
+  `age_seconds` are both `null` only when the mtime is missing/unknown/invalid,
+  in which case `stale` is `true`. `revision` is `null`. Entries follow
+  configured repository order; `stale = effectiveOffline || unknown/invalid
+  mtime || clock rollback (now < mtime) || age > 24h`. Any `stale:true` entry
+  emits warning `metadata.stale`. Freshness is inferred from existing sync-DB
+  file mtimes only; there is no refresh, no network metadata, and no guarantee
+  that mtime reflects actual repository state. The warning is advisory;
+  staleness never authorizes a refresh and never changes the candidate set by
+  itself.
+- The local DB snapshot is acquired and parsed at plan/revalidation time and is
+  bound into the plan digest; it is not represented as cached network freshness.
   Preview output is advisory: pacman's dependency checks, HoldPkg prompt, and
   commit remain the final authority.
 
@@ -995,10 +1031,10 @@ emission performs no environment lookup.
 | Code | Exit | Trigger in `remove --orphans` | `details` |
 | --- | --- | --- | --- |
 | `usage.unknown_flag` | `2` | `--recursive`, `--no-save`, or any unknown option (including after `--orphans`; all commands). | Existing `{"option":"<option>","argument_index":<n>}`; never echoes `=value`. Hints may note deferred support. |
-| `usage.unsupported_flag` | `2` | `--orphans` on non-`remove`; `--include-foreign`/`--include-optional`/`--keep` on non-`remove`; `--root` with `--orphans`; any other known inapplicable option. On `remove` without `--orphans`, step 5 missing-argument failure takes precedence. | Existing `{"command":"<canonical>","option":"<option>","argument_index":<n>}`. `--root`+`--orphans` uses command `"remove"`, option `"--root"`. |
-| `usage.missing_argument` | `2` | Option missing a value, including separate-form `--keep` value beginning with `-`; on `remove` without `--orphans`, `--include-foreign`/`--include-optional`/`--keep` missing required `--orphans` (earliest offending option). | Missing value: existing `{"option","argument_index"}`. Required `--orphans`: `{"command":"remove","option":"<earliest offending>","missing":"--orphans","argument_index":<n>}`. |
+| `usage.unsupported_flag` | `2` | `--orphans` on non-`remove`; `--include-foreign`/`--include-optional`/`--keep` on non-`remove`; `--root` with `--orphans`; valid `--source auto|official` on mutations; any other known inapplicable option. On `remove` without `--orphans`, step 5 missing-argument failure takes precedence. | Existing `{"command":"<canonical>","option":"<option>","argument_index":<n>}`. `--root`+`--orphans` uses command `"remove"`, option `"--root"`; `--source auto|official` uses command and option `"--source"`. |
+| `usage.missing_argument` | `2` | Option missing a value (including `--source` with no value and separate-form `--keep` value beginning with `-`); on `remove` without `--orphans`, `--include-foreign`/`--include-optional`/`--keep` missing required `--orphans` (earliest offending option). | Missing value: existing `{"option","argument_index"}`. Required `--orphans`: `{"command":"remove","option":"<earliest offending>","missing":"--orphans","argument_index":<n>}`. |
 | `usage.conflict` | `2` | Repeated single-occurrence option (including `--orphans`, opt-ins, `--dry-run`, `--yes`, `--plan-digest`, `--root`) or existing conflict pair. | Existing conflict details; `--keep` repeats are allowed with duplicate values deduplicated only after each validates. |
-| `usage.invalid_argument` | `2` | Boolean `=value`; invalid option value; empty/control-containing `--keep` value; any operand with `--orphans`; keep raw caps exceeded (>1024 raw occurrences, >64 KiB raw value bytes before dedup, or >256 distinct after dedup). | Existing value details. Orphan operand: `{"command":"remove","option":"--orphans","argument_index":<first operand 1-based index>}`. Keep bound: `{"option":"--keep","reason":"too_many_values"|"value_bytes_exceeded"}` (`too_many_values` for raw occurrence or distinct count; `value_bytes_exceeded` for raw byte sum). |
+| `usage.invalid_argument` | `2` | Boolean `=value`; invalid option value; empty/control-containing `--keep` value (empty/NUL/ASCII C0/DEL at parser option validation; Unicode Cc/Cf controls/invalid UTF-8 at step 9); any operand with `--orphans`; unknown/invalid `--source` enum value; keep raw caps exceeded (>1024 raw occurrences, >64 KiB raw value bytes before dedup, or >256 distinct after dedup). | Existing value details. Orphan operand: `{"command":"remove","option":"--orphans","argument_index":<first operand 1-based index>}`. Keep bound: `{"option":"--keep","reason":"too_many_values"|"value_bytes_exceeded"}` (`too_many_values` for raw occurrence or distinct count; `value_bytes_exceeded` for raw byte sum). |
 | `usage.invalid_target` | `2` | Malformed `--keep` value not matching exact installed package-name grammar (leading `-`/`.`, slash, constraint/group/repo chars, bad chars, oversize 1–255 bytes). Separate-form value beginning with `-` is `usage.missing_argument`. | `{"option":"--keep","value_index":<1-based keep occurrence>}`. |
 | `package.not_found` | `4` | One or more distinct `--keep` values are not installed in the validated local snapshot. | `{"operation":"remove","targets":["<sorted missing keep names>"]}`. |
 | `policy.source_unsupported` | `5` | Existing pre-config source/kind exceptions: `--source external|aur`, `--kind pacman-repo`. | Existing baseline source/kind details. |
@@ -1007,11 +1043,12 @@ emission performs no environment lookup.
 | `policy.unattended_unsupported` | `5` | Real (`!DryRun`) `remove --orphans` without interactive stdin+stderr TTYs, with `--no-input`, or unattended, even with `--yes` or empty candidates. | Existing TTY-mapped `{"reason":"<bounded reason string>"}`. |
 | `offline.refused` | `3` | Real `remove --orphans` with CLI `--offline` (pre-config) or effective config/`PSCKU_OFFLINE` offline (post-config). | Existing pre-config `{"option":"--offline","offline":true}` or post-config `{"operation":"remove","offline":true}`. |
 | `elevation.unavailable` | `3` | Real invocation missing fixed elevation boundary/helper capability (existing pre-config gate), or execution-time elevator unavailable. | Existing elevation details (bounded; no secrets). |
-| `config.*` | `3` | pscku config/profile load failures; host pacman config or `HoldPkg` resolution failure (fail-closed; no fallback fabricated config). | Existing config error details. |
-| `config.syntax` | `3` | Strict orphan pacman config: unmatched `Include` globs, duplicate repository section names, non-absolute explicit `DBPath`, empty/missing `Architecture` (no host fallback), invalid/unsupported/over-limit `HoldPkg` patterns (64 patterns, 256 pattern bytes, 4096 total pattern bytes). | Existing config error details; never raw content/env. |
+| `config.*` | `3` | pscku config/profile load failures; host pacman config load failure (missing/unreadable file or loader I/O error -> `config.unreadable` reason `pacman_config_unreadable`; strict parse/validation failures -> `config.syntax`); fail-closed with no fabricated fallback config. | Existing config error details; never raw content/env. |
+| `config.syntax` | `3` | Strict orphan pacman config (`pacmanconf.StrictSyntaxError`/`ErrStrictSyntax`): unmatched `Include` globs, duplicate repository section names, non-absolute explicit `DBPath`, empty/missing `Architecture` (no host fallback), invalid/unsupported/over-limit `HoldPkg` patterns (64 patterns, 256 pattern bytes, 4096 total pattern bytes). | Bounded config path/field/reason details (`pacman_config_syntax` or HoldPkg reasons); never raw content/env. |
+| `config.unreadable` | `3` | Missing/unreadable host pacman config file or loader I/O error (including nil loader/config). | Existing config error details with reason `pacman_config_unreadable`; no synthetic defaults. |
 | `environment.missing_tool` | `3` | Missing fixed `/usr/bin/pacman` binary or missing/nil injected runner. | Bounded missing-tool reason; no raw path/env/child output. |
 | `environment.permission` | `3` | Preflight `EACCES`/`EPERM` on required local/sync DB path. | `{"operation":"remove","reason":"orphan_preflight_permission"}`. |
-| `source.unavailable` | `3` | Local DB or configured sync DB missing/unreadable/corrupt; zero configured repositories; configured repos empty/invalid sync output; unsupported ALPM marker/pacman DB version; preflight missing/unsafe path, marker, or sync DB; `-Qii`/`-Slq` nonzero/stderr/runner failure. | Existing bounded shape `{"operation":"remove","reason":"local_db_unavailable"|"sync_db_unavailable"|"local_db_version_invalid"|"sync_repository_missing"}` per Section 4.5. |
+| `source.unavailable` | `3` | `-Qii` failure (`local_db_unavailable`); `-Slq` failure (`sync_db_unavailable`); missing/unsafe local dir (`local_db_unavailable`); missing/malformed/unsafe ALPM marker (`local_db_version_invalid`); unsupported valid ALPM marker/DB version (`local_db_unavailable`); missing sync dir or missing configured repo DB (`sync_repository_missing`); symlink/non-regular/empty sync DB or configured repos empty/invalid sync output (`sync_db_unavailable`); zero configured repositories (`sync_repository_missing`). | Existing bounded shape `{"operation":"remove","reason":"local_db_unavailable"|"sync_db_unavailable"|"local_db_version_invalid"|"sync_repository_missing"}` per Section 4.5. |
 | `policy.refused` | `5` | Invalid/unparseable installed metadata or unsupported dependency/version/provider matching; clean-stderr malformed `-Qii`/`-Slq` output; self-dependency; malformed relation/version/provides/self-edge; unknown `%REASON%`; dependency-preservation invariant failure; derived/output graph cap exceeded; candidate/helper target limit exceeded. | `{"operation":"remove","reason":"installed_metadata_invalid"|"installed_reason_unknown"|"dependency_preservation_failed"|"graph_limit_exceeded"|"target_limit_exceeded"}`. All blockers yield no executable nodes/plan; target caps fail before dry-run success, confirmation, elevation, or logs. |
 | `plan.stale` | `5` | Supplied `--plan-digest` mismatch (dry-run/real/no-op, `plan_digest_mismatch`); second snapshot acquisition/validation failure (`revalidation_failed`); or second-snapshot drift (`plan_context_drift`). | Existing stale shape `{"operation":"remove","expected_plan_digest":"<expected>","actual_plan_digest":"<actual when available>","reason":"plan_digest_mismatch"|"plan_context_drift"|"revalidation_failed"}` (optional bounded `diagnostics` for revalidation failure). No elevation/logs. |
 | `cancelled` | `5` | Confirmation decline/empty/EOF/invalid input; user/elevation cancellation; context cancellation at gates/snapshot/prompt/revalidation/execution. | Existing bounded tty/elevation cancellation details. No mutation/elevation on pre-elevation cancellation; revalidation cancellation performs no elevation/logging. |
@@ -1033,7 +1070,8 @@ Precedence examples (deterministic):
   at step 7.
 - non-root `pscku remove --orphans --keep missing --dry-run` ->
   `package.not_found` (`4`) after snapshot/keep validation; with invalid
-  strict config it fails `config.*` (`3`) first at step 8.
+  strict config it fails `config.syntax` (`3`) first at step 8 (missing/
+  unreadable host config or loader I/O failure fails `config.unreadable`, `3`).
 - non-root `pscku remove --orphans --plan-digest <wrong> --dry-run` ->
   `plan.stale` (`5`, `plan_digest_mismatch`) at step 11 before prompt, second
   snapshot, elevation, or logs.
@@ -1087,13 +1125,17 @@ Precedence examples (deterministic):
   existing sync-DB file mtimes only, with no refresh, no network metadata, and
   no guarantee that mtime reflects actual repository state. Stale or missing
   sync DBs can misclassify native/foreign packages. Missing/invalid snapshot
-  inputs fail closed; unknown age/stale data is warned, never silently treated
-  as fresh or refreshed.
-- Orphan detection reads the local DB and sync DBs without taking pacman's
-  `db.lck` or orchestrating a root transaction. A concurrent package change can
-  invalidate a preview; the immediate second snapshot before elevation detects
-  drift as `plan.stale`, and pacman remains final authority if it changes after
-  revalidation.
+  inputs fail closed; missing/invalid mtime or clock-rollback stale data is
+  warned (rollback keeps `fetched_at`, sets `age_seconds:null, stale:true`),
+  never silently treated as fresh or refreshed.
+- Orphan detection runs strict config, read-only preflight over local/sync DB
+  files (validating paths/marker/DB files and reading sync-DB mtimes only), and
+  the fixed read-only `pacman -Qii --color never` then `pacman -Slq --color
+  never` queries through the runner; it never parses `desc` files directly,
+  uses plain `pacman -Q`, takes pacman's `db.lck`, or orchestrates a root
+  transaction. A concurrent package change can invalidate a preview; the
+  immediate second snapshot before elevation detects drift as `plan.stale`, and
+  pacman remains final authority if it changes after revalidation.
 - Candidate limits (256 distinct names/64 KiB, and related target/derived caps)
   fail closed rather than truncating; derived/output caps fail
   `policy.refused` reason `graph_limit_exceeded`, and hosts with larger orphan

@@ -119,9 +119,18 @@ are not changed for v0.5 scope.
 - `--keep` value parsing:
   - separate-form value beginning with `-` -> parser
     `usage.missing_argument` (existing missing-value behavior);
-  - empty or control-containing value -> `usage.invalid_argument`;
+  - empty or control-containing value -> `usage.invalid_argument`: empty,
+    NUL, and ASCII C0/DEL controls are rejected by parser option-value
+    validation; Unicode control/format characters (categories Cc/Cf, including
+    C1/bidi format controls) and invalid UTF-8 are rejected at validation step
+    9 with option/value-index details;
   - otherwise malformed package name -> `usage.invalid_target` with details
     `{"option":"--keep","value_index":<1-based keep occurrence>}`.
+- `--source` on mutations: valid `external`/`aur` is the pre-config step-3
+  `policy.source_unsupported` (`5`); valid `auto`/`official` is applicability
+  `usage.unsupported_flag` (`2`) at step 4; unknown/invalid enum values fail
+  parser `usage.invalid_argument` (`2`) and missing values fail parser
+  `usage.missing_argument` (`2`) at step 1.
 - Keep raw bounds: at most **1024 raw occurrences**, at most **64 KiB total raw
   `--keep` value bytes across occurrences (before dedup)**, and at most **256
   distinct names after dedup**. Violations are `usage.invalid_argument` (`2`)
@@ -148,12 +157,12 @@ All executed `remove --orphans` invocations proceed in this order:
 | --- | --- | --- |
 | 1 | Pure argv/value syntax, unknown commands/options, missing values, boolean `=value`, help/version short-circuit. | `usage.*` (`2`) or help/version exit `0`; no env/path/config access. |
 | 2 | Duplicate/conflict checks. | `usage.conflict` (`2`). |
-| 3 | Existing pre-config source/kind policy exceptions (`--source external|aur`, `--kind pacman-repo`). | `policy.source_unsupported` (`5`) as baseline. |
+| 3 | Existing pre-config source/kind policy exceptions (`--source external|aur`, `--kind pacman-repo`). Valid `--source auto|official` on mutations reach applicability `usage.unsupported_flag` (`2`) at step 4; invalid/missing `--source` values fail parser `usage.invalid_argument`/`usage.missing_argument` (`2`) at step 1. | `policy.source_unsupported` (`5`) as baseline for the exceptions. |
 | 4 | Applicability, including `--root` + `--orphans` (`usage.unsupported_flag`, `2`, command `"remove"`, option `"--root"`). | `usage.unsupported_flag` (`2`). |
 | 5 | Option dependencies: `--include-foreign`/`--include-optional`/`--keep` without `--orphans` on `remove`. | `usage.missing_argument` (`2`, `missing:"--orphans"`). |
 | 6 | euid-0 gate (§3.1). | `policy.root_execution_denied` (`5`, exact details). |
 | 7 | Real (not `--dry-run`) pre-config mutation gates in existing order: CLI `--offline` (`offline.refused`, `3`), non-TTY/`--no-input`/unattended (`policy.unattended_unsupported`, `5`), missing elevation boundary (`elevation.unavailable`, `3`). | Existing codes/exits; no prompt/elevation/logs. |
-| 8 | Config/environment load (strict orphan config) and effective-config real offline refusal. | `config.*` (`3`) / `offline.refused` (`3`). |
+| 8 | Config/environment load (strict orphan config; syntax/validation `config.syntax`, missing/unreadable loader `config.unreadable`) and effective-config real offline refusal. | `config.syntax`/`config.unreadable` (`3`) / `offline.refused` (`3`). |
 | 9 | Operand and keep validation: any operand with `--orphans` -> `usage.invalid_argument` details `{"command":"remove","option":"--orphans","argument_index":<first operand index>}`; keep syntax/value validation, dedup, and raw caps (§2.1). | `usage.invalid_argument` / `usage.invalid_target` (`2`). |
 | 10 | Read-only snapshot acquisition + plan + keep-installed lookup. Missing keep name -> `package.not_found` (`4`) details `{"operation":"remove","targets":[<sorted missing keep names>]}`. | `source.*`/`config.*`/`policy.refused` as §4–§6. |
 | 11 | Supplied `--plan-digest` comparison. | `plan.stale` (`5`, `plan_digest_mismatch`). |
@@ -204,7 +213,11 @@ read-only admission is never used for orphan mode and root creates no logger.
   planner `path.Match` behavior is unchanged.
 - Host config resolution uses `LoadStrict("/etc/pacman.conf")` (or the existing
   configured fixed host path seam) through the app's injected loader; no new
-  environment-variable/CLI config path seam is added.
+  environment-variable/CLI config path seam is added. Strict parse/validation
+  failures (`pacmanconf.StrictSyntaxError`/`ErrStrictSyntax`) map
+  `config.syntax` (`3`) with bounded reason/field details; missing/unreadable
+  host config files or loader I/O failures (including nil loader/config) map
+  `config.unreadable` (`3`) reason `pacman_config_unreadable` with no defaults.
 
 ### 3.4 App seams
 
@@ -254,12 +267,14 @@ on exit 0; no stderr text is parsed, echoed, or logged.
 | `-Slq` nonzero/stderr/runner failure | `source.unavailable` (`3`) | reason `sync_db_unavailable` |
 | Missing fixed binary or missing/nil runner | `environment.missing_tool` (`3`) | bounded reason |
 | Preflight `EACCES`/`EPERM` | `environment.permission` (`3`) | reason `orphan_preflight_permission` |
-| Missing/unsafe preflight path, marker, or sync DB | `source.unavailable` (`3`) | reasons `local_db_unavailable`, `local_db_version_invalid`, `sync_repository_missing`, or `sync_db_unavailable` |
+| Missing/unsafe preflight path, marker, or sync DB | `source.unavailable` (`3`) | missing/unsafe local dir -> `local_db_unavailable`; missing/malformed/unsafe marker -> `local_db_version_invalid`; missing sync dir or missing configured repo DB -> `sync_repository_missing`; symlink/non-regular/empty sync DB -> `sync_db_unavailable`; unsupported valid marker/DB version -> `local_db_unavailable` |
 | Clean-stderr malformed `-Qii` or `-Slq` output | `policy.refused` (`5`) | reason `installed_metadata_invalid` |
 | Zero configured repositories | `source.unavailable` (`3`) | reason `sync_repository_missing` |
 | Configured repos with empty/invalid `-Slq` names | `source.unavailable` (`3`) | reason `sync_db_unavailable` |
 | Unsupported ALPM marker / pacman DB version | `source.unavailable` (`3`) | reason `local_db_unavailable` |
 | Caller context cancellation/deadline | `cancelled` (`5`) | bounded cancel details |
+| Strict config parse/validation failure (`StrictSyntaxError`/`ErrStrictSyntax`) | `config.syntax` (`3`) | bounded reason/field; no raw config |
+| Missing/unreadable host pacman config or loader I/O failure (including nil loader/config) | `config.unreadable` (`3`) | reason `pacman_config_unreadable`; no defaults |
 
 Configured repositories with empty/invalid sync output MUST fail closed and
 never yield "all foreign"/all-removable success; `--include-foreign` never
@@ -392,10 +407,14 @@ Preflight runs before either pacman query and creates/changes nothing:
 - Ordinary remove canonical JSON/digests remain byte-identical; append any new
   `omitempty` fields at the end of existing structures.
 - Per-repo sync-DB freshness for dry-run is recorded in `Result` outside the
-  digest: `fetched_at` UTC from sync-DB mtime, `revision` `null`,
-  `age_seconds` from app `Now`, `stale = effectiveOffline || unknown/rollback ||
-  age > 24h`. Dry-run `freshness` entries follow configured repo order; any
-  stale entry emits `metadata.stale`; never refresh.
+  digest: a valid positive sync-DB mtime sets `fetched_at` UTC RFC 3339 and
+  `revision` `null`; if `now >= mtime`, `age_seconds` is computed from app
+  `Now`; clock rollback (`now < mtime`) keeps `fetched_at` as the UTC mtime
+  with `age_seconds:null, stale:true`; missing/unknown/invalid mtime sets
+  `fetched_at:null`, `age_seconds:null`, and `stale:true`;
+  `stale = effectiveOffline || unknown/invalid mtime || clock rollback
+  (now < mtime) || age > 24h`. Dry-run `freshness` entries follow configured
+  repo order; any stale entry emits `metadata.stale`; never refresh.
 
 ### 7.2 Output shapes
 
@@ -556,7 +575,15 @@ no orphan candidates; nothing to remove
   ordinary-remove tests.
 - Add/retain deterministic tests for: exact `orphans` JSON shape/order, human
   preview including zero-protected header, warning codes/order and exact stderr
-  format, freshness fields/staleness, revalidation cancellation/failure/drift,
+  format, freshness fields/staleness (including clock rollback keeping
+  `fetched_at` with `age_seconds:null, stale:true`, and null only for
+  missing/invalid mtime), `--keep` empty/control classification (Unicode Cc/Cf
+  controls and invalid UTF-8 -> `usage.invalid_argument`; malformed names ->
+  `usage.invalid_target` with `value_index`), `--source` mutation rules
+  (`external|aur` pre-config `policy.source_unsupported`, `auto|official`
+  `usage.unsupported_flag`, invalid/missing parser errors), strict config
+  syntax vs unreadable mapping, preflight sync-DB/marker/permission mapping,
+  revalidation cancellation/failure/drift,
   digest parity and domain separation, ordinary remove byte-identical output,
   backup `[unreadable]` acceptance/inertness, HoldPkg supported subset and
   unsupported fail-closed parity, zero-repo and empty-sync fail-closed,
@@ -614,3 +641,7 @@ no orphan candidates; nothing to remove
 10. **Appendix link:** release plan refers to this appendix as the normative
     resolution record (not optional/nonexistent), and records the corresponding
     revisions to all four v0.5 planning docs.
+11. **Finalization pending:** `docs/release/v0.5.0.md`, the top
+    `CHANGELOG.md` `[0.5.0]` section, release tests, and the version tag are
+    separate finalization work and are not created or claimed by this
+    doc-contract correction pass.

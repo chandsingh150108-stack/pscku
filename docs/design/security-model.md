@@ -127,7 +127,7 @@ user-owned and not tamper-proof; `logs show` is bounded-prefix structural displa
 (corruption after the stop point undetected), purge is not crash-atomic/secure
 erase, and lock sidecars persist even on later failure.
 
-**v0.5.0 implementation notes:** v0.5 adds only the additive unprivileged `remove --orphans` planning/cleanup surface with `--include-foreign`, `--include-optional`, and repeatable per-invocation `--keep` (zero operands; keep raw caps 1024 occurrences/64 KiB raw bytes before dedup/256 distinct names). It protects installed packages with explicit/missing reason, `--keep` names, `HoldPkg` matches (resolved from strict host config and compiled with the conservative orphan fnmatch subset), foreign packages by default (literal name absent from configured sync names), and optional dependencies by default (matching installed `optdepends`); opt-ins are explicit and emit fixed warnings, while all `provides` satisfiers are retained conservatively (no single-provider invention), and `replaces`/`conflicts`/`makedepends`/`checkdepends` never create edges. Unknown/other install reason (`installed_reason_unknown`), self-dependency including via own `provides` (`installed_metadata_invalid`; self-`provides` alone harmless), malformed metadata, dependency-preservation failures, corrupt/unreadable local or sync DB, zero configured repositories (`sync_repository_missing`), empty/invalid sync output (`sync_db_unavailable`; `--include-foreign` never overrides), unsupported ALPM marker/DB version (`local_db_unavailable`), and graph/output/target caps block fail-closed with no executable plan. Acquisition uses one injected runner in exact order `pacman -Qii --color never` then `pacman -Slq --color never` (no shell/operands/`--`/refresh/config/root/dbpath overrides) after fd-based read-only no-follow preflight (no writes/locks/`db.lck` probes/directory creation; host `/` root identity; absolute/clean `DBPath`; local/sync DB/`ALPM_DB_VERSION` checks). Production `LimitedExecRunner` uses fixed `/usr/bin/pacman`, cwd `/`, stdin `nil`, environment only `LC_ALL=C`/`LANG=C`, fixed caps/10 s per-query/20 s total deadlines, and cancellation propagation. Host config uses additive `pacmanconf.LoadStrict` via an injected loader (default `/etc/pacman.conf`) rejecting unmatched Include globs, duplicate repo sections, non-absolute DBPath, empty/missing Architecture (no host fallback), and invalid/unsupported/over-limit HoldPkg patterns; ordinary planner `path.Match` is unchanged and no production config-path override seam exists. Every executed `remove --orphans` invocation (including `--dry-run`, zero-candidate no-op, and post-syntax operands) refuses euid `0` at validation step 6 with `policy.root_execution_denied` (`5`, details exactly `{"command":"remove"}`) before environment lookup (environment-free emitter, no `LookupEnv`), path/stat, config load, runner, prompt, or stdin; root read-only admission is never used and root creates no logger/state/log/lock artifact. `--root` with `--orphans` is `usage.unsupported_flag` (`2`, command `"remove"`, option `"--root"`) at step 4; after config resolution non-host/alternate root fails `policy.root_override_denied` (`5`, details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`) before any query; ordinary commands retain prior rules. Plan/snapshot digests are domain-separated from ordinary remove (ordinary canonical bytes/digests unchanged; new `omitempty` fields appended at end), exclude freshness/backup/offline/dry-run/`--yes`/TTY/keep order, and are revalidated before elevation (`plan_digest_mismatch`/`revalidation_failed`/`plan_context_drift`); no durable requested/keep store exists. Dry-run keeps `plan_digest`+`freshness` (per-configured-repo sync-DB mtime, advisory staleness, never refresh), completed has neither `freshness` nor top-level `plan_digest`, and both add optional `orphans` only in orphan mode. The fixed helper is unchanged (closed `install`/`remove`/`full-upgrade`; orphan mode sends only exact sorted target names to `remove` -> `pacman -R --color never -- <names>`) and preserves `.pacsave`/pacman `HoldPkg` default-No prompts; no `--recursive`/`--no-save`/`--nosave`/`-Rs`/`-Rns`/`-Rc`/`-Rss`/`--nodeps`/`--dbonly`/`--noscriptlet`/`--noconfirm`, no network/sync refresh, no DB/`%REASON%` rewrite. Logging schema/events/fields are unchanged: only successful real non-empty orphan executions after confirmation, revalidation, and elevation request construction emit the existing four events with `operation:"remove"`, `backend:"pacman"`, and `target_count` equal to the exact final helper operand count (no names/keep/foreign/optional); dry-run/no-op/refusals/declines/stale/pre-boundary failures emit nothing and create no logs/lock/state artifacts. Normative v0.5 documents are [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md), [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md), [`orphans-test-v0.5.md`](orphans-test-v0.5.md), [`orphans-release-v0.5.md`](orphans-release-v0.5.md), and the authoritative [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md) appendix; this security inventory remains a requirements checklist, not a test-result report.
+**v0.5.0 implementation notes:** v0.5 adds only the additive unprivileged `remove --orphans` planning/cleanup surface with `--include-foreign`, `--include-optional`, and repeatable per-invocation `--keep` (zero operands; keep raw caps 1024 occurrences/64 KiB raw bytes before dedup/256 distinct names; empty/control-containing values fail `usage.invalid_argument` — parser option validation for empty/NUL/ASCII C0/DEL controls, validation step 9 for Unicode Cc/Cf control/format characters and invalid UTF-8 — while malformed names fail `usage.invalid_target` with `value_index`). It protects installed packages with explicit/missing reason, `--keep` names, `HoldPkg` matches (resolved from strict host config and compiled with the conservative orphan fnmatch subset), foreign packages by default (literal name absent from configured sync names), and optional dependencies by default (matching installed `optdepends`); opt-ins are explicit and emit fixed warnings, while all `provides` satisfiers are retained conservatively (no single-provider invention), and `replaces`/`conflicts`/`makedepends`/`checkdepends` never create edges. Unknown/other install reason (`installed_reason_unknown`), self-dependency including via own `provides` (`installed_metadata_invalid`; self-`provides` alone harmless), malformed metadata, dependency-preservation failures, missing/unsafe local dir (`local_db_unavailable`), missing/malformed/unsafe ALPM marker (`local_db_version_invalid`), missing sync dir or missing configured repo DB (`sync_repository_missing`), symlinked/non-regular/empty sync DB or empty/invalid sync output (`sync_db_unavailable`; `--include-foreign` never overrides), zero configured repositories (`sync_repository_missing`), unsupported ALPM marker/DB version (`local_db_unavailable`), preflight `EACCES`/`EPERM` (`environment.permission` reason `orphan_preflight_permission`), clean-stderr malformed query output (`policy.refused` reason `installed_metadata_invalid`), and graph/output/target caps block fail-closed with no executable plan. Acquisition uses one injected runner in exact order `pacman -Qii --color never` then `pacman -Slq --color never` (no shell/operands/`--`/refresh/config/root/dbpath overrides) after fd-based read-only no-follow preflight (no writes/locks/`db.lck` probes/directory creation; host `/` root identity; absolute/clean `DBPath`; local/sync DB/`ALPM_DB_VERSION` checks). Production `LimitedExecRunner` uses fixed `/usr/bin/pacman`, cwd `/`, stdin `nil`, environment only `LC_ALL=C`/`LANG=C`, fixed caps/10 s per-query/20 s total deadlines, and cancellation propagation. Host config uses additive `pacmanconf.LoadStrict` via an injected loader (default `/etc/pacman.conf`); strict parse/validation failures (`StrictSyntaxError`/`ErrStrictSyntax`: unmatched Include globs, duplicate repo sections, non-absolute DBPath, empty/missing Architecture with no host fallback, invalid/unsupported/over-limit HoldPkg patterns) fail `config.syntax` (`3`), while missing/unreadable host config or loader I/O failures (including nil loader/config) fail `config.unreadable` (`3`) reason `pacman_config_unreadable`; ordinary planner `path.Match` is unchanged and no production config-path override seam exists. Every executed `remove --orphans` invocation (including `--dry-run`, zero-candidate no-op, and post-syntax operands) refuses euid `0` at validation step 6 with `policy.root_execution_denied` (`5`, details exactly `{"command":"remove"}`) before environment lookup (environment-free emitter, no `LookupEnv`), path/stat, config load, runner, prompt, or stdin; root read-only admission is never used and root creates no logger/state/log/lock artifact. `--root` with `--orphans` is `usage.unsupported_flag` (`2`, command `"remove"`, option `"--root"`) at step 4; after config resolution non-host/alternate root fails `policy.root_override_denied` (`5`, details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`) before any query; ordinary commands retain prior rules. Plan/snapshot digests are domain-separated from ordinary remove (ordinary canonical bytes/digests unchanged; new `omitempty` fields appended at end), exclude freshness/backup/offline/dry-run/`--yes`/TTY/keep order, and are revalidated before elevation (`plan_digest_mismatch`/`revalidation_failed`/`plan_context_drift`); no durable requested/keep store exists. Dry-run keeps `plan_digest`+`freshness` (per-configured-repo sync-DB mtime, advisory staleness, never refresh): a valid positive mtime sets `fetched_at` to UTC RFC 3339; clock rollback (`now < mtime`) keeps `fetched_at` as the UTC mtime with `age_seconds:null, stale:true`; missing/invalid mtime sets `fetched_at:null`, `age_seconds:null`, and `stale:true`; otherwise `age_seconds` is computed from `Now` and `stale` is true when offline or age >24h. Completed has neither `freshness` nor top-level `plan_digest`, and both add optional `orphans` only in orphan mode. The fixed helper is unchanged (closed `install`/`remove`/`full-upgrade`; orphan mode sends only exact sorted target names to `remove` -> `pacman -R --color never -- <names>`) and preserves `.pacsave`/pacman `HoldPkg` default-No prompts; no `--recursive`/`--no-save`/`--nosave`/`-Rs`/`-Rns`/`-Rc`/`-Rss`/`--nodeps`/`--dbonly`/`--noscriptlet`/`--noconfirm`, no network/sync refresh, no DB/`%REASON%` rewrite. Logging schema/events/fields are unchanged: only successful real non-empty orphan executions after confirmation, revalidation, and elevation request construction emit the existing four events with `operation:"remove"`, `backend:"pacman"`, and `target_count` equal to the exact final helper operand count (no names/keep/foreign/optional); dry-run/no-op/refusals/declines/stale/pre-boundary failures emit nothing and create no logs/lock/state artifacts. Normative v0.5 documents are [`orphans-cli-v0.5.md`](orphans-cli-v0.5.md), [`orphans-architecture-v0.5.md`](orphans-architecture-v0.5.md), [`orphans-test-v0.5.md`](orphans-test-v0.5.md), [`orphans-release-v0.5.md`](orphans-release-v0.5.md), and the authoritative [`orphans-audit-resolutions-v0.5.md`](orphans-audit-resolutions-v0.5.md) appendix; this security inventory remains a requirements checklist, not a test-result report.
 
 **v0.3.0 implementation notes (historical):** the v0.3 cache contract is defined by
 [`cache-offline-v0.3.md`](cache-offline-v0.3.md) and
@@ -471,7 +471,9 @@ pscku MUST validate all of the following at the consuming boundary:
 - For orphan mode: `pacman -Qii`/`-Slq` stdout and stderr, local/sync DB files,
   `ALPM_DB_VERSION`, host `pacman.conf` (`RootDir`, `DBPath`, `Architecture`,
   `HoldPkg`, repository names), sync-DB mtimes (freshness advisory only), and
-  `--keep` values/raw caps. Never trust these as parsed policy; reject non-empty
+  `--keep` values/raw caps (empty/control-containing values including Unicode
+  Cc/Cf controls or invalid UTF-8 fail `usage.invalid_argument`; malformed names
+  fail `usage.invalid_target` with `value_index`). Never trust these as parsed policy; reject non-empty
   stderr/nonzero exit/runner failure/corrupt or mismatched metadata, and never
   treat zero configured repositories or empty/invalid sync output as success.
 
@@ -1064,10 +1066,18 @@ does one of these is a security defect, not a compatibility trade-off.
   mismatch `plan.stale` (`5`, `plan_digest_mismatch`), cancellation `cancelled`
   (`5`), other second-snapshot failure `plan.stale` (`5`,
   `revalidation_failed`), drift `plan.stale` (`5`, `plan_context_drift`), with no
-  elevation/logging. Zero configured repos fail `sync_repository_missing` (3);
+  elevation/logging. Missing/unsafe local dir fails `local_db_unavailable` (3);
+  missing/malformed/unsafe marker fails `local_db_version_invalid` (3); missing
+  sync dir or missing configured repo DB or zero configured repos fails
+  `sync_repository_missing` (3); symlink/non-regular/empty sync DB or
   empty/invalid sync output fails `sync_db_unavailable` (3) and never yields
   all-foreign success; unsupported ALPM marker/DB version fails
-  `local_db_unavailable` (3). No DB write/`%REASON%` rewrite/`pacman -D`/refresh/
+  `local_db_unavailable` (3); preflight `EACCES`/`EPERM` maps
+  `environment.permission` (3, `orphan_preflight_permission`); clean-stderr
+  malformed query output maps `policy.refused` (5, `installed_metadata_invalid`);
+  strict config parse/validation failure maps `config.syntax` (3) and missing/
+  unreadable host config or loader I/O failure `config.unreadable` (3,
+  `pacman_config_unreadable`). No DB write/`%REASON%` rewrite/`pacman -D`/refresh/
   network, and no durable requested/keep store exists.
 
 ### 6.5 Archives, filesystem, path, symlink, and TOCTOU safety
@@ -1145,11 +1155,16 @@ does one of these is a security defect, not a compatibility trade-off.
   (regular readable file 1..32 decimal digits), and each configured
   `<DBPath>/sync/<repo>.db` (regular non-symlink file size >=1). Never write,
   lock, probe `db.lck`, or create directories on failure; `EACCES`/`EPERM` maps
-  `environment.permission` (`3`, reason `orphan_preflight_permission`), missing/
-  unsafe paths/markers map `source.unavailable` (`3`) bounded reasons, and no
-  host file/DB/config is modified. No direct `<DBPath>/local/<name>-<version>/desc`
-  parsing is required or authorized as an acquisition contract; the exact
-  injected-runner vectors and strict parsers are the only acquisition path.
+  `environment.permission` (`3`, reason `orphan_preflight_permission`); missing/
+  unsafe local dir maps `local_db_unavailable`; missing/malformed/unsafe marker
+  maps `local_db_version_invalid`; missing sync dir or missing configured repo
+  DB maps `sync_repository_missing`; symlink/non-regular/empty sync DB maps
+  `sync_db_unavailable`; unsupported valid marker/DB version maps
+  `local_db_unavailable`; and no host file/DB/config is modified. No direct
+  `<DBPath>/local/<name>-<version>/desc` parsing is required or authorized as an
+  acquisition contract; the state snapshot is parsed from the exact
+  injected-runner `pacman -Qii --color never` then `pacman -Slq --color never`
+  stdout and strict parsers are the only acquisition path.
 
 ### 6.6 Configuration, cache, state, locking, and recovery
 
@@ -1608,15 +1623,23 @@ does one of these is a security defect, not a compatibility trade-off.
   (CLI `--offline`, effective offline, or `PSCKU_OFFLINE`) fails `offline.refused`
   (exit 3) before snapshot/helper/elevation; dry-run uses only current local/sync
   DB snapshots. Freshness is per configured repository in order from sync-DB
-  mtime only (`fetched_at` UTC or `null` unknown/rollback, `revision:null`,
-  `age_seconds` from `Now`, `stale = effectiveOffline || unknown/rollback ||
-  age > 24h`), emits advisory `metadata.stale` when any stale, and is recorded
-  outside the digest. Zero configured repos fail `sync_repository_missing` (3);
-  configured repos with empty/invalid sync names fail `sync_db_unavailable` (3);
-  `--include-foreign` never overrides fail-closed handling and never produces
-  all-foreign success. Unsupported future ALPM markers/DB versions fail
-  `local_db_unavailable` (3); no automatic refresh, stale override, or network
-  fallback exists.
+  mtime only: a valid positive mtime sets `fetched_at` UTC RFC 3339,
+  `revision:null`, and `age_seconds` from `Now` when `now >= mtime`; clock
+  rollback (`now < mtime`) keeps `fetched_at` as the UTC mtime with
+  `age_seconds:null, stale:true`; missing/invalid mtime sets `fetched_at:null`,
+  `age_seconds:null`, and `stale:true`; `stale = effectiveOffline ||
+  unknown/invalid mtime || clock rollback (now < mtime) || age > 24h`. It emits
+  advisory `metadata.stale` when any stale and is recorded outside the digest.
+  Missing/unsafe local dir fails `local_db_unavailable` (3); missing/malformed/
+  unsafe marker fails `local_db_version_invalid` (3); missing sync dir or
+  missing configured repo DB or zero configured repos fails
+  `sync_repository_missing` (3); symlink/non-regular/empty sync DB or
+  configured repos with empty/invalid sync names fails `sync_db_unavailable`
+  (3); preflight `EACCES`/`EPERM` maps `environment.permission` (3,
+  `orphan_preflight_permission`); `--include-foreign` never overrides
+  fail-closed handling and never produces all-foreign success. Unsupported
+  future ALPM markers/DB versions fail `local_db_unavailable` (3); no
+  automatic refresh, stale override, or network fallback exists.
 
 ### 6.9 Package installation, hooks, and build/install artifacts
 
@@ -1851,7 +1874,12 @@ silently) when the required job expects them.
   arm64 runtime verification is required or claimed by the default hermetic
   suite (arm64 cross-build/live checks recorded only if actually run); stale or
   missing sync DBs make foreign classification ambiguous and fail closed
-  (`sync_repository_missing`/`sync_db_unavailable`), foreign never implies AUR;
+  (missing configured repo DB `sync_repository_missing`; missing/malformed/
+  unsafe marker `local_db_version_invalid`; missing/unsafe local dir
+  `local_db_unavailable`; symlink/non-regular/empty sync DB
+  `sync_db_unavailable`; preflight `EACCES`/`EPERM` `environment.permission`
+  reason `orphan_preflight_permission`), foreign never
+  implies AUR;
   `--include-foreign`/`--include-optional` scope is explicit opt-in only;
   no durable requested/keep set exists (`--keep` is per-invocation only);
   freshness is inferred from existing sync-DB file mtimes only and is advisory
