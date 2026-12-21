@@ -47,14 +47,14 @@ type Limits struct {
 }
 
 type StatusReport struct {
-	Exists         bool
-	Truncated      bool
-	ScannedEntries int
-	ScanLimit      int
-	Classes        StatusClasses
-	Areas          StatusAreas
-	TotalFiles     int64
-	TotalBytes     int64
+	Exists         bool          `json:"exists"`
+	Truncated      bool          `json:"truncated"`
+	ScannedEntries int           `json:"scanned_entries"`
+	ScanLimit      int           `json:"scan_limit"`
+	Classes        StatusClasses `json:"classes"`
+	Areas          StatusAreas   `json:"areas"`
+	TotalFiles     int64         `json:"total_files"`
+	TotalBytes     int64         `json:"total_bytes"`
 }
 
 type StatusClasses struct {
@@ -62,71 +62,71 @@ type StatusClasses struct {
 }
 
 type ClassStatus struct {
-	Entries             int
-	EntryBytes          int64
-	ValidEntries        int
-	InvalidEntries      int
-	ReferencedBlobs     int
-	ReferencedBlobBytes int64
-	MissingBlobs        int
-	TotalBytes          int64
-	CapBytes            int64
-	MaxEntryBytes       int64
-	OverCap             bool
+	Entries             int   `json:"entries"`
+	EntryBytes          int64 `json:"entry_bytes"`
+	ValidEntries        int   `json:"valid_entries"`
+	InvalidEntries      int   `json:"invalid_entries"`
+	ReferencedBlobs     int   `json:"referenced_blobs"`
+	ReferencedBlobBytes int64 `json:"referenced_blob_bytes"`
+	MissingBlobs        int   `json:"missing_blobs"`
+	TotalBytes          int64 `json:"total_bytes"`
+	CapBytes            int64 `json:"cap_bytes"`
+	MaxEntryBytes       int64 `json:"max_entry_bytes"`
+	OverCap             bool  `json:"over_cap"`
 }
 
 type AreaCount struct {
-	Files int64
-	Bytes int64
+	Files int64 `json:"files"`
+	Bytes int64 `json:"bytes"`
 }
 
 type StatusAreas struct {
-	Blobs      AreaCount
-	Entries    AreaCount
-	Tmp        AreaCount
-	Quarantine AreaCount
-	Locks      AreaCount
-	Other      AreaCount
+	Blobs      AreaCount `json:"blobs"`
+	Entries    AreaCount `json:"entries"`
+	Tmp        AreaCount `json:"tmp"`
+	Quarantine AreaCount `json:"quarantine"`
+	Locks      AreaCount `json:"locks"`
+	Other      AreaCount `json:"other"`
 }
 
 type VerifyReport struct {
-	Exists         bool
-	Verified       bool
-	CheckedEntries int
-	CheckedBlobs   int
-	CheckedBytes   int64
-	ScannedEntries int
+	Exists         bool  `json:"exists"`
+	Verified       bool  `json:"verified"`
+	CheckedEntries int   `json:"checked_entries"`
+	CheckedBlobs   int   `json:"checked_blobs"`
+	CheckedBytes   int64 `json:"checked_bytes"`
+	ScannedEntries int   `json:"scanned_entries"`
 }
 
 type Finding struct {
-	Code    string
-	Path    string
-	Message string
-	Digest  string `json:",omitempty"`
+	Code    string `json:"code"`
+	Path    string `json:"path"`
+	Message string `json:"message"`
+	Digest  string `json:"digest,omitempty"`
 }
 
 type PruneSummary struct {
-	TempFiles            int64
-	TempBytes            int64
-	QuarantineEntries    int64
-	QuarantineBytes      int64
-	CorruptEntries       int64
-	CorruptEntryBytes    int64
-	OrphanBlobs          int64
-	OrphanBlobBytes      int64
-	EvictedAUREntries    int64
-	EvictedAUREntryBytes int64
-	EvictedAURBlobBytes  int64
-	ProtectedBlobs       int64
-	RemainingAUREntries  int64
-	RemainingAURBytes    int64
-	RemainingAUROverCap  bool
+	TempFiles            int64 `json:"temp_files"`
+	TempBytes            int64 `json:"temp_bytes"`
+	QuarantineEntries    int64 `json:"quarantine_entries"`
+	QuarantineBytes      int64 `json:"quarantine_bytes"`
+	CorruptEntries       int64 `json:"corrupt_entries"`
+	CorruptEntryBytes    int64 `json:"corrupt_entry_bytes"`
+	OrphanBlobs          int64 `json:"orphan_blobs"`
+	OrphanBlobBytes      int64 `json:"orphan_blob_bytes"`
+	EvictedAUREntries    int64 `json:"evicted_aur_entries"`
+	EvictedAUREntryBytes int64 `json:"evicted_aur_entry_bytes"`
+	EvictedAURBlobBytes  int64 `json:"evicted_aur_blob_bytes"`
+	ProtectedBlobs       int64 `json:"protected_blobs"`
+	RemainingAUREntries  int64 `json:"remaining_aur_entries"`
+	RemainingAURBytes    int64 `json:"remaining_aur_bytes"`
+	RemainingAUROverCap  bool  `json:"remaining_aur_over_cap"`
 }
 
 type PruneReport struct {
-	DryRun  bool
-	Exists  bool
-	Summary PruneSummary
+	DryRun  bool         `json:"dry_run"`
+	Exists  bool         `json:"exists"`
+	Summary PruneSummary `json:"summary"`
 }
 
 // Exported handle carrying the preview result; plan items and their fields
