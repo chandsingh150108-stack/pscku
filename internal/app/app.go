@@ -251,25 +251,24 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 			command = res.Command
 		}
 		failOut := outcome{fail: mapCLIError(parseErr)}
-		if logsParseInvocation(res, argv) {
-			return a.emitNoEnv(command, opts, nil, failOut)
-		}
-		return a.emit(command, opts, nil, failOut)
+		// Pure parse/usage failures are step 1 outcomes: emit without any
+		// environment lookup for presentation color.
+		return a.emitNoEnv(command, opts, nil, failOut)
 	}
 	opts := res.Options
 	switch res.Outcome {
 	case cliargs.OutcomeHelp:
-		return a.emit("help", opts, nil, helpOutcome(res.Help))
+		return a.emitNoEnv("help", opts, nil, helpOutcome(res.Help))
 	case cliargs.OutcomeVersion:
 		if len(res.Operands) > 0 {
-			return a.emit("version", opts, nil, outcome{fail: newFailure(
+			return a.emitNoEnv("version", opts, nil, outcome{fail: newFailure(
 				errs.CodeUsageInvalidArgument, "version does not accept operands",
 				"run 'pscku version' without operands", nil, errs.ExitUsage)})
 		}
-		return a.emit("version", opts, nil, versionOutcome())
+		return a.emitNoEnv("version", opts, nil, versionOutcome())
 	}
 	if res.Command == "" {
-		return a.emit("", opts, nil, outcome{fail: newFailure(errs.CodeUsageNoCommand, "no command was specified", "run 'pscku --help' for usage", nil, -1)})
+		return a.emitNoEnv("", opts, nil, outcome{fail: newFailure(errs.CodeUsageNoCommand, "no command was specified", "run 'pscku --help' for usage", nil, -1)})
 	}
 
 	// logs.* is a dedicated unprivileged branch before config loading and the
