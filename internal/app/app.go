@@ -531,7 +531,10 @@ func (a *App) buildWriterOptionsWithEnv(opts cliargs.Options, eff *config.Effect
 		color = jsonout.ColorAuto
 	}
 	noColor := opts.JSON || opts.NoColor || colorMode == config.ColorNever
-	if !readEnv {
+	if !readEnv && colorMode == config.ColorAuto {
+		// Environment-free emission never consults NO_COLOR/TERM; for auto
+		// color only, fail safe to uncolored output. Explicit CLI --color
+		// values (always/never) and --no-color take precedence per contract.
 		noColor = true
 		color = jsonout.ColorNever
 	}

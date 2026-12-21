@@ -825,3 +825,120 @@ func TestErrorSentinelMatching(t *testing.T) {
 		t.Fatal("nil *Error.Is(ErrCancelled) = true")
 	}
 }
+
+type promptErrReader struct {
+	err error
+}
+
+func (r promptErrReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestReadLineClassifiesClosedInputAsEOF(t *testing.T) {
+	boom := errors.New("true read failure")
+	cases := []struct {
+		name    string
+		err     error
+		wantEOF bool
+	}{
+		{"io.EOF", io.EOF, true},
+		{"os.ErrClosed", os.ErrClosed, true},
+		{"io.ErrClosedPipe", io.ErrClosedPipe, true},
+		{"path error wrapping os.ErrClosed", &os.PathError{Op: "read", Path: "stdin", Err: os.ErrClosed}, true},
+		{"true read failure", boom, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := readLine(promptErrReader{err: tc.err}, maxPromptLineBytes)
+			if tc.wantEOF {
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("readLine error = %v, want io.EOF", err)
+				}
+				return
+			}
+			if errors.Is(err, io.EOF) {
+				t.Fatalf("readLine error = %v, unexpectedly classified as EOF", err)
+			}
+			if !errors.Is(err, boom) {
+				t.Fatalf("readLine error = %v, want wrapped %v", err, boom)
+			}
+		})
+	}
+}
+
+func TestConfirmClosedStdinCancelsAsEOF(t *testing.T) {
+	closedFile, err := os.CreateTemp(t.TempDir(), "closed-stdin")
+	if err != nil {
+		t.Fatalf("create temp file: %v", err)
+	}
+	if err := closedFile.Close(); err != nil {
+		t.Fatalf("close temp file: %v", err)
+	}
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	if err := pipeR.Close(); err != nil {
+		t.Fatalf("close pipe reader: %v", err)
+	}
+	t.Cleanup(func() { _ = pipeW.Close() })
+
+	cases := []struct {
+		name  string
+		stdin io.Reader
+	}{
+		{"closed os file", closedFile},
+		{"closed pipe reader", pipeR},
+		{"os.ErrClosed reader", promptErrReader{err: os.ErrClosed}},
+		{"io.ErrClosedPipe reader", promptErrReader{err: io.ErrClosedPipe}},
+		{"wrapped closed path error", promptErrReader{err: &os.PathError{Op: "read", Path: "stdin", Err: os.ErrClosed}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errBuf := &bytes.Buffer{}
+			env := &Environment{
+				Stdin:  tc.stdin,
+				Stdout: rejectWriter{t: t},
+				Stderr: errBuf,
+				TTY:    TTYState{Stdin: true, Stderr: true},
+			}
+			ok, err := env.Confirm("Proceed?")
+			if ok {
+				t.Fatal("Confirm() accepted closed input")
+			}
+			requireCode(t, err, CodeCancelled, ErrCancelled)
+			var codeErr *Error
+			if !errors.As(err, &codeErr) {
+				t.Fatalf("error %v is not *tty.Error", err)
+			}
+			if codeErr.Reason != "input ended before a response was entered" {
+				t.Fatalf("cancellation reason = %q, want EOF reason", codeErr.Reason)
+			}
+			if !strings.Contains(errBuf.String(), "Proceed? [y/N] ") {
+				t.Fatalf("stderr = %q, want prompt", errBuf.String())
+			}
+		})
+	}
+}
+
+func TestConfirmTrueReadFailureKeepsIOFailureReason(t *testing.T) {
+	boom := errors.New("stdin read failed")
+	env := &Environment{
+		Stdin:  promptErrReader{err: boom},
+		Stdout: rejectWriter{t: t},
+		Stderr: &bytes.Buffer{},
+		TTY:    TTYState{Stdin: true, Stderr: true},
+	}
+	ok, err := env.Confirm("Proceed?")
+	if ok {
+		t.Fatal("Confirm() accepted failed input")
+	}
+	requireCode(t, err, CodeCancelled, ErrCancelled)
+	var codeErr *Error
+	if !errors.As(err, &codeErr) {
+		t.Fatalf("error %v is not *tty.Error", err)
+	}
+	if codeErr.Reason != "input could not be read" {
+		t.Fatalf("cancellation reason = %q, want non-EOF read failure reason", codeErr.Reason)
+	}
+}

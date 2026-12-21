@@ -36,22 +36,49 @@ func (a *App) logLimits() logmanage.Limits {
 
 // logsParseInvocation reports whether a parse failure belongs to the logs
 // command group so its failure can be emitted without environment lookup.
+// It mirrors cliargs token handling enough to skip known option values and
+// --option=value forms before identifying the command positional, including
+// tokens after an explicit "--" terminator.
 func logsParseInvocation(res *cliargs.Result, argv []string) bool {
 	if res != nil {
 		if res.Command == "logs" || strings.HasPrefix(res.Command, "logs.") {
 			return true
 		}
 	}
-	for _, tok := range argv {
+	terminated := false
+	for i := 0; i < len(argv); i++ {
+		tok := argv[i]
+		if terminated {
+			return isLogsCommandToken(tok)
+		}
 		if tok == "--" {
-			break
+			terminated = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			name, _, hasValue := strings.Cut(tok, "=")
+			if !hasValue {
+				if spec, ok := cliargs.LookupOption(name); ok && spec.Arity == cliargs.OptionValue {
+					// cliargs consumes the next token only when it exists and
+					// does not begin with '-' (otherwise the option is missing
+					// its value and no token is consumed).
+					if i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
+						i++
+					}
+				}
+			}
+			continue
 		}
 		if strings.HasPrefix(tok, "-") {
 			continue
 		}
-		return tok == "logs" || strings.HasPrefix(tok, "logs.")
+		return isLogsCommandToken(tok)
 	}
 	return false
+}
+
+func isLogsCommandToken(tok string) bool {
+	return tok == "logs" || strings.HasPrefix(tok, "logs.")
 }
 
 func (a *App) runLogs(ctx context.Context, command string, opts cliargs.Options, operands []string) int {
@@ -188,6 +215,23 @@ func mapLogsError(err error) *appFailure {
 	return newFailure(code, message, hint, details, errs.ExitForCode(code))
 }
 
+// mapLogsFailure maps an error returned by a logs operation to a bounded app
+// failure. mapLogsError handles typed logmanage errors; any non-logmanage
+// error falls back through mapError and finally to a logs io.error failure so
+// a nil failure can never be returned for a non-nil error.
+func mapLogsFailure(err error, operation string) *appFailure {
+	if err == nil {
+		return nil
+	}
+	if fail := mapLogsError(err); fail != nil {
+		return fail
+	}
+	if fail := mapError(err); fail != nil {
+		return fail
+	}
+	return logsIOErrorFailure(operation)
+}
+
 func logsErrorMessage(code string) (string, string) {
 	switch code {
 	case errs.CodeLogsCorrupt:
@@ -224,7 +268,7 @@ func (a *App) cmdLogsStatus(ctx context.Context, inv *invocation, operands []str
 	}
 	report, err := logmanage.Status(ctx, inv.p.LogsDir, a.logLimits())
 	if err != nil {
-		return outcome{fail: mapLogsError(err)}
+		return outcome{fail: mapLogsFailure(err, "logs.status")}
 	}
 	return outcome{
 		data: report,
@@ -268,7 +312,7 @@ func (a *App) cmdLogsShow(ctx context.Context, inv *invocation, operands []strin
 	}
 	report, err := logmanage.Show(ctx, inv.p.LogsDir, a.logLimits())
 	if err != nil {
-		return outcome{fail: mapLogsError(err)}
+		return outcome{fail: mapLogsFailure(err, "logs.show")}
 	}
 	return outcome{
 		data: report,
@@ -495,7 +539,7 @@ func (a *App) cmdLogsPurgeDryRun(ctx context.Context, inv *invocation) outcome {
 	}
 	preview, err := logmanage.PreviewPurge(ctx, inv.p.LogsDir, a.logLimits())
 	if err != nil {
-		return outcome{fail: mapLogsError(err)}
+		return outcome{fail: mapLogsFailure(err, "logs.purge")}
 	}
 	report := logmanage.PurgeReport{
 		DryRun:  true,
@@ -532,7 +576,7 @@ func (a *App) cmdLogsPurgeReal(ctx context.Context, inv *invocation) outcome {
 	}
 	preview, err := logmanage.PreviewPurge(ctx, inv.p.LogsDir, a.logLimits())
 	if err != nil {
-		return outcome{fail: mapLogsError(err)}
+		return outcome{fail: mapLogsFailure(err, "logs.purge")}
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return outcome{fail: logsPurgeCancelledFailure("context_cancelled")}
@@ -570,7 +614,7 @@ func (a *App) cmdLogsPurgeReal(ctx context.Context, inv *invocation) outcome {
 
 	report, err := logmanage.Purge(ctx, inv.p.LogsDir, a.logLimits(), &preview)
 	if err != nil {
-		return outcome{fail: mapLogsError(err)}
+		return outcome{fail: mapLogsFailure(err, "logs.purge")}
 	}
 	return logsPurgeOutcome(report)
 }

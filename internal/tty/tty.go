@@ -417,7 +417,9 @@ var errLineTooLong = errors.New("tty: prompt line too long")
 // readLine reads one newline-terminated line from r without reading ahead.
 // Reading one byte at a time avoids losing buffered data between sequential
 // prompts sharing the same stdin. A partial line terminated only by EOF is
-// treated as EOF so cancellation is fail-closed.
+// treated as EOF so cancellation is fail-closed. A closed input stream
+// (os.ErrClosed or io.ErrClosedPipe) is classified as EOF; other read errors
+// are returned unchanged so callers can distinguish I/O failures.
 func readLine(r io.Reader, max int) (string, error) {
 	if r == nil {
 		return "", io.EOF
@@ -438,7 +440,7 @@ func readLine(r io.Reader, max int) (string, error) {
 			buf = append(buf, b[0])
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
+			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 				return "", io.EOF
 			}
 			return "", err
