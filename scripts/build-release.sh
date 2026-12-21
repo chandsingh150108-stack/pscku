@@ -52,7 +52,7 @@ resolve_version() {
 			return 0
 		fi
 	fi
-	printf '%s\n' "0.3.0-dev"
+	printf '%s\n' "0.4.0-dev"
 }
 
 resolve_commit() {
