@@ -62,6 +62,7 @@ type parser struct {
 	repoMap map[string]int
 	stack   []string
 	depth   int
+	strict  bool
 }
 
 func newParser() *parser {
@@ -90,10 +91,15 @@ func Parse(r io.Reader) (*Config, error) {
 // Load parses the pacman.conf file at path, resolving relative Includes
 // against the directory of the file containing them.
 func Load(path string) (*Config, error) {
+	return load(path, false)
+}
+
+func load(path string, strict bool) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("pacmanconf: empty path")
 	}
 	p := newParser()
+	p.strict = strict
 	if err := p.parseFile(path); err != nil {
 		return nil, err
 	}
@@ -181,6 +187,11 @@ func (p *parser) handleLine(line, baseDir string) error {
 			p.repoIdx = -1
 			return nil
 		}
+		if p.strict {
+			if _, exists := p.repoMap[section]; exists {
+				return fmt.Errorf("duplicate repository section %q", section)
+			}
+		}
 		p.enterRepository(section)
 		return nil
 	}
@@ -247,6 +258,9 @@ func (p *parser) handleInclude(value, baseDir string) error {
 			return fmt.Errorf("invalid Include glob %q: %w", value, err)
 		}
 		if len(matches) == 0 {
+			if p.strict {
+				return errors.New("Include glob matched no files")
+			}
 			return nil
 		}
 		for _, match := range matches {
