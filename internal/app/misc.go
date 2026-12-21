@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"pscku/internal/doctor"
 	"pscku/internal/errs"
@@ -360,6 +361,66 @@ func (a *App) cmdDoctor(ctx context.Context, inv *invocation, operands []string)
 	}
 }
 
+// repairRequestedCategoryCount returns how many repair action categories were
+// explicitly requested (1..5). It counts flags only and never reads target or
+// operation identifiers.
+func repairRequestedCategoryCount(inv *invocation) int {
+	if inv == nil {
+		return 0
+	}
+	count := 0
+	if inv.opts.Checkpoint {
+		count++
+	}
+	if inv.opts.Quarantine {
+		count++
+	}
+	if inv.opts.ReleasePins {
+		count++
+	}
+	if inv.opts.CacheMaintenance {
+		count++
+	}
+	if inv.opts.AcknowledgeOperation != "" {
+		count++
+	}
+	return count
+}
+
+// repairLogHooks builds the nil-safe repair execution hooks. The start hook
+// emits command.start and only then captures the execution start time so
+// start-record writing is excluded from duration. The finish hook captures the
+// end time before emitting command.finish and maps the final repair error
+// through the canonical error mapping. Logging failures are swallowed by the
+// session wrapper. No operation IDs, targets, paths, or raw errors are logged.
+func (a *App) repairLogHooks(inv *invocation, targetCount int) (func(), func(error)) {
+	if targetCount < 1 || targetCount > 5 {
+		return func() {}, func(error) {}
+	}
+	var started time.Time
+	var startedSet bool
+	onStart := func() {
+		if a == nil || inv == nil {
+			return
+		}
+		inv.logSession().commandStart("repair", targetCount)
+		started = a.now()
+		startedSet = true
+	}
+	onFinish := func(finalErr error) {
+		if a == nil || inv == nil {
+			return
+		}
+		result, errorCode := classifyFinishResult(finalErr)
+		var durationMS *int64
+		if startedSet {
+			durationMS = elapsedMS(started, a.now())
+		}
+		inv.logSession().commandFinish("repair", targetCount, result, errorCode, durationMS)
+	}
+	return onStart, onFinish
+}
+
 func (a *App) cmdRepair(ctx context.Context, inv *invocation, operands []string) outcome {
 	if fail := requireNoOperands("repair", operands); fail != nil {
 		return outcome{fail: fail}
@@ -375,6 +436,8 @@ func (a *App) cmdRepair(ctx context.Context, inv *invocation, operands []string)
 			return outcome{fail: newFailure(errs.CodeEnvironmentStateUnavailable, "pscku cache directory is unavailable", "ensure XDG_CACHE_HOME or HOME is set", nil, errs.ExitConfig)}
 		}
 	}
+	targetCount := repairRequestedCategoryCount(inv)
+	onExecutionStart, onExecutionFinish := a.repairLogHooks(inv, targetCount)
 	ropts := repair.Options{
 		StateRoot:            inv.p.StateV1Dir,
 		CacheRoot:            inv.p.CacheDir,
@@ -386,6 +449,8 @@ func (a *App) cmdRepair(ctx context.Context, inv *invocation, operands []string)
 		Resolution:           inv.opts.Resolution,
 		Confirm:              ttyConfirmer{env: a.ttyEnv(inv.opts)},
 		Now:                  a.now,
+		OnExecutionStart:     onExecutionStart,
+		OnExecutionFinish:    onExecutionFinish,
 	}
 	result, err := repair.Run(ctx, ropts)
 	if err != nil {
