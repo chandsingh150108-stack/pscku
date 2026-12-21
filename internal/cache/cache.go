@@ -15,6 +15,7 @@
 package cache
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -59,6 +61,9 @@ const (
 	maxQuarantineReasonLen       = 256
 	maxReasonFileSize            = 16 << 10
 	maxQuarantineChildrenPerItem = 256
+
+	defaultBlobLockWait  = 2 * time.Second
+	blobLockPollInterval = 10 * time.Millisecond
 )
 
 // Sentinel errors returned by the cache. Errors from underlying operations are
@@ -75,6 +80,7 @@ var (
 	ErrLeased        = errors.New("cache: blob is leased")
 	ErrClosed        = errors.New("cache: cache is closed")
 	ErrInvalidOption = errors.New("cache: invalid option")
+	ErrLockBusy      = errors.New("cache: blob lock busy")
 )
 
 // Config configures a Cache opened at a private cache root.
@@ -474,9 +480,11 @@ func isQuarantineID(name string) bool {
 	if len(parts) != 3 {
 		return false
 	}
+	randomHex := parts[2]
 	return len(parts[0]) == 12 && isLowerHex(parts[0]) &&
 		len(parts[1]) > 0 && allDigits(parts[1]) &&
-		len(parts[2]) == 2*maxQuarantineIDRandomHex && isLowerHex(parts[2])
+		(len(randomHex) == 2*maxQuarantineIDRandomHex || len(randomHex) == 4) &&
+		isLowerHex(randomHex)
 }
 
 func validateReason(reason string) error {
@@ -590,6 +598,33 @@ func (c *Cache) openOrCreateDirAt(parentFd int, name, label string) (int, error)
 }
 
 func (c *Cache) lockBlob(digest string) (func(), error) {
+	return c.lockBlobContext(context.Background(), digest, defaultBlobLockWait)
+}
+
+// AcquireBlobLock acquires the strict per-digest blob lock used by cache
+// mutations. Callers must invoke the returned release function exactly once
+// (it is idempotent). Acquisition is nonblocking at the syscall level and
+// retries for at most two seconds, or until ctx is done. Existing lock files
+// must be exact 0600, single-link, euid-owned regular files with no special
+// bits or symlink and are never chmod'ed; only a newly created lock inode is
+// fchmod'ed to 0600.
+func (c *Cache) AcquireBlobLock(ctx context.Context, digest string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return c.lockBlobContext(ctx, digest, defaultBlobLockWait)
+}
+
+func (c *Cache) lockBlobContext(ctx context.Context, digest string, wait time.Duration) (func(), error) {
+	if err := c.checkOpen(); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrLockBusy, err)
+	}
 	if err := validateDigest(digest); err != nil {
 		return nil, err
 	}
@@ -599,37 +634,168 @@ func (c *Cache) lockBlob(digest string) (func(), error) {
 	}
 	defer syscall.Close(locksFd)
 	name := "blob-" + digest + ".lock"
-	fd, err := syscall.Openat(locksFd, name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	fd, created, err := openBlobLockFileAt(locksFd, name)
 	if err != nil {
-		if err == syscall.ELOOP {
-			return nil, fmt.Errorf("%w: lock %q is a symlink", ErrUnsafePath, name)
-		}
-		return nil, fmt.Errorf("cache: open lock %q: %w", name, err)
-	}
-	f := os.NewFile(uintptr(fd), name)
-	if _, err := checkPrivateRegularFd(fd, name); err != nil {
-		_ = f.Close()
 		return nil, err
 	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("cache: chmod lock %q: %w", name, err)
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if err == nil {
-			break
+	if created {
+		// Only a descriptor for a newly created lock inode may have its exact
+		// mode established because openat's creation mode is subject to umask.
+		// Existing lock files are validated and never chmod'ed.
+		for {
+			err = syscall.Fchmod(fd, 0o600)
+			if err != syscall.EINTR {
+				break
+			}
 		}
+		if err != nil {
+			_ = syscall.Close(fd)
+			return nil, fmt.Errorf("cache: establish mode 0600 on new lock %q: %w", name, err)
+		}
+	}
+	if _, err := checkStrictBlobLockFd(fd, name); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if err := flockExclusiveBounded(ctx, fd, name, wait); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for {
+				unlockErr := syscall.Flock(fd, syscall.LOCK_UN)
+				if unlockErr != syscall.EINTR {
+					break
+				}
+			}
+			_ = syscall.Close(fd)
+		})
+	}, nil
+}
+
+func openBlobLockFileAt(dirFd int, name string) (int, bool, error) {
+	existingFlags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+	createFlags := existingFlags | syscall.O_CREAT | syscall.O_EXCL
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		fd, err := syscall.Openat(dirFd, name, existingFlags, 0)
+		if err == nil {
+			return fd, false, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if errors.Is(err, syscall.ENOENT) {
+			createdFd, createErr := syscall.Openat(dirFd, name, createFlags, 0o600)
+			if createErr == nil {
+				return createdFd, true, nil
+			}
+			if errors.Is(createErr, syscall.EINTR) || errors.Is(createErr, syscall.EEXIST) {
+				continue
+			}
+			if errors.Is(createErr, syscall.ELOOP) {
+				return -1, false, fmt.Errorf("%w: lock %q is a symlink", ErrUnsafePath, name)
+			}
+			if errors.Is(createErr, syscall.EISDIR) {
+				return -1, false, fmt.Errorf("%w: lock %q is not a regular file", ErrUnsafePath, name)
+			}
+			return -1, false, fmt.Errorf("cache: create lock %q: %w", name, createErr)
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return -1, false, fmt.Errorf("%w: lock %q is a symlink", ErrUnsafePath, name)
+		}
+		if errors.Is(err, syscall.EISDIR) {
+			return -1, false, fmt.Errorf("%w: lock %q is not a regular file", ErrUnsafePath, name)
+		}
+		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+			return -1, false, fmt.Errorf("%w: lock %q cannot be opened safely: %w", ErrUnsafePath, name, err)
+		}
+		return -1, false, fmt.Errorf("cache: open lock %q: %w", name, err)
+	}
+	return -1, false, fmt.Errorf("cache: lock %q changed concurrently while opening", name)
+}
+
+func checkStrictBlobLockFd(fd int, name string) (*syscall.Stat_t, error) {
+	var st syscall.Stat_t
+	for {
+		err := syscall.Fstat(fd, &st)
 		if err == syscall.EINTR {
 			continue
 		}
-		_ = f.Close()
-		return nil, fmt.Errorf("cache: lock %q: %w", name, err)
+		if err != nil {
+			return nil, fmt.Errorf("cache: stat lock %q: %w", name, err)
+		}
+		break
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		if st.Mode&syscall.S_IFMT == syscall.S_IFLNK {
+			return nil, fmt.Errorf("%w: lock %q is a symlink", ErrUnsafePath, name)
+		}
+		return nil, fmt.Errorf("%w: lock %q is not a regular file", ErrUnsafePath, name)
+	}
+	if int(st.Uid) != os.Geteuid() {
+		return nil, fmt.Errorf("%w: lock %q is owned by uid %d, want %d", ErrUnsafePath, name, st.Uid, os.Geteuid())
+	}
+	if st.Nlink != 1 {
+		return nil, fmt.Errorf("%w: lock %q has %d links, want exactly 1", ErrUnsafePath, name, st.Nlink)
+	}
+	if mode := st.Mode & 0o7777; mode != 0o600 {
+		return nil, fmt.Errorf("%w: lock %q mode is %04o, want exactly 0600", ErrUnsafePath, name, mode)
+	}
+	return &st, nil
+}
+
+func flockExclusiveBounded(ctx context.Context, fd int, name string, wait time.Duration) error {
+	var deadline time.Time
+	hasDeadline := wait > 0
+	if hasDeadline {
+		deadline = time.Now().Add(wait)
+	}
+	first := true
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: lock %q: %w", ErrLockBusy, name, err)
+		}
+		if !first && hasDeadline && !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: lock %q busy after %s", ErrLockBusy, name, wait)
+		}
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("cache: lock %q: %w", name, err)
+		}
+		if !hasDeadline {
+			return fmt.Errorf("%w: lock %q busy", ErrLockBusy, name)
+		}
+		first = false
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("%w: lock %q busy after %s", ErrLockBusy, name, wait)
+		}
+		delay := blobLockPollInterval
+		if delay > remaining {
+			delay = remaining
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return fmt.Errorf("%w: lock %q: %w", ErrLockBusy, name, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 // createExclusiveFileAt creates a new uniquely named file in dirFd with
@@ -1043,6 +1209,45 @@ func (c *Cache) Quarantine(digest, reason string) (QuarantineRecord, error) {
 		obsDigest = ""
 	}
 	return c.moveBlobToQuarantineLocked(digest, prefixFd, reason, obsDigest, obsSize)
+}
+
+// QuarantineIfCorruptLocked re-verifies digest and moves it to quarantine only
+// when the current bytes are still corrupt. The caller must hold the strict
+// per-digest blob lock for digest (AcquireBlobLock) and must not call methods
+// that reacquire it; this method never acquires the lock. It returns moved=false
+// when the blob is absent or now verifies cleanly, so a stale corruption
+// observation can never quarantine newly valid bytes.
+func (c *Cache) QuarantineIfCorruptLocked(digest, reason string) (QuarantineRecord, bool, error) {
+	if err := c.checkOpen(); err != nil {
+		return QuarantineRecord{}, false, err
+	}
+	if err := validateDigest(digest); err != nil {
+		return QuarantineRecord{}, false, err
+	}
+	if err := validateReason(reason); err != nil {
+		return QuarantineRecord{}, false, err
+	}
+	f, prefixFd, err := c.openBlobFile(digest)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return QuarantineRecord{}, false, nil
+		}
+		return QuarantineRecord{}, false, err
+	}
+	defer syscall.Close(prefixFd)
+	obsDigest, obsSize, verr := verifyFd(f, c.maxBlobSize)
+	_ = f.Close()
+	if verr == nil && obsDigest == digest {
+		return QuarantineRecord{}, false, nil
+	}
+	if verr != nil && errors.Is(verr, ErrTooLarge) {
+		obsDigest = ""
+	}
+	record, err := c.moveBlobToQuarantineLocked(digest, prefixFd, reason, obsDigest, obsSize)
+	if err != nil {
+		return QuarantineRecord{}, false, err
+	}
+	return record, true, nil
 }
 
 // moveBlobToQuarantineLocked moves the blob relative to prefixFd into a fresh

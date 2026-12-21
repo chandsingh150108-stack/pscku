@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1277,4 +1279,347 @@ func TestConcurrentPutOpen(t *testing.T) {
 	if _, err := c.Verify(sharedDigest); err != nil {
 		t.Fatalf("final Verify shared: %v", err)
 	}
+}
+
+func TestIsQuarantineIDRecognizesProductionAndLegacy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"q-0123456789ab-1234567890-abcdef12", true},
+		{"q-0123456789ab-1234567890-abcd", true},
+		{"q-0123456789ab-1234567890-abcdef1", false},
+		{"q-0123456789ab-1234567890-abcde", false},
+		{"q-0123456789ab-1234567890-ABCDEF12", false},
+		{"q-0123456789ab-1234567890-xyz12345", false},
+		{"q-0123456789ab-123-abcdef12", true},
+		{"q-0123456789ab-123-abcd", true},
+		{"not-q-0123456789ab-123-abcdef12", false},
+	} {
+		if got := isQuarantineID(tc.name); got != tc.want {
+			t.Errorf("isQuarantineID(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestBlobLockStrictBoundedAndNoChmod(t *testing.T) {
+	t.Run("new lock exact 0600 under restrictive umask", func(t *testing.T) {
+		c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		data := []byte("lock-mode-umask-payload")
+		digest := digestOf(data)
+		if err := c.EnsurePrivateDir("blobs/sha256/" + digest[:2]); err != nil {
+			t.Fatalf("EnsurePrivateDir shard: %v", err)
+		}
+		oldMask := syscall.Umask(0o777)
+		defer syscall.Umask(oldMask)
+		if _, err := c.Put(bytes.NewReader(data)); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		lockPath := filepath.Join(root, "locks", "blob-"+digest+".lock")
+		info, err := os.Lstat(lockPath)
+		if err != nil {
+			t.Fatalf("Lstat lock: %v", err)
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if !info.Mode().IsRegular() || st.Mode&0o7777 != 0o600 || st.Nlink != 1 || int(st.Uid) != os.Geteuid() {
+			t.Fatalf("new lock stat = mode=%v raw=%04o nlink=%d uid=%d", info.Mode(), st.Mode&0o7777, st.Nlink, st.Uid)
+		}
+		if _, err := c.Verify(digest); err != nil {
+			t.Fatalf("Verify after Put: %v", err)
+		}
+	})
+
+	t.Run("existing unsafe lock rejected without chmod or replacement", func(t *testing.T) {
+		data := []byte("existing-unsafe-lock-payload")
+		digest := digestOf(data)
+		for _, tc := range []struct {
+			name string
+			mode uint32
+		}{
+			{"mode-0644", 0o644},
+			{"mode-0400", 0o400},
+			{"mode-0000", 0o000},
+			{"setuid", 0o4600},
+			{"setgid", 0o2600},
+			{"sticky", 0o1600},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+				lockPath := filepath.Join(root, "locks", "blob-"+digest+".lock")
+				if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Chmod(lockPath, tc.mode); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(lockPath, 0o600) })
+				before, err := os.Lstat(lockPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.Put(bytes.NewReader(data)); !errors.Is(err, ErrUnsafePath) {
+					t.Fatalf("Put with lock mode %04o err = %v, want ErrUnsafePath", tc.mode, err)
+				}
+				after, err := os.Lstat(lockPath)
+				if err != nil {
+					t.Fatalf("Lstat lock after: %v", err)
+				}
+				bst := before.Sys().(*syscall.Stat_t)
+				ast := after.Sys().(*syscall.Stat_t)
+				if before.Mode() != after.Mode() || bst.Ino != ast.Ino || ast.Mode&0o7777 != tc.mode {
+					t.Fatalf("unsafe lock modified: before=%v/%04o ino=%d after=%v/%04o ino=%d",
+						before.Mode(), bst.Mode&0o7777, bst.Ino, after.Mode(), ast.Mode&0o7777, ast.Ino)
+				}
+				if _, err := os.Lstat(blobPath(root, digest)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("blob published despite unsafe lock: %v", err)
+				}
+				if names := dirNames(t, filepath.Join(root, "tmp")); len(names) != 0 {
+					t.Fatalf("tmp not empty after unsafe lock: %v", names)
+				}
+			})
+		}
+	})
+
+	t.Run("existing hardlink lock rejected", func(t *testing.T) {
+		c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		data := []byte("hardlink-lock-payload")
+		digest := digestOf(data)
+		lockPath := filepath.Join(root, "locks", "blob-"+digest+".lock")
+		if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		peer := filepath.Join(root, "locks", "hardlink-peer")
+		if err := os.Link(lockPath, peer); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := os.Lstat(lockPath)
+		if _, err := c.Put(bytes.NewReader(data)); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("Put with hardlinked lock err = %v, want ErrUnsafePath", err)
+		}
+		after, err := os.Lstat(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bst, ast := before.Sys().(*syscall.Stat_t), after.Sys().(*syscall.Stat_t)
+		if ast.Nlink != 2 || ast.Ino != bst.Ino || ast.Mode&0o7777 != 0o600 {
+			t.Fatalf("hardlinked lock modified: nlink=%d ino=%d mode=%04o", ast.Nlink, ast.Ino, ast.Mode&0o7777)
+		}
+		if _, err := os.Lstat(peer); err != nil {
+			t.Fatalf("hardlink peer removed: %v", err)
+		}
+	})
+
+	t.Run("existing symlink lock rejected", func(t *testing.T) {
+		c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		data := []byte("symlink-lock-payload")
+		digest := digestOf(data)
+		target := filepath.Join(root, "locks", "lock-target")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(root, "locks", "blob-"+digest+".lock")
+		if err := os.Symlink(target, lockPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Put(bytes.NewReader(data)); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("Put with symlink lock err = %v, want ErrUnsafePath", err)
+		}
+		info, err := os.Lstat(lockPath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("lock symlink replaced: %v %v", info, err)
+		}
+		tinfo, err := os.Lstat(target)
+		if err != nil || tinfo.Mode().Perm() != 0o600 {
+			t.Fatalf("lock symlink target modified: %v %v", tinfo, err)
+		}
+	})
+
+	t.Run("bounded wait and cancellation", func(t *testing.T) {
+		c, _ := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		digest := digestOf([]byte("contended-blob"))
+		release, err := c.AcquireBlobLock(context.Background(), digest)
+		if err != nil {
+			t.Fatalf("AcquireBlobLock: %v", err)
+		}
+		defer release()
+		start := time.Now()
+		_, err = c.lockBlobContext(context.Background(), digest, 50*time.Millisecond)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrLockBusy) {
+			t.Fatalf("bounded lock err = %v, want ErrLockBusy", err)
+		}
+		if elapsed < 40*time.Millisecond || elapsed > time.Second {
+			t.Fatalf("bounded lock elapsed = %s, want ~50ms and <1s", elapsed)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		start = time.Now()
+		_, err = c.lockBlobContext(ctx, digest, 2*time.Second)
+		elapsed = time.Since(start)
+		if !errors.Is(err, ErrLockBusy) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("canceled lock err = %v, want ErrLockBusy+DeadlineExceeded", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("canceled lock waited too long: %s", elapsed)
+		}
+	})
+
+	t.Run("PutExpect waits for lock release", func(t *testing.T) {
+		c, _ := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		data := []byte("putexpect-contended-payload")
+		digest := digestOf(data)
+		release, err := c.AcquireBlobLock(context.Background(), digest)
+		if err != nil {
+			t.Fatalf("AcquireBlobLock: %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			time.Sleep(40 * time.Millisecond)
+			release()
+		}()
+		start := time.Now()
+		info, err := c.PutExpect(bytes.NewReader(data), digest, int64(len(data)))
+		elapsed := time.Since(start)
+		<-done
+		if err != nil {
+			t.Fatalf("PutExpect under transient contention: %v", err)
+		}
+		if info.Digest != digest || info.Size != int64(len(data)) {
+			t.Fatalf("PutExpect info = %+v", info)
+		}
+		if elapsed < 30*time.Millisecond || elapsed > time.Second {
+			t.Fatalf("PutExpect contention wait = %s, want bounded retry", elapsed)
+		}
+	})
+
+	t.Run("Quarantine uses strict lock semantics", func(t *testing.T) {
+		c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		data := []byte("quarantine-strict-lock")
+		digest := digestOf(data)
+		if _, err := c.Put(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(root, "locks", "blob-"+digest+".lock")
+		if err := syscall.Chmod(lockPath, 0o4600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockPath, 0o600) })
+		if _, err := c.Quarantine(digest, "manual_review"); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("Quarantine with unsafe lock err = %v, want ErrUnsafePath", err)
+		}
+		info, err := os.Lstat(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 || info.Sys().(*syscall.Stat_t).Mode&0o7777 != 0o4600 {
+			t.Fatalf("unsafe lock mode coerced: %v raw=%04o", info.Mode(), info.Sys().(*syscall.Stat_t).Mode&0o7777)
+		}
+		if _, err := os.Lstat(blobPath(root, digest)); err != nil {
+			t.Fatalf("Quarantine unsafe lock removed blob: %v", err)
+		}
+		if err := syscall.Chmod(lockPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Quarantine(digest, "manual_review"); err != nil {
+			t.Fatalf("Quarantine after restoring lock mode: %v", err)
+		}
+	})
+}
+
+func TestQuarantineIfCorruptLockedOnlyMovesStillCorrupt(t *testing.T) {
+	data := []byte("quarantine-if-unchanged-payload")
+	digest := digestOf(data)
+
+	t.Run("stale corruption observation does not quarantine valid replacement", func(t *testing.T) {
+		c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		if _, err := c.Put(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := c.AcquireBlobLock(context.Background(), digest)
+		if err != nil {
+			t.Fatalf("AcquireBlobLock: %v", err)
+		}
+		corruptBlob(t, root, digest, []byte("stale corrupt bytes"))
+		// Simulate a replacement with valid bytes before the stale
+		// corruption observation is acted on.
+		path := blobPath(root, digest)
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		rec, moved, qerr := c.QuarantineIfCorruptLocked(digest, "existing_digest_mismatch")
+		unlock()
+		if qerr != nil {
+			t.Fatalf("QuarantineIfCorruptLocked: %v", qerr)
+		}
+		if moved || rec != (QuarantineRecord{}) {
+			t.Fatalf("moved=%v rec=%+v, want no-op for newly valid bytes", moved, rec)
+		}
+		if entries := dirNames(t, filepath.Join(root, "quarantine")); len(entries) != 0 {
+			t.Fatalf("newly valid blob was quarantined: %v", entries)
+		}
+		if _, err := c.Verify(digest); err != nil {
+			t.Fatalf("valid replacement damaged: %v", err)
+		}
+	})
+
+	t.Run("still corrupt is quarantined once", func(t *testing.T) {
+		c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		if _, err := c.Put(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := c.AcquireBlobLock(context.Background(), digest)
+		if err != nil {
+			t.Fatalf("AcquireBlobLock: %v", err)
+		}
+		corruptBlob(t, root, digest, []byte("still corrupt bytes"))
+		rec, moved, qerr := c.QuarantineIfCorruptLocked(digest, "existing_digest_mismatch")
+		unlock()
+		if qerr != nil || !moved {
+			t.Fatalf("QuarantineIfCorruptLocked moved=%v err=%v", moved, qerr)
+		}
+		if rec.Digest != digest || rec.Reason != "existing_digest_mismatch" {
+			t.Fatalf("quarantine record = %+v", rec)
+		}
+		if _, err := os.Lstat(blobPath(root, digest)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("corrupt blob remained: %v", err)
+		}
+		if entries := dirNames(t, filepath.Join(root, "quarantine")); len(entries) != 1 {
+			t.Fatalf("quarantine entries = %v, want 1", entries)
+		}
+	})
+
+	t.Run("missing blob is a no-op", func(t *testing.T) {
+		c, root := newTestCache(t, Config{MaxBlobSize: 1 << 20})
+		if _, err := c.Put(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := c.AcquireBlobLock(context.Background(), digest)
+		if err != nil {
+			t.Fatalf("AcquireBlobLock: %v", err)
+		}
+		if err := os.Remove(blobPath(root, digest)); err != nil {
+			t.Fatal(err)
+		}
+		rec, moved, qerr := c.QuarantineIfCorruptLocked(digest, "existing_digest_mismatch")
+		unlock()
+		if qerr != nil || moved || rec != (QuarantineRecord{}) {
+			t.Fatalf("missing: moved=%v rec=%+v err=%v, want no-op", moved, rec, qerr)
+		}
+		if entries := dirNames(t, filepath.Join(root, "quarantine")); len(entries) != 0 {
+			t.Fatalf("quarantine entries = %v, want none", entries)
+		}
+	})
 }

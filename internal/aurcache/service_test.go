@@ -1423,3 +1423,134 @@ func TestServiceInfoClientErrorMappingAndNilClient(t *testing.T) {
 		t.Fatalf("bad normalized info wrote cache")
 	}
 }
+
+func TestServiceMixedFallbackSkipsAllTouches(t *testing.T) {
+	ctx := context.Background()
+	failEntryRename := func(t *testing.T, ops *cache.FSOps, def cache.FSOps) {
+		t.Helper()
+		injected := errors.New("injected touch rename failure")
+		ops.RenameAt = func(oldDirfd int, oldName string, newDirfd int, newName string) error {
+			if strings.HasSuffix(newName, ".json") {
+				return injected
+			}
+			return def.RenameAt(oldDirfd, oldName, newDirfd, newName)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		betaOffset time.Duration
+	}{
+		{"expired fallback", -400 * time.Second},
+		{"rollback fallback", 200 * time.Second},
+	} {
+		t.Run("Search mixed fresh and "+tc.name, func(t *testing.T) {
+			now := scBaseTime.Add(100 * time.Second)
+			clock := func() time.Time { return now }
+			def := cache.DefaultFSOps()
+			ops := def
+			st, root, _, _ := scNewStore(t, &ops, clock)
+			alphaKey, _ := aurcache.SearchKey("alpha")
+			betaKey, _ := aurcache.SearchKey("beta")
+			alphaSnap, _, _ := scSnapshot(t, aurcache.OpSearch, []aur.Package{{Name: "alpha", Version: "1-1"}})
+			betaSnap, _, _ := scSnapshot(t, aurcache.OpSearch, []aur.Package{{Name: "beta", Version: "1-1"}})
+			if _, err := st.Commit(ctx, aurcache.OpSearch, alphaKey, alphaSnap, scBaseTime); err != nil {
+				t.Fatalf("seed alpha: %v", err)
+			}
+			if _, err := st.Commit(ctx, aurcache.OpSearch, betaKey, betaSnap, scBaseTime.Add(tc.betaOffset)); err != nil {
+				t.Fatalf("seed beta: %v", err)
+			}
+			failEntryRename(t, &ops, def)
+			fake := &svcFakeAUR{}
+			fake.searchFn = func(ctx context.Context, q string) ([]aur.Package, error) {
+				if q == "beta" {
+					return nil, &aur.TransportError{Op: "search", Phase: "connect"}
+				}
+				return nil, fmt.Errorf("unexpected Search(%q)", q)
+			}
+			svc := aurcache.NewService(st, fake, clock, aurcache.ServiceOptions{CacheWrites: true})
+			before := scTreeSnapshot(t, root)
+			res, err := svc.Search(ctx, []string{"alpha", "beta"})
+			if err != nil {
+				t.Fatalf("mixed fallback Search: %v", err)
+			}
+			if len(fake.searchCalls) != 1 || fake.searchCalls[0] != "beta" {
+				t.Fatalf("client calls = %v, want only beta", fake.searchCalls)
+			}
+			if len(res.Freshness) != 1 || !res.Freshness[0].Stale {
+				t.Fatalf("freshness = %+v, want stale", res.Freshness)
+			}
+			if after := scTreeSnapshot(t, root); after != before {
+				t.Fatalf("mixed fresh+fallback Search modified/touched entries: before=%s after=%s", before, after)
+			}
+		})
+	}
+
+	targets := make([]string, 101)
+	for i := range targets {
+		targets[i] = fmt.Sprintf("pkg%03d", i)
+	}
+	batches, err := aurmeta.CanonicalInfoBatches(targets)
+	if err != nil {
+		t.Fatalf("CanonicalInfoBatches: %v", err)
+	}
+	if len(batches) != 2 {
+		t.Fatalf("batches = %d, want 2", len(batches))
+	}
+	for _, tc := range []struct {
+		name       string
+		betaOffset time.Duration
+	}{
+		{"expired fallback", -400 * time.Second},
+		{"rollback fallback", 200 * time.Second},
+	} {
+		t.Run("Info mixed fresh and "+tc.name, func(t *testing.T) {
+			now := scBaseTime.Add(100 * time.Second)
+			clock := func() time.Time { return now }
+			def := cache.DefaultFSOps()
+			ops := def
+			st, root, _, _ := scNewStore(t, &ops, clock)
+			for i, batch := range batches {
+				rows := make([]aur.Package, 0, len(batch))
+				for _, name := range batch {
+					rows = append(rows, aur.Package{Name: name, PackageBase: name, Version: "1-1", Description: "desc"})
+				}
+				snap, _, _ := scSnapshot(t, aurcache.OpInfo, rows)
+				key, kerr := aurcache.InfoBatchKey(batch)
+				if kerr != nil {
+					t.Fatal(kerr)
+				}
+				ts := scBaseTime
+				if i == 1 {
+					ts = scBaseTime.Add(tc.betaOffset)
+				}
+				if _, err := st.Commit(ctx, aurcache.OpInfo, key, snap, ts); err != nil {
+					t.Fatalf("seed batch %d: %v", i, err)
+				}
+			}
+			failEntryRename(t, &ops, def)
+			fake := &svcFakeAUR{}
+			fake.infoFn = func(ctx context.Context, names []string) ([]aur.Package, error) {
+				return nil, &aur.TransportError{Op: "info", Phase: "connect"}
+			}
+			svc := aurcache.NewService(st, fake, clock, aurcache.ServiceOptions{CacheWrites: true})
+			before := scTreeSnapshot(t, root)
+			res, err := svc.Info(ctx, targets)
+			if err != nil {
+				t.Fatalf("mixed fallback Info: %v", err)
+			}
+			if len(fake.infoCalls) != 1 || len(fake.infoCalls[0]) != len(batches[1]) || fake.infoCalls[0][0] != batches[1][0] {
+				t.Fatalf("client calls = %v, want only second batch %v", fake.infoCalls, batches[1])
+			}
+			if len(res.Items) != len(targets) {
+				t.Fatalf("Info items = %d, want %d", len(res.Items), len(targets))
+			}
+			if len(res.Freshness) != 1 || !res.Freshness[0].Stale {
+				t.Fatalf("freshness = %+v, want stale", res.Freshness)
+			}
+			if after := scTreeSnapshot(t, root); after != before {
+				t.Fatalf("mixed fresh+fallback Info modified/touched entries: before=%s after=%s", before, after)
+			}
+		})
+	}
+}

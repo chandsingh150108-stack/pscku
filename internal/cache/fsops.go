@@ -10,7 +10,7 @@ import (
 // absolute paths. Err is the result returned to the caller.
 type FSCall struct {
 	Op string // "openat","write","fchmod","fsync","fsyncdir","close",
-	// "renameat","unlinkat","random"
+	// "fstat","renameat","unlinkat","random"
 	Dir   string
 	Path  string
 	Flags int
@@ -26,6 +26,7 @@ type FSOps struct {
 	OpenAt   func(dirfd int, name string, flags int, mode uint32) (int, error)
 	Write    func(fd int, p []byte) (int, error)
 	Fchmod   func(fd int, mode uint32) error
+	Fstat    func(fd int, stat *syscall.Stat_t) error
 	Fsync    func(fd int) error
 	FsyncDir func(dirfd int) error
 	Close    func(fd int) error
@@ -67,6 +68,14 @@ func DefaultFSOps() FSOps {
 		Fchmod: func(fd int, mode uint32) error {
 			for {
 				err := syscall.Fchmod(fd, mode)
+				if err != syscall.EINTR {
+					return err
+				}
+			}
+		},
+		Fstat: func(fd int, stat *syscall.Stat_t) error {
+			for {
+				err := syscall.Fstat(fd, stat)
 				if err != syscall.EINTR {
 					return err
 				}
@@ -136,6 +145,9 @@ func resolveFSOps(in *FSOps) FSOps {
 	if out.Fchmod == nil {
 		out.Fchmod = def.Fchmod
 	}
+	if out.Fstat == nil {
+		out.Fstat = def.Fstat
+	}
 	if out.Fsync == nil {
 		out.Fsync = def.Fsync
 	}
@@ -188,6 +200,12 @@ func (f *fsTracer) write(fd int, dir, path string, p []byte) (int, error) {
 func (f *fsTracer) fchmod(fd int, dir, path string, mode uint32) error {
 	err := f.ops.Fchmod(fd, mode)
 	f.emit(FSCall{Op: "fchmod", Dir: dir, Path: path, Mode: mode, Err: err})
+	return err
+}
+
+func (f *fsTracer) fstat(fd int, dir, path string, st *syscall.Stat_t) error {
+	err := f.ops.Fstat(fd, st)
+	f.emit(FSCall{Op: "fstat", Dir: dir, Path: path, Err: err})
 	return err
 }
 

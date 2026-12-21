@@ -466,6 +466,8 @@ func (s *Service) Search(ctx context.Context, terms []string) (aurmeta.SearchRes
 		}
 	}
 
+	anyFallback := false
+	anyRollback := false
 	for i, term := range terms {
 		st := states[keys[i]]
 		if !st.initialized {
@@ -480,6 +482,9 @@ func (s *Service) Search(ctx context.Context, terms []string) (aurmeta.SearchRes
 				loaded, err := s.loadCached(ctx, OpSearch, st.key)
 				if err == nil {
 					if now.Before(loaded.Entry.FetchedAt) || now.Sub(loaded.Entry.FetchedAt) >= AURRPCOnlineTTL {
+						if now.Before(loaded.Entry.FetchedAt) {
+							anyRollback = true
+						}
 						st.stale = &loaded
 						st.needsFetch = true
 					} else {
@@ -512,6 +517,7 @@ func (s *Service) Search(ctx context.Context, terms []string) (aurmeta.SearchRes
 						fetchedAt: st.stale.Entry.FetchedAt,
 						fallback:  true,
 					}
+					anyFallback = true
 					continue
 				}
 				return aurmeta.SearchResult{}, mapped
@@ -556,7 +562,7 @@ func (s *Service) Search(ctx context.Context, terms []string) (aurmeta.SearchRes
 			}
 		}
 	}
-	if !s.opts.Offline && s.opts.CacheWrites {
+	if !s.opts.Offline && s.opts.CacheWrites && !anyFallback && !anyRollback {
 		for _, key := range uniqueOrder {
 			st := states[key]
 			if st.touch {
@@ -646,6 +652,8 @@ func (s *Service) Info(ctx context.Context, targets []string) (aurmeta.InfoResul
 		states[i] = &infoBatchState{batch: batch, key: key}
 	}
 
+	anyFallback := false
+	anyRollback := false
 	for _, st := range states {
 		if s.opts.Offline {
 			loaded, lerr := s.loadCached(ctx, OpInfo, st.key)
@@ -658,6 +666,9 @@ func (s *Service) Info(ctx context.Context, targets []string) (aurmeta.InfoResul
 		loaded, lerr := s.loadCached(ctx, OpInfo, st.key)
 		if lerr == nil {
 			if now.Before(loaded.Entry.FetchedAt) || now.Sub(loaded.Entry.FetchedAt) >= AURRPCOnlineTTL {
+				if now.Before(loaded.Entry.FetchedAt) {
+					anyRollback = true
+				}
 				st.stale = &loaded
 			} else {
 				st.freshHit = true
@@ -680,6 +691,7 @@ func (s *Service) Info(ctx context.Context, targets []string) (aurmeta.InfoResul
 					fetchedAt: st.stale.Entry.FetchedAt,
 					fallback:  true,
 				}
+				anyFallback = true
 				continue
 			}
 			return aurmeta.InfoResult{}, mapped
@@ -789,7 +801,7 @@ func (s *Service) Info(ctx context.Context, targets []string) (aurmeta.InfoResul
 			}
 		}
 	}
-	if !s.opts.Offline && s.opts.CacheWrites {
+	if !s.opts.Offline && s.opts.CacheWrites && !anyFallback && !anyRollback {
 		for _, st := range states {
 			if st.touch {
 				if err := s.store.Touch(ctx, OpInfo, st.key, now); err != nil {

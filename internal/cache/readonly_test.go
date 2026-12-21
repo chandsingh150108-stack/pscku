@@ -683,3 +683,70 @@ func TestReadOnlyManualRootOnlyBlobs(t *testing.T) {
 		t.Fatalf("manual root read modified tree:\nbefore:\n%s\nafter:\n%s", before, now)
 	}
 }
+
+func TestOpenReadOnlyValidatesWorkspacesAndGitLayout(t *testing.T) {
+	build := func(t *testing.T) string {
+		root := testRoot(t)
+		makePrivateDir(t, filepath.Join(root, "blobs"))
+		makePrivateDir(t, filepath.Join(root, "blobs", "sha256"))
+		makePrivateDir(t, filepath.Join(root, "entries"))
+		makePrivateDir(t, filepath.Join(root, "entries", "aur-rpc"))
+		makePrivateDir(t, filepath.Join(root, "tmp"))
+		makePrivateDir(t, filepath.Join(root, "quarantine"))
+		makePrivateDir(t, filepath.Join(root, "locks"))
+		return root
+	}
+	for _, name := range []string{"workspaces", "git"} {
+		t.Run(name+"-private-accepted", func(t *testing.T) {
+			root := build(t)
+			makePrivateDir(t, filepath.Join(root, name))
+			v, exists, err := OpenReadOnly(root)
+			if err != nil || !exists || v == nil {
+				t.Fatalf("OpenReadOnly(private %s) = (%v, %v, %v), want exists", name, v, exists, err)
+			}
+			_ = v.Close()
+		})
+		t.Run(name+"-wrong-mode", func(t *testing.T) {
+			root := build(t)
+			p := filepath.Join(root, name)
+			makePrivateDir(t, p)
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := OpenReadOnly(root); !errors.Is(err, ErrUnsafePath) {
+				t.Fatalf("OpenReadOnly(%s mode 0755) err = %v, want ErrUnsafePath", name, err)
+			}
+		})
+		t.Run(name+"-special-bit", func(t *testing.T) {
+			root := build(t)
+			p := filepath.Join(root, name)
+			makePrivateDir(t, p)
+			if err := syscall.Chmod(p, 0o2700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = syscall.Chmod(p, 0o700) })
+			if _, _, err := OpenReadOnly(root); !errors.Is(err, ErrUnsafePath) {
+				t.Fatalf("OpenReadOnly(%s special bit) err = %v, want ErrUnsafePath", name, err)
+			}
+		})
+		t.Run(name+"-symlink", func(t *testing.T) {
+			root := build(t)
+			outside := testRoot(t)
+			if err := os.Symlink(outside, filepath.Join(root, name)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := OpenReadOnly(root); !errors.Is(err, ErrUnsafePath) {
+				t.Fatalf("OpenReadOnly(%s symlink) err = %v, want ErrUnsafePath", name, err)
+			}
+		})
+		t.Run(name+"-regular-file", func(t *testing.T) {
+			root := build(t)
+			if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := OpenReadOnly(root); !errors.Is(err, ErrUnsafePath) {
+				t.Fatalf("OpenReadOnly(%s regular file) err = %v, want ErrUnsafePath", name, err)
+			}
+		})
+	}
+}

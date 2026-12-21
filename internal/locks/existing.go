@@ -307,12 +307,15 @@ func checkLockStat(path string, st *syscall.Stat_t) error {
 // fstatatNoFollow issues newfstatat(dirfd, name, st, AT_SYMLINK_NOFOLLOW)
 // because the syscall package does not wrap it on every Linux architecture.
 func fstatatNoFollow(dirfd int, name string, st *syscall.Stat_t) error {
+	if !sysFstatatSupported {
+		return syscall.ENOSYS
+	}
 	p, err := syscall.BytePtrFromString(name)
 	if err != nil {
 		return err
 	}
 	_, _, errno := syscall.Syscall6(
-		syscall.SYS_NEWFSTATAT,
+		sysFstatatTrap,
 		uintptr(dirfd),
 		uintptr(unsafe.Pointer(p)),
 		uintptr(unsafe.Pointer(st)),

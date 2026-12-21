@@ -150,8 +150,8 @@ func (c *Cache) EnsurePrivateDir(rel string) error {
 	return nil
 }
 
-func rejectLeafSymlink(dirFd int, name string) error {
-	fd, err := syscall.Openat(dirFd, name, oPathFlag|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+func rejectLeafSymlink(fs *fsTracer, dirFd int, dirLabel, name string) error {
+	fd, err := fs.openAt(dirFd, dirLabel, name, oPathFlag|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			return nil
@@ -162,11 +162,11 @@ func rejectLeafSymlink(dirFd int, name string) error {
 		return fmt.Errorf("cache: inspect destination %q: %w", name, err)
 	}
 	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
-		_ = syscall.Close(fd)
+	if err := fs.fstat(fd, dirLabel, name, &st); err != nil {
+		fs.closeIgnore(fd, dirLabel, name)
 		return fmt.Errorf("cache: stat destination %q: %w", name, err)
 	}
-	if err := syscall.Close(fd); err != nil {
+	if err := fs.close(fd, dirLabel, name); err != nil {
 		return fmt.Errorf("cache: close destination inspection %q: %w", name, err)
 	}
 	if st.Mode&syscall.S_IFMT == syscall.S_IFLNK {
@@ -205,7 +205,7 @@ func (c *Cache) WriteFileAtomic(rel string, data []byte, mode os.FileMode) error
 			fs.closeIgnore(destParentFd, destLabel, destLabel)
 		}
 	}()
-	if err := rejectLeafSymlink(destParentFd, destBase); err != nil {
+	if err := rejectLeafSymlink(fs, destParentFd, destLabel, destBase); err != nil {
 		return err
 	}
 	tmpFd, tmpLabel, tmpOwned, err := openPrivateDirChain(fs, rootFd, []string{"tmp"}, false, ".")
@@ -342,7 +342,7 @@ func (c *Cache) RemoveFile(rel string) error {
 		defer fs.closeIgnore(parentFd, parentLabel, parentLabel)
 	}
 
-	leafFd, lerr := syscall.Openat(parentFd, base, oPathFlag|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	leafFd, lerr := fs.openAt(parentFd, parentLabel, base, oPathFlag|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if lerr != nil {
 		if errors.Is(lerr, syscall.ENOENT) {
 			return fmt.Errorf("cache: remove %q: %w: %w", rel, ErrNotFound, os.ErrNotExist)
@@ -353,11 +353,11 @@ func (c *Cache) RemoveFile(rel string) error {
 		return fmt.Errorf("cache: inspect %q: %w", rel, lerr)
 	}
 	var st syscall.Stat_t
-	if ferr := syscall.Fstat(leafFd, &st); ferr != nil {
-		_ = syscall.Close(leafFd)
+	if ferr := fs.fstat(leafFd, parentLabel, base, &st); ferr != nil {
+		fs.closeIgnore(leafFd, parentLabel, base)
 		return fmt.Errorf("cache: stat %q: %w", rel, ferr)
 	}
-	if cerr := syscall.Close(leafFd); cerr != nil {
+	if cerr := fs.close(leafFd, parentLabel, base); cerr != nil {
 		return fmt.Errorf("cache: close inspection %q: %w", rel, cerr)
 	}
 	if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {

@@ -927,3 +927,252 @@ func TestStoreTouchFaultAndUnsafe(t *testing.T) {
 	}
 	scRequireErrorCode(t, err, "environment.permission", 3)
 }
+
+func TestStoreRejectsUnsafeWorkspacesAndGitLayout(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"workspaces", "git"} {
+		for _, kind := range []string{"wrong-mode", "special-bit", "symlink", "regular-file"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				st, root, _, _ := scNewStore(t, nil, scFixedNow(scBaseTime))
+				key, _ := aurcache.SearchKey("alpha")
+				snap, _, _ := scSnapshot(t, aurcache.OpSearch, []aur.Package{{Name: "alpha", Version: "1-1"}})
+				if _, err := st.Commit(ctx, aurcache.OpSearch, key, snap, scBaseTime); err != nil {
+					t.Fatalf("seed commit: %v", err)
+				}
+				p := filepath.Join(root, name)
+				switch kind {
+				case "wrong-mode":
+					scEnsurePrivateDir(t, p)
+					if err := os.Chmod(p, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				case "special-bit":
+					scEnsurePrivateDir(t, p)
+					if err := syscall.Chmod(p, 0o2700); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = syscall.Chmod(p, 0o700) })
+				case "symlink":
+					if err := os.Symlink(t.TempDir(), p); err != nil {
+						t.Fatal(err)
+					}
+				case "regular-file":
+					if err := os.WriteFile(p, []byte("unsafe"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := scTreeSnapshot(t, root)
+				_, lerr := st.Load(ctx, aurcache.OpSearch, key)
+				scRequireErrorCode(t, lerr, "environment.permission", 3)
+				if !errors.Is(lerr, aurcache.ErrUnsafeLayout) {
+					t.Fatalf("Load unsafe %s/%s err = %v, want ErrUnsafeLayout", name, kind, lerr)
+				}
+				if after := scTreeSnapshot(t, root); after != before {
+					t.Fatalf("failed Load modified tree for unsafe %s/%s", name, kind)
+				}
+				otherKey, _ := aurcache.SearchKey("beta")
+				_, cerr := st.Commit(ctx, aurcache.OpSearch, otherKey, snap, scBaseTime.Add(time.Second))
+				scRequireErrorCode(t, cerr, "environment.permission", 3)
+				if !errors.Is(cerr, aurcache.ErrUnsafeLayout) {
+					t.Fatalf("Commit unsafe %s/%s err = %v, want ErrUnsafeLayout", name, kind, cerr)
+				}
+				if after := scTreeSnapshot(t, root); after != before {
+					t.Fatalf("failed Commit modified tree for unsafe %s/%s", name, kind)
+				}
+			})
+		}
+	}
+}
+
+func TestStoreAbsentLocksNoCreateLoadAndOfflineRead(t *testing.T) {
+	ctx := context.Background()
+	st, root, _, _ := scNewStore(t, nil, scFixedNow(scBaseTime))
+	scEnsurePrivateDir(t, root)
+	rows := []aur.Package{{Name: "alpha", PackageBase: "alpha", Version: "1-1", Description: "cached"}}
+	searchKey, _ := aurcache.SearchKey("alpha")
+	_, searchBlob, searchDigest := scSnapshot(t, aurcache.OpSearch, rows)
+	scWriteBlob(t, root, searchDigest, searchBlob)
+	scWriteEntry(t, root, scEntryAt(searchKey, searchDigest, int64(len(searchBlob)), scBaseTime, scBaseTime, scBaseTime))
+	infoKey, _ := aurcache.InfoBatchKey([]string{"alpha"})
+	_, infoBlob, infoDigest := scSnapshot(t, aurcache.OpInfo, rows)
+	scWriteBlob(t, root, infoDigest, infoBlob)
+	scWriteEntry(t, root, scEntryAt(infoKey, infoDigest, int64(len(infoBlob)), scBaseTime, scBaseTime, scBaseTime))
+
+	if _, err := os.Lstat(filepath.Join(root, ".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".lock unexpectedly present before read: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "locks")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("locks dir unexpectedly present before read: %v", err)
+	}
+	before := scTreeSnapshot(t, root)
+	loaded, err := st.Load(ctx, aurcache.OpSearch, searchKey)
+	if err != nil || len(loaded.Snapshot.Items) != 1 || loaded.Snapshot.Items[0].Name != "alpha" {
+		t.Fatalf("Load without locks dir = (%+v, %v)", loaded, err)
+	}
+	if after := scTreeSnapshot(t, root); after != before {
+		t.Fatalf("Load without locks dir modified tree")
+	}
+	fake := &svcFakeAUR{}
+	svc := aurcache.NewService(st, fake, scFixedNow(scBaseTime.Add(100*time.Second)), aurcache.ServiceOptions{Offline: true, CacheWrites: true})
+	res, err := svc.Search(ctx, []string{"alpha"})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Name != "alpha" {
+		t.Fatalf("offline Search without locks = (%+v, %v)", res, err)
+	}
+	if len(fake.searchCalls) != 0 {
+		t.Fatalf("offline search called client: %v", fake.searchCalls)
+	}
+	if after := scTreeSnapshot(t, root); after != before {
+		t.Fatalf("offline Search without locks modified tree")
+	}
+	infoRes, err := svc.Info(ctx, []string{"alpha"})
+	if err != nil || len(infoRes.Items) != 1 || infoRes.Items[0].Name != "alpha" {
+		t.Fatalf("offline Info without locks = (%+v, %v)", infoRes, err)
+	}
+	if len(fake.infoCalls) != 0 {
+		t.Fatalf("offline info called client: %v", fake.infoCalls)
+	}
+	if after := scTreeSnapshot(t, root); after != before {
+		t.Fatalf("offline Info without locks modified tree")
+	}
+	for _, absent := range []string{".lock", "locks"} {
+		if _, err := os.Lstat(filepath.Join(root, absent)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read created %s: %v", absent, err)
+		}
+	}
+}
+
+func TestStoreEuid0NoWriteReadsAndCommitDenied(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires euid 0")
+	}
+	ctx := context.Background()
+	st, root, _, _ := scNewStore(t, nil, scFixedNow(scBaseTime))
+	key, _ := aurcache.SearchKey("alpha")
+	snap, _, _ := scSnapshot(t, aurcache.OpSearch, []aur.Package{{Name: "alpha", Version: "1-1"}})
+	_, err := st.Commit(ctx, aurcache.OpSearch, key, snap, scBaseTime)
+	scRequireErrorCode(t, err, "environment.permission", 3)
+	if !errors.Is(err, aurcache.ErrUnsafeLayout) {
+		t.Fatalf("euid0 commit err = %v, want ErrUnsafeLayout", err)
+	}
+	if _, serr := os.Lstat(root); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("euid0 commit created cache root: %v", serr)
+	}
+}
+
+func TestStoreLoadLockBusyMapsEnvironmentLockBusy(t *testing.T) {
+	ctx := context.Background()
+	st, root, _, lk := scNewStore(t, nil, scFixedNow(scBaseTime))
+	key, _ := aurcache.SearchKey("alpha")
+	snap, _, _ := scSnapshot(t, aurcache.OpSearch, []aur.Package{{Name: "alpha", Version: "1-1"}})
+	if _, err := st.Commit(ctx, aurcache.OpSearch, key, snap, scBaseTime); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+	excl, err := lk.AcquireExisting(lk.GlobalMaintenancePath(), locks.Exclusive, locks.Options{Wait: 0, Purpose: "test-hold"})
+	if err != nil {
+		t.Fatalf("hold maintenance lock: %v", err)
+	}
+	defer func() { _ = excl.Release() }()
+	before := scTreeSnapshot(t, root)
+	start := time.Now()
+	_, err = st.Load(ctx, aurcache.OpSearch, key)
+	elapsed := time.Since(start)
+	if !errors.Is(err, locks.ErrBusy) {
+		t.Fatalf("busy Load err = %v, want wraps locks.ErrBusy", err)
+	}
+	ae := scRequireErrorCode(t, err, "environment.lock_busy", 3)
+	if ae.Reason != "cache_maintenance_lock_failed" {
+		t.Fatalf("busy Load reason = %q, want cache_maintenance_lock_failed", ae.Reason)
+	}
+	if elapsed > locks.DefaultShortWait+2*time.Second {
+		t.Fatalf("busy Load waited unboundedly: %s", elapsed)
+	}
+	if after := scTreeSnapshot(t, root); after != before {
+		t.Fatalf("busy Load modified tree")
+	}
+}
+
+func TestStoreBlobLockStrictAndBusyMapping(t *testing.T) {
+	ctx := context.Background()
+	t.Run("corrupt blob commit never chmods existing unsafe blob lock", func(t *testing.T) {
+		st, root, _, lk := scNewStore(t, nil, scFixedNow(scBaseTime))
+		keyA, _ := aurcache.SearchKey("alpha")
+		keyB, _ := aurcache.SearchKey("beta")
+		rows := []aur.Package{{Name: "alpha", Version: "1-1"}}
+		snap, _, digest := scSnapshot(t, aurcache.OpSearch, rows)
+		if _, err := st.Commit(ctx, aurcache.OpSearch, keyA, snap, scBaseTime); err != nil {
+			t.Fatalf("seed commit: %v", err)
+		}
+		blobPath := scBlobPath(root, digest)
+		if err := os.Chmod(blobPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(blobPath, []byte("corrupt existing blob"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(blobPath, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		lockPath, err := lk.CacheResourcePath(locks.ResourceBlob, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Chmod(lockPath, 0o4600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = syscall.Chmod(lockPath, 0o600) })
+		before := scTreeSnapshot(t, root)
+		_, err = st.Commit(ctx, aurcache.OpSearch, keyB, snap, scBaseTime.Add(time.Second))
+		scRequireErrorCode(t, err, "environment.permission", 3)
+		if !errors.Is(err, aurcache.ErrUnsafeLayout) {
+			t.Fatalf("unsafe blob lock commit err = %v, want ErrUnsafeLayout", err)
+		}
+		info, serr := os.Lstat(lockPath)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if info.Sys().(*syscall.Stat_t).Mode&0o7777 != 0o4600 {
+			t.Fatalf("unsafe blob lock mode coerced to %04o", info.Sys().(*syscall.Stat_t).Mode&0o7777)
+		}
+		if got, rerr := os.ReadFile(blobPath); rerr != nil || string(got) != "corrupt existing blob" {
+			t.Fatalf("corrupt blob changed on lock failure: %q / %v", got, rerr)
+		}
+		if after := scTreeSnapshot(t, root); after != before {
+			t.Fatalf("unsafe blob lock commit modified tree")
+		}
+	})
+
+	t.Run("held blob lock maps busy with bounded cancellation", func(t *testing.T) {
+		st, root, _, lk := scNewStore(t, nil, scFixedNow(scBaseTime))
+		scCreateCacheLayout(t, root)
+		key, _ := aurcache.SearchKey("alpha")
+		rows := []aur.Package{{Name: "alpha", Version: "1-1"}}
+		snap, _, digest := scSnapshot(t, aurcache.OpSearch, rows)
+		lockPath, err := lk.CacheResourcePath(locks.ResourceBlob, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held, err := lk.AcquireInExistingRoot(lockPath, locks.Exclusive, locks.Options{Wait: 0, Purpose: "test-hold-blob"})
+		if err != nil {
+			t.Fatalf("hold blob lock: %v", err)
+		}
+		defer func() { _ = held.Release() }()
+		waitCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err = st.Commit(waitCtx, aurcache.OpSearch, key, snap, scBaseTime)
+		elapsed := time.Since(start)
+		ae := scRequireErrorCode(t, err, "environment.lock_busy", 3)
+		if ae.Reason != "cache_blob_lock_failed" {
+			t.Fatalf("blob busy reason = %q, want cache_blob_lock_failed", ae.Reason)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("blob lock wait not bounded: %s", elapsed)
+		}
+		if _, serr := os.Lstat(filepath.Join(root, "entries", "aur-rpc", key+".json")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("entry published despite held blob lock: %v", serr)
+		}
+		if _, serr := os.Lstat(scBlobPath(root, digest)); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("blob published despite held blob lock: %v", serr)
+		}
+	})
+}

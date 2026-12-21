@@ -120,7 +120,7 @@ func openExistingPrivateDirAt(parentFd int, name, label string) (int, bool, erro
 // directories below the cache root without creating missing ones. Unsafe
 // existing layout fails closed with ErrUnsafePath.
 func validateExistingReadOnlyLayout(rootFd int) error {
-	for _, name := range []string{"tmp", "quarantine", "locks", "blobs", "entries"} {
+	for _, name := range []string{"tmp", "quarantine", "locks", "blobs", "entries", "workspaces", "git"} {
 		child, exists, err := openExistingPrivateDirAt(rootFd, name, name)
 		if err != nil {
 			return err

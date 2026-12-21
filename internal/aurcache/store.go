@@ -182,10 +182,33 @@ func (s *Store) mapLockError(op Op, err error, reason string) error {
 }
 
 func mapCacheUnsafe(op Op, err error, reason string) error {
+	if errors.Is(err, cache.ErrLockBusy) {
+		return &Error{
+			Code:      "environment.lock_busy",
+			Operation: operationName(op),
+			Reason:    reason,
+			Err:       err,
+		}
+	}
 	if errors.Is(err, cache.ErrUnsafePath) {
 		return permissionError(op, reason, err)
 	}
 	return ioError(op, reason, err)
+}
+
+func mapCacheBlobLockError(op Op, err error) error {
+	if errors.Is(err, cache.ErrLockBusy) {
+		return &Error{
+			Code:      "environment.lock_busy",
+			Operation: operationName(op),
+			Reason:    "cache_blob_lock_failed",
+			Err:       err,
+		}
+	}
+	if errors.Is(err, cache.ErrUnsafePath) {
+		return permissionError(op, "cache_blob_lock_failed", err)
+	}
+	return ioError(op, "cache_blob_lock_failed", err)
 }
 
 // Load reads and validates one cached snapshot for op/key.
@@ -632,7 +655,7 @@ func (s *Store) commitMany(ctx context.Context, op Op, items []pendingCommit, no
 		if err := ctx.Err(); err != nil {
 			return nil, cancelledError(op, err)
 		}
-		entry, err := s.commitOneLocked(op, c, prepared[i])
+		entry, err := s.commitOneLocked(ctx, op, c, prepared[i])
 		if err != nil {
 			return nil, err
 		}
@@ -641,8 +664,8 @@ func (s *Store) commitMany(ctx context.Context, op Op, items []pendingCommit, no
 	return results, nil
 }
 
-func (s *Store) commitOneLocked(op Op, c *cache.Cache, pc preparedCommit) (cacheentry.Entry, error) {
-	if err := s.publishBlob(op, c, pc.digest, pc.blob); err != nil {
+func (s *Store) commitOneLocked(ctx context.Context, op Op, c *cache.Cache, pc preparedCommit) (cacheentry.Entry, error) {
+	if err := s.publishBlob(ctx, op, c, pc.digest, pc.blob); err != nil {
 		return cacheentry.Entry{}, err
 	}
 	scanned, blobSizes, err := s.scanAURClass(op)
@@ -719,57 +742,60 @@ func (s *Store) inspectExistingBlob(op Op, digest string) (blobInspection, strin
 	}
 }
 
-func (s *Store) publishBlob(op Op, c *cache.Cache, digest string, blob []byte) error {
-	lockPath, err := s.lk.CacheResourcePath(locks.ResourceBlob, digest)
-	if err != nil {
-		return ioError(op, "blob_lock_path_failed", err)
-	}
+func (s *Store) publishBlob(ctx context.Context, op Op, c *cache.Cache, digest string, blob []byte) error {
+	ctx = nonNilContext(ctx)
 	for attempt := 0; attempt < 3; attempt++ {
-		blobLock, err := s.lk.AcquireInExistingRoot(
-			lockPath,
-			locks.Exclusive,
-			locks.Options{Wait: locks.DefaultShortWait, Purpose: "cache-blob"},
-		)
+		if err := ctx.Err(); err != nil {
+			return cancelledError(op, err)
+		}
+		// One strict per-digest blob lock is held across inspection, quarantine,
+		// and publication. QuarantineIfCorruptLocked re-verifies under the same
+		// held lock without reacquiring it, so there is no handoff window or
+		// self-deadlock and stale corruption never quarantines valid bytes.
+		unlock, err := c.AcquireBlobLock(ctx, digest)
 		if err != nil {
-			return s.mapLockError(op, err, "cache_blob_lock_failed")
+			return mapCacheBlobLockError(op, err)
 		}
 		state, reason, inspectErr := s.inspectExistingBlob(op, digest)
 		if inspectErr != nil {
-			_ = blobLock.Release()
+			unlock()
 			return inspectErr
 		}
 		switch state {
 		case blobValid:
-			_ = blobLock.Release()
+			unlock()
 			return nil
 		case blobMissing:
 			shard := "blobs/sha256/" + digest[:2]
 			if err := c.EnsurePrivateDir(shard); err != nil {
-				_ = blobLock.Release()
+				unlock()
 				if errors.Is(err, cache.ErrUnsafePath) {
 					return permissionError(op, "unsafe_blob_layout", err)
 				}
 				return ioError(op, "ensure_blob_shard_failed", err)
 			}
 			if err := c.WriteFileAtomic(blobRelPath(digest), blob, 0o400); err != nil {
-				_ = blobLock.Release()
+				unlock()
 				if errors.Is(err, cache.ErrUnsafePath) {
 					return permissionError(op, "unsafe_blob_layout", err)
 				}
 				return ioError(op, "write_blob_failed", err)
 			}
-			_ = blobLock.Release()
+			unlock()
 			return nil
 		case blobCorrupt:
-			_ = blobLock.Release()
-			if _, qerr := c.Quarantine(digest, reason); qerr != nil {
-				if errors.Is(qerr, cache.ErrNotFound) {
-					continue
-				}
+			_, moved, qerr := c.QuarantineIfCorruptLocked(digest, reason)
+			unlock()
+			if qerr != nil {
 				if errors.Is(qerr, cache.ErrUnsafePath) {
 					return permissionError(op, "unsafe_blob_layout", qerr)
 				}
 				return ioError(op, "quarantine_blob_failed", qerr)
+			}
+			if !moved {
+				// The blob was replaced with valid bytes (or removed) while
+				// this lock was held; re-inspect on the next attempt.
+				continue
 			}
 			continue
 		}

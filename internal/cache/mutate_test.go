@@ -76,13 +76,13 @@ func newOpsTestCache(t *testing.T, ops *FSOps) (*Cache, string) {
 
 func TestDefaultFSOpsAndZeroValueDefaults(t *testing.T) {
 	ops := DefaultFSOps()
-	if ops.OpenAt == nil || ops.Write == nil || ops.Fchmod == nil || ops.Fsync == nil ||
+	if ops.OpenAt == nil || ops.Write == nil || ops.Fchmod == nil || ops.Fstat == nil || ops.Fsync == nil ||
 		ops.FsyncDir == nil || ops.Close == nil || ops.RenameAt == nil || ops.UnlinkAt == nil || ops.Random == nil {
 		t.Fatalf("DefaultFSOps has nil fields: %+v", ops)
 	}
 	resolved := resolveFSOps(&FSOps{})
-	if resolved.OpenAt == nil || resolved.Write == nil || resolved.Fchmod == nil || resolved.Fsync == nil ||
-		resolved.FsyncDir == nil || resolved.Close == nil || resolved.RenameAt == nil ||
+	if resolved.OpenAt == nil || resolved.Write == nil || resolved.Fchmod == nil || resolved.Fstat == nil ||
+		resolved.Fsync == nil || resolved.FsyncDir == nil || resolved.Close == nil || resolved.RenameAt == nil ||
 		resolved.UnlinkAt == nil || resolved.Random == nil {
 		t.Fatalf("resolveFSOps(zero) has nil fields: %+v", resolved)
 	}
@@ -338,6 +338,11 @@ func TestWriteFileAtomicSuccessModesAndTrace(t *testing.T) {
 		requireTraceNoHostPaths(t, rec.calls, root)
 		for _, tc := range rec.calls {
 			if tc.Err != nil {
+				if tc.Op == "openat" && errors.Is(tc.Err, syscall.ENOENT) &&
+					tc.Dir == "entries/aur-rpc" && strings.HasSuffix(tc.Path, ".json") {
+					// Destination leaf inspection of an absent destination.
+					continue
+				}
 				t.Fatalf("successful WriteFileAtomic trace has error call: %+v", tc)
 			}
 		}
@@ -1082,6 +1087,238 @@ func TestMutationHelpersClosedAndUnsafeRoot(t *testing.T) {
 		}
 		if err := c.RemoveFile("entries/x"); !errors.Is(err, ErrUnsafePath) {
 			t.Fatalf("RemoveFile err = %v, want ErrUnsafePath", err)
+		}
+	})
+}
+
+func TestLeafInspectionRoutedThroughFSOps(t *testing.T) {
+	prepare := func(t *testing.T, ops *FSOps) (*Cache, string) {
+		t.Helper()
+		root := testRoot(t)
+		c, err := Open(root, Config{MaxBlobSize: 1 << 20, FSOps: ops})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		if err := c.EnsurePrivateDir("entries/aur-rpc"); err != nil {
+			t.Fatalf("EnsurePrivateDir: %v", err)
+		}
+		return c, root
+	}
+
+	t.Run("trace records successful leaf inspection", func(t *testing.T) {
+		rec := &traceRecorder{}
+		c, root := prepare(t, &FSOps{Trace: rec.record})
+		rel := "entries/aur-rpc/leaf.json"
+		if err := c.WriteFileAtomic(rel, []byte("first"), 0o600); err != nil {
+			t.Fatalf("first WriteFileAtomic: %v", err)
+		}
+		rec.reset()
+		if err := c.WriteFileAtomic(rel, []byte("second"), 0o600); err != nil {
+			t.Fatalf("overwrite WriteFileAtomic: %v", err)
+		}
+		requireTraceNoHostPaths(t, rec.calls, root)
+		openIdx := requireTraceFind(t, rec.calls, "leaf openat O_PATH", func(fc FSCall) bool {
+			return fc.Op == "openat" && fc.Dir == "entries/aur-rpc" && fc.Path == "leaf.json" &&
+				fc.Flags&oPathFlag != 0 && fc.Err == nil
+		})
+		fstatIdx := requireTraceFind(t, rec.calls, "leaf fstat", func(fc FSCall) bool {
+			return fc.Op == "fstat" && fc.Dir == "entries/aur-rpc" && fc.Path == "leaf.json" && fc.Err == nil
+		})
+		closeIdx := requireTraceFind(t, rec.calls, "leaf close", func(fc FSCall) bool {
+			return fc.Op == "close" && fc.Dir == "entries/aur-rpc" && fc.Path == "leaf.json" && fc.Err == nil
+		})
+		if !(openIdx < fstatIdx && fstatIdx < closeIdx) {
+			t.Fatalf("leaf inspection order open=%d fstat=%d close=%d", openIdx, fstatIdx, closeIdx)
+		}
+	})
+
+	t.Run("WriteFileAtomic leaf OpenAt fault", func(t *testing.T) {
+		root := testRoot(t)
+		rec := &traceRecorder{}
+		def := DefaultFSOps()
+		injected := errors.New("injected leaf openat failure")
+		ops := def
+		ops.Trace = rec.record
+		ops.OpenAt = func(dirfd int, name string, flags int, mode uint32) (int, error) {
+			if flags&oPathFlag != 0 {
+				return -1, injected
+			}
+			return def.OpenAt(dirfd, name, flags, mode)
+		}
+		c, err := Open(root, Config{MaxBlobSize: 1 << 20, FSOps: &ops})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := c.EnsurePrivateDir("entries/aur-rpc"); err != nil {
+			t.Fatal(err)
+		}
+		rec.reset()
+		err = c.WriteFileAtomic("entries/aur-rpc/leaf.json", []byte("payload"), 0o600)
+		if !errors.Is(err, injected) {
+			t.Fatalf("err = %v, want injected", err)
+		}
+		requireTraceFind(t, rec.calls, "failing leaf openat", func(fc FSCall) bool {
+			return fc.Op == "openat" && fc.Dir == "entries/aur-rpc" && fc.Path == "leaf.json" &&
+				fc.Flags&oPathFlag != 0 && errors.Is(fc.Err, injected)
+		})
+		if _, serr := os.Lstat(filepath.Join(root, "entries/aur-rpc/leaf.json")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("destination created despite leaf open fault: %v", serr)
+		}
+		if names := dirNames(t, filepath.Join(root, "tmp")); len(names) != 0 {
+			t.Fatalf("temp left after leaf open fault: %v", names)
+		}
+	})
+
+	t.Run("WriteFileAtomic leaf Fstat fault", func(t *testing.T) {
+		root := testRoot(t)
+		rec := &traceRecorder{}
+		def := DefaultFSOps()
+		injected := errors.New("injected leaf fstat failure")
+		ops := def
+		ops.Trace = rec.record
+		ops.Fstat = func(fd int, st *syscall.Stat_t) error { return injected }
+		c, err := Open(root, Config{MaxBlobSize: 1 << 20, FSOps: &ops})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := c.EnsurePrivateDir("entries/aur-rpc"); err != nil {
+			t.Fatal(err)
+		}
+		// Make the destination exist so leaf open succeeds before fstat.
+		if err := os.WriteFile(filepath.Join(root, "entries/aur-rpc/leaf.json"), []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rec.reset()
+		err = c.WriteFileAtomic("entries/aur-rpc/leaf.json", []byte("payload"), 0o600)
+		if !errors.Is(err, injected) {
+			t.Fatalf("err = %v, want injected", err)
+		}
+		requireTraceFind(t, rec.calls, "failing leaf fstat", func(fc FSCall) bool {
+			return fc.Op == "fstat" && fc.Dir == "entries/aur-rpc" && fc.Path == "leaf.json" &&
+				errors.Is(fc.Err, injected)
+		})
+		if got, rerr := os.ReadFile(filepath.Join(root, "entries/aur-rpc/leaf.json")); rerr != nil || string(got) != "keep" {
+			t.Fatalf("destination changed after leaf fstat fault: %q / %v", got, rerr)
+		}
+		if names := dirNames(t, filepath.Join(root, "tmp")); len(names) != 0 {
+			t.Fatalf("temp left after leaf fstat fault: %v", names)
+		}
+	})
+
+	t.Run("WriteFileAtomic leaf Close fault", func(t *testing.T) {
+		root := testRoot(t)
+		rec := &traceRecorder{}
+		def := DefaultFSOps()
+		injected := errors.New("injected leaf close failure")
+		ops := def
+		ops.Trace = rec.record
+		c, err := Open(root, Config{MaxBlobSize: 1 << 20, FSOps: &ops})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := c.EnsurePrivateDir("entries/aur-rpc"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "entries/aur-rpc/leaf.json"), []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ops.Close = func(fd int) error {
+			_ = def.Close(fd)
+			return injected
+		}
+		rec.reset()
+		err = c.WriteFileAtomic("entries/aur-rpc/leaf.json", []byte("payload"), 0o600)
+		if !errors.Is(err, injected) {
+			t.Fatalf("err = %v, want injected", err)
+		}
+		requireTraceFind(t, rec.calls, "failing leaf close", func(fc FSCall) bool {
+			return fc.Op == "close" && fc.Dir == "entries/aur-rpc" && fc.Path == "leaf.json" &&
+				errors.Is(fc.Err, injected)
+		})
+		if got, rerr := os.ReadFile(filepath.Join(root, "entries/aur-rpc/leaf.json")); rerr != nil || string(got) != "keep" {
+			t.Fatalf("destination changed after leaf close fault: %q / %v", got, rerr)
+		}
+	})
+
+	t.Run("RemoveFile leaf faults", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			op    string
+			apply func(ops *FSOps, def FSOps, injected error)
+		}{
+			{
+				name: "OpenAt",
+				op:   "openat",
+				apply: func(ops *FSOps, def FSOps, injected error) {
+					ops.OpenAt = func(dirfd int, name string, flags int, mode uint32) (int, error) {
+						if flags&oPathFlag != 0 {
+							return -1, injected
+						}
+						return def.OpenAt(dirfd, name, flags, mode)
+					}
+				},
+			},
+			{
+				name: "Fstat",
+				op:   "fstat",
+				apply: func(ops *FSOps, def FSOps, injected error) {
+					ops.Fstat = func(fd int, st *syscall.Stat_t) error { return injected }
+				},
+			},
+			{
+				name: "Close",
+				op:   "close",
+				apply: func(ops *FSOps, def FSOps, injected error) {
+					ops.Close = func(fd int) error {
+						_ = def.Close(fd)
+						return injected
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := testRoot(t)
+				rec := &traceRecorder{}
+				def := DefaultFSOps()
+				ops := def
+				ops.Trace = rec.record
+				c, err := Open(root, Config{MaxBlobSize: 1 << 20, FSOps: &ops})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				if err := c.EnsurePrivateDir("entries"); err != nil {
+					t.Fatal(err)
+				}
+				rel := "entries/victim.json"
+				if err := os.WriteFile(filepath.Join(root, rel), []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				injected := errors.New("injected remove " + tc.op)
+				ops.Trace = rec.record
+				tc.apply(&ops, def, injected)
+				rec.reset()
+				err = c.RemoveFile(rel)
+				if !errors.Is(err, injected) {
+					t.Fatalf("RemoveFile err = %v, want injected", err)
+				}
+				requireTraceFind(t, rec.calls, "failing remove leaf "+tc.op, func(fc FSCall) bool {
+					return fc.Op == tc.op && fc.Dir == "entries" && fc.Path == "victim.json" &&
+						errors.Is(fc.Err, injected)
+				})
+				if got, rerr := os.ReadFile(filepath.Join(root, rel)); rerr != nil || string(got) != "keep" {
+					t.Fatalf("file changed/removed after leaf %s fault: %q / %v", tc.op, got, rerr)
+				}
+				for _, fc := range rec.calls {
+					if fc.Op == "unlinkat" {
+						t.Fatalf("unlinkat called after leaf %s fault: %+v", tc.op, fc)
+					}
+				}
+			})
 		}
 	})
 }
