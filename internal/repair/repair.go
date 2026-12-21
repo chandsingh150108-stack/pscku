@@ -235,6 +235,15 @@ type Options struct {
 	// state/cache is read.
 	Confirm Confirmer
 
+	// OnExecutionStart is called once after confirmation accepts and before
+	// execution begins. Nil is ignored.
+	OnExecutionStart func()
+
+	// OnExecutionFinish is called exactly once after execution has started,
+	// with nil on success or the final returned repair error, after inner
+	// lock/cleanup defers have finalized. Nil is ignored.
+	OnExecutionFinish func(err error)
+
 	// LockTimeout bounds lock acquisition. Zero fails fast (nonblocking).
 	LockTimeout time.Duration
 
@@ -389,7 +398,7 @@ func ValidateResolution(r string) error {
 func validateResolution(r string) error { return ValidateResolution(r) }
 
 // Run executes the explicitly selected repair actions.
-func Run(ctx context.Context, opts Options) (*Result, error) {
+func Run(ctx context.Context, opts Options) (result *Result, finalErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -437,7 +446,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	result := &Result{
+	result = &Result{
 		Repaired:               []ActionRecord{},
 		AcknowledgedOperations: []string{},
 		CheckOnly:              cfg.CheckOnly,
@@ -479,6 +488,19 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	if err := askConfirmation(ctx, cfg.Confirm, preview); err != nil {
 		return nil, err
+	}
+
+	// Execution is now authorized. Invoke the start hook once before any
+	// state/cache action, then register an outer finalizer so the finish hook
+	// observes the final returned error after all inner closure/lock/cleanup
+	// defers have completed.
+	if cfg.OnExecutionStart != nil {
+		cfg.OnExecutionStart()
+	}
+	if cfg.OnExecutionFinish != nil {
+		defer func() {
+			cfg.OnExecutionFinish(finalErr)
+		}()
 	}
 
 	// Execute state actions under the short exclusive state lock, revalidating
