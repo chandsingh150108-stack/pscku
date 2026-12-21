@@ -674,7 +674,13 @@ func (a *App) cmdPackageMutation(ctx context.Context, inv *invocation, command s
 		return outcome{fail: stalePlanFailure(command, inv.opts.PlanDigest, second.plan.PlanDigest, "plan_digest_mismatch")}
 	}
 	finalPlan := second.plan
+	return a.executeOfficialMutation(ctx, inv, command, req, finalPlan)
+}
 
+// executeOfficialMutation performs the actual helper boundary for a validated
+// real package mutation. It runs only after all gates, confirmation,
+// revalidation, digest checks, request validation, and the elevation gate.
+func (a *App) executeOfficialMutation(ctx context.Context, inv *invocation, command string, req plannerbridge.Request, finalPlan *plannerbridge.Plan) outcome {
 	var action elevation.Action
 	var elevOperands []string
 	switch req.Operation {
@@ -695,15 +701,56 @@ func (a *App) cmdPackageMutation(ctx context.Context, inv *invocation, command s
 		return outcome{fail: newFailure(errs.CodeElevationUnavailable, "fixed helper elevation boundary is not configured", "real package mutations require the fixed pscku helper elevation client", nil, errs.ExitConfig)}
 	}
 	streams := elevation.Streams{Stdin: a.deps.StdinFile, Stderr: a.deps.StderrFile}
+
+	// Actual-operation boundary: all gates, confirmation, revalidation,
+	// digest checks, request validation, and the elevation gate have passed.
+	// Start records are written before capturing the operation start clock so
+	// their write time is excluded from duration_ms. Logging is non-fatal.
+	targetCount := planTargetCount(finalPlan)
+	sess := inv.logSession()
+	sess.commandStart(command, targetCount)
+	sess.transactionStart(command, targetCount)
+	started := a.now()
 	elevRes, runErr := a.deps.Elevation.Run(ctx, elevReq, streams)
+
+	var fail *appFailure
+	result := "success"
+	errorCode := ""
 	if runErr != nil {
-		return outcome{fail: mapError(runErr)}
+		fail = mapError(runErr)
+		result, errorCode = classifyFinishResult(runErr)
+	} else if elevRes.ExitCode != 0 {
+		fail = newFailure(errs.CodeTransactionFailed, "package transaction failed", "inspect the package manager state before retrying", map[string]any{"helper_exit_code": elevRes.ExitCode}, errs.ExitRuntime)
+		result = "failure"
+		errorCode = errs.CodeTransactionFailed
 	}
-	if elevRes.ExitCode != 0 {
-		return outcome{fail: newFailure(errs.CodeTransactionFailed, "package transaction failed", "inspect the package manager state before retrying", map[string]any{"helper_exit_code": elevRes.ExitCode}, errs.ExitRuntime)}
+	ended := a.now()
+	durationMS := elapsedMS(started, ended)
+	exitCode := includeExitCode(elevRes.ExitCode, runErr)
+	sess.transactionFinish(command, targetCount, result, errorCode, durationMS, exitCode)
+	sess.commandFinish(command, targetCount, result, errorCode, durationMS)
+
+	if fail != nil {
+		return outcome{fail: fail}
 	}
 	return outcome{
 		data:     buildCompletedData(finalPlan, command),
 		warnings: planWarningList(finalPlan),
 	}
+}
+
+// planTargetCount returns the number of resolved plan nodes whose action is
+// install, upgrade, or remove. It is nil-safe.
+func planTargetCount(plan *plannerbridge.Plan) int {
+	if plan == nil {
+		return 0
+	}
+	count := 0
+	for _, node := range plan.Nodes {
+		switch node.Action {
+		case plannerbridge.ActionInstall, plannerbridge.ActionUpgrade, plannerbridge.ActionRemove:
+			count++
+		}
+	}
+	return count
 }
