@@ -342,8 +342,8 @@ All timestamps are UTC.
 
 **Must-fix blockers**
 
-- Residual contract drift in the test strategy: the old "six-name allowlist"
-  wording, a `path` field acceptance case, missing `error_code` coverage on the
+- Residual contract drift in the test strategy: the old fixed-basename
+  allowlist wording, a `path` field acceptance case, missing `error_code` coverage on the
   four extended events, approximate limit names, and conflated preview versus
   under-lock budget outcomes.
 - Tests had to remain deterministic and offline without real TTY, root,
