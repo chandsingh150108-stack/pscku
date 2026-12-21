@@ -25,11 +25,11 @@ present in v0.3.0; where they differ, the v0.3 limitations below apply.
 | External source registry | `source add`, `source list`, `source remove`, `source enable`, `source disable` | Strict local registry and managed public-key operations, with shared persistent per-source locks used by lifecycle commands and online external commits, trust cleanup on failed add, and exact-ID-confirmed removal of registry entry, durable state, and keyring. |
 | External metadata | `search`, `info` with `--source external` or `--source auto` | Read-only, verified signed-manifest metadata (`pscku.manifest.v1`) through the configured registry. Search/info expose package identity only (`description: null`); online loads verify detached OpenPGP signatures, persist `pscku.source.state.v1` state plus content-addressed manifest/signature blobs, reject revision rollback/equivocation, and support offline cached replay and online transport-fallback labels. No artifact download or installation. |
 | AUR metadata | `aur search`, `aur info`; global `search`/`info` with AUR source or class | Read-only, advisory AUR RPC v5 metadata backed by a disposable normalized cache: online reuse within a fixed 300-second TTL, live refresh on miss/expiry/clock rollback, transport-only fallback to a valid stale entry (`offline:false, stale:true`), and strict offline replay of valid cached entries (`offline:true, stale:true`). Missing/corrupt offline entries fail `offline.metadata_unavailable`. Empty/error results are never cached; `aur review`/`aur build` never use this cache. |
-| Cache lifecycle | `cache status`, `cache verify`, `cache prune [--dry-run]` | `cache status` and `cache verify` are read-only, zero-write inspections of the disposable pscku cache; `cache verify` reports bounded findings as `cache.corrupt` (exit 1). `cache prune --dry-run` is a zero-write, no-prompt preview; real `cache prune` requires interactive stdin+stderr TTYs, prompts default **No**, accepts no `--yes`, refuses euid 0 (including `--dry-run`), and removes only allowlisted temp/quarantine/corrupt cache metadata and orphan/unreferenced blobs plus LRU-evicted AUR entries to the fixed 256 MiB class cap. Cache commands never load config/profile/offline env, never touch network, pacman, state, approvals, keyrings, or workspaces. |
+| Cache lifecycle | `cache status`, `cache verify`, `cache prune [--dry-run]` | `cache status` and `cache verify` are read-only, zero-write inspections of the disposable pscku cache; they never read config/registry/state or create locks, and `cache verify` validates top-level metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` without descending their contents and reports bounded findings as `cache.corrupt` (exit 1). `cache prune --dry-run` is a no-prompt, no-write preview; `cache prune` (real and `--dry-run`) performs a bounded read-only state-reference snapshot and may shared-open an existing state `locks/state.lock` read-only, releasing it before cache scanning, but never writes/modifies/deletes state, approvals, consents, keyrings, or source state. Real `cache prune` requires interactive stdin+stderr TTYs, prompts default **No**, accepts no `--yes`, refuses euid 0 (including `--dry-run`), revalidates each planned leaf (identity/type/mode/owner/nlink/size/content digest+allowlist) before unlink, aborts `plan_changed` on drift/swap (unsafe layout `environment.permission`), skips confirmed vanished items with an actual summary, and removes only allowlisted temp/quarantine/corrupt cache metadata and orphan/unreferenced blobs plus LRU-evicted AUR entries to the fixed 256 MiB class cap. All cache commands never load config/profile/offline env and never touch network, pacman, or workspaces contents; `cache status`/`verify`/`prune` read cache areas and may shared-open existing cache `.lock` files read-only. |
 | AUR review and build | `aur review`, `aur build` | `aur review` fetches an exact commit into a fresh controlled workspace, renders files/diff/risks over interactive stdin+stderr TTYs, requires typing `approve`, and writes durable `pscku.aur.approval.v1` records at `<state>/pscku/v1/approvals/<approval-key>.json`. `aur build` requires a matching approval, resolves `.SRCINFO` build/check dependencies against an administrator-provisioned rootfs, and runs fixed `/usr/bin/bwrap` with seccomp, namespaces, tmpfs limits, timeout, and a fresh output directory. Network is disabled unless per-invocation `--allow-network` receives interactive TTY confirmation recorded as `AUR_BUILD_NETWORK` consent. Success reports validated artifact metadata only (`filename`, `sha256`, `size`); temporary output is cleaned up and nothing is installed. Neither reads nor falls back to cached AUR metadata; offline review/build fail `source.unavailable`. |
 | AUR/external installation | `aur install`, external artifacts | Not available. `aur install` fails closed with `policy.verified_staging_unavailable`; external manifests/tools do not download or install artifacts. Official-only mutations remain the only install path. |
 | Diagnostics | `doctor` | Local, read-only, offline checks of host, tools, config, pacman paths/lock, registry, state, permissions, helper path, and elevation tool presence. |
-| Recovery | `repair` | Idempotent, confirmation-gated maintenance of pscku-owned state and cache only; `--cache-maintenance` protects manifest/signature blobs referenced by `pscku.source.state.v1` records and blobs referenced by valid AUR cache entries, accepts legacy and new `entries/aur-rpc` records, safely validates the optional legacy/known source-locks directory, never evicts AUR entries to the cap, and recomputes `usage.json`. |
+| Recovery | `repair` | Idempotent, confirmation-gated maintenance of pscku-owned state and cache only; `--cache-maintenance` protects manifest/signature blobs referenced by `pscku.source.state.v1` records and blobs referenced by valid AUR cache entries, accepts legacy and new `entries/aur-rpc` records (strict new aur-rpc metadata/bounds with legacy top-level v0.2 tolerance), fails closed on non-exact/hardlinked/special existing locks and only chmods new lock fds, safely validates the optional legacy/known source-locks directory, never evicts AUR entries to the cap, and recomputes `usage.json`. |
 
 See [`docs/usage.md`](docs/usage.md) for exact operands, options, examples,
 JSON shapes, source-selection decision rules, manifest/state/approval schemas,
@@ -196,12 +196,21 @@ expectations.
   commits; cached AUR metadata never satisfies `review.required` or changes
   approval hashes.
 - Cache lifecycle is explicit and not configurable: `cache status` and
-  `cache verify` are read-only zero-write; `cache prune` requires interactive
+  `cache verify` are read-only zero-write and never read config/registry/state
+  or create locks; `cache prune` (real and `--dry-run`) snapshots state
+  references read-only and may shared-open an existing state `locks/state.lock`
+  read-only (never creating it), releasing it before cache scanning, but never
+  writes/modifies/deletes state. `cache prune` requires interactive
   confirmation (default **No**) and is refused for euid 0 even with `--dry-run`.
-  There is no `cache clear`, no `--yes` for prune, no configurable cache budget
-  or eviction policy, and no new `pscku.config.v1` keys. `cache` commands never
-  load config/profile/offline env and never touch network, pacman, state,
-  approvals, or workspaces.
+  Real prune revalidates each planned leaf (identity/type/mode/owner/nlink/
+  size/content digest+allowlist) before unlink; drift/swap aborts
+  `cancelled`/`plan_changed` (unsafe layout `environment.permission`),
+  confirmed vanished items are skipped, and the summary reports actual
+  removals. There is no `cache clear`, no `--yes` for prune, no configurable
+  cache budget or eviction policy, and no new `pscku.config.v1` keys. All
+  `cache` commands never load config/profile/offline env and never touch
+  network, pacman, or workspaces; they read cache areas and may shared-open
+  existing cache `.lock` files read-only.
 - The AUR cache key is a SHA-256 digest of a low-entropy query term: keys avoid
   plaintext terms in filenames/metadata but are not cryptographic secrecy against
   an attacker who can read the cache and brute-force candidate terms. Cached
@@ -237,7 +246,8 @@ expectations.
   filesystem; no network-filesystem lock semantics are claimed. Persistent locks
   are never unlinked; read-only commands (`cache status`, `cache verify`,
   offline replay, `cache prune --dry-run`) never create cache roots,
-  directories, or lock files.
+  directories, or lock files (cache prune may shared-open existing read-only
+  cache/state locks and releases the state lock before cache scanning).
 - Isolated GPG verification homedir/input files and the compiled seccomp cBPF
   filter are fresh private `0700`/`0600` `O_EXCL` temporary artifacts in the OS
   temporary directory, removed after use. They are intentionally not under

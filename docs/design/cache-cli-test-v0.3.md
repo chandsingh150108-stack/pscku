@@ -46,9 +46,13 @@ documents specify the same CLI contract.
 2. Cached AUR metadata is advisory only. It never establishes review,
    approval, build eligibility, an installation source, or trust. `aur review`,
    `aur build`, and `aur install` never read, write, or fall back to this cache.
-3. `cache status` and `cache verify` are read-only and zero-write.
-   `cache prune --dry-run` is read-only and zero-write. `cache prune` without
-   `--dry-run` is mutating and requires interactive confirmation (+TTY).
+3. `cache status` and `cache verify` are read-only and zero-write and never
+   read config/registry/state or create locks. `cache prune --dry-run` is
+   no-write/no-prompt. `cache prune` (real and `--dry-run`) takes only a bounded
+   read-only state-reference snapshot and may shared-open an existing state
+   `locks/state.lock` read-only (released before cache scanning), but never
+   modifies durable state; real `cache prune` requires interactive confirmation
+   (+TTY).
 4. `cache` commands never load configuration or profiles, never read
    `PSCKU_CONFIG`/`PSCKU_PROFILE`/`PSCKU_OFFLINE` behavior, never perform network
    access, never elevate, never touch pacman databases/`db.lck`/keyring/cache,
@@ -57,7 +61,10 @@ documents specify the same CLI contract.
 5. `aur search`, `aur info`, and the explicit `--source aur` AUR class are
    cache-backed online and replay the cache offline. Global `search`/`info`
    auto-mode keeps existing source-order, warning, and fallback rules, with the
-   AUR class using cached/offline data when valid. `aur review`/`aur build`
+   AUR class using cached/offline data when valid; auto-mode upstream AUR query
+   failures become warnings/skips, while cache commit/touch errors,
+   `cache.limit`, unsafe cache root/layout (`environment.permission`), and
+   context cancellation are fatal whole-command errors. `aur review`/`aur build`
    remain live-only and fail `source.unavailable` (exit `3`) offline.
 6. Cache keys, entry/blob validation, privacy rules, fixed caps, and lock
    ordering are owned by `cache-offline-v0.3.md`; the CLI MUST NOT weaken them.
@@ -133,10 +140,15 @@ All existing help forms apply to the new group:
   `pscku help cache..status`) are `usage.invalid_argument` (exit `2`).
 - Help/version short-circuits follow existing `cliargs` behavior: once the
   command path is valid, `-h`/`--help` prints help and exits `0` without
-  loading configuration, accessing cache/state, or validating other
-  flags/operands (`pscku cache prune --help --bogus` is help, exit `0`).
-  `--version` prints version and exits `0`. An unknown command/group path still
-  fails before help (`pscku cache bogus --help` is `usage.unknown_command`).
+  loading configuration, accessing cache/state, or validating other flags/
+  unknown options and duplicate/conflict checks (`pscku cache prune --help
+  --bogus` is help, exit `0`). By contrast, `--version`, the `version` command,
+  and the `help` command still fail on unknown options or earlier syntax errors
+  (`--version --bogus`, `version --bogus`, `help cache.verify --bogus` keep
+  `usage.unknown_flag`, exit `2`). An unknown command/group path still fails
+  before help (`pscku cache bogus --help` is `usage.unknown_command`). Dotted
+  `cache.verify` is a `help` topic only: top-level `pscku cache.verify` is
+  `usage.unknown_command` while `pscku help cache.verify` works as documented.
 - Help JSON output is `command: "help"`, `data:
   {"topic":"<canonical topic>","text":"<help text>"}`, matching existing
   behavior. Human help is written to stdout with empty stderr.
@@ -159,8 +171,10 @@ For deterministic failures, cache subcommands validate in this order:
 4. Operand rejection (`usage.invalid_argument`, exit `2`).
 5. For real `cache prune` only: interactive TTY/`--no-input` gate
    (`consent.required`, exit `5`) before scanning cache/state content.
-6. Cache/state path resolution, validation, lock acquisition, preview/scan,
-   prompt (real prune after preview), execution, and I/O error mapping.
+6. Cache/state path resolution, validation, lock acquisition, read-only
+   state-reference snapshot (cache prune real/dry-run; shared existing state
+   lock only), preview/scan, prompt (real prune after preview), execution, and
+   I/O error mapping.
 
 For `aur search`/`aur info` and global `search`/`info` with the AUR class:
 
@@ -525,6 +539,11 @@ On any finding or incomplete scan, the envelope is `ok:false`, `data:null`, and
   Any scan depth/entry limit or `LifecycleMaxReadBytes = 1 GiB`
   (`VerifyMaxBytes` denotes the same bound) hit sets `incomplete_scan:true`
   and returns `cache.corrupt` even with `findings:[]`.
+- Verify validates top-level metadata of `workspaces/`, `git/`, `tmp/`, and
+  `quarantine/` (known directory list includes them), but does NOT descend
+  their contents and does not count them toward verify scan limits/findings.
+  Status retains bounded full-tree area accounting; prune uses closed
+  allowlists/recursion.
 - Unsafe cache root itself fails `environment.permission` (exit `3`), not
   `cache.corrupt`. Unsafe layouts/entries/symlinks inside the root produce
   findings and `cache.corrupt`. State-referenced unreferenced blobs are not
@@ -571,15 +590,23 @@ Success (exit `0`) for both dry-run and confirmed real execution:
   protect them (entry-referenced blobs are not deletion candidates and are not
   counted), and `remaining_*` is live class accounting after (or predicted
   after) actions; LRU eviction fields (`evicted_aur_*`) are separate from
-  orphan-blob fields.
+  orphan-blob fields. Both dry-run and real prune take only a bounded read-only
+  state-reference snapshot (shared existing state lock only, released before
+  cache scanning). Before unlink real prune revalidates leaf identity/type/
+  mode/owner/nlink/size/content digest and allowlist; drift/swap aborts
+  `cancelled` (exit 5) reason `plan_changed` (unsafe layout
+  `environment.permission`), vanished confirmed items are skipped, and the
+  summary reports actual removals. Quarantine allowlists accept production
+  `q-<12hex>-<unixnano>-<8hex>` (`cache.Quarantine` emits 8 hex), legacy
+  `q-<12hex>-<unixnano>-<4hex>`, and repair `q-<16hex>`.
 - `cache prune` never returns `data` on failure; deletion/lock/state failures
   use the error table in Section 6 and never claim success for partial work. A
-  `cache.corrupt` prune failure uses
-  `details:{"operation":"cache.prune","incomplete_scan":true,
-  "scanned_entries":<int>,"scan_limit":10000,"read_limit":1073741824}`.
-  Preview/confirmation drift aborts `cancelled` (exit 5) with
-  `details:{"operation":"cache.prune","reason":"plan_changed"}` before any
-  deletion.
+  `cache.corrupt` prune failure (including incomplete state-reference snapshot)
+  uses `details:{"operation":"cache.prune","incomplete_scan":true,
+  "scanned_entries":<int>,"scan_limit":10000,"read_limit":1073741824}` with the
+  observed scanned_entries. Preview/confirmation drift aborts `cancelled`
+  (exit 5) with `details:{"operation":"cache.prune","reason":"plan_changed"}`
+  before any deletion.
 
 ## 6. Exit statuses and error codes
 
@@ -860,24 +887,24 @@ indicate the owning tests; cross-package rows are integration/contract tests.
 | --- | --- | --- | --- |
 | L1 | `cache status` | Absent; valid; shared blobs; legacy+new entries; corrupt entries; over-cap; dangling/missing blobs; symlinks/hardlinks; scan limit/depth truncation. | Exit 0 including findings/over_cap/truncated; exact data shape/counts/lower-bound semantics; no blob hashing/snapshot parsing; zero-write tree snapshot. |
 | L2 | `cache status` | Unsafe cache root/known directories/lock or permission errors. | `environment.permission` exit 3 fail closed, no reads/writes; no lock creation. |
-| L3 | `cache verify` | Absent/clean/new+legacy valid entries/shared blobs; each closed finding code (corrupt blob hash, invalid entry JSON/schema/key/path/bounds/ref/size, invalid snapshot JSON/schema/bounds, unexpected entry, unsafe symlink/layout); findings ordering/cap 256; state-referenced unreferenced blob not a finding. | Clean exit 0 exact data; findings `cache.corrupt` exit 1 exact details/order/cap/no content; zero writes/no quarantine/lock create; no false orphan finding. |
+| L3 | `cache verify` | Absent/clean/new+legacy valid entries/shared blobs; each closed finding code (corrupt blob hash, invalid entry JSON/schema/key/path/bounds/ref/size, invalid snapshot JSON/schema/bounds, unexpected entry, unsafe symlink/layout); findings ordering/cap 256; state-referenced unreferenced blob not a finding; opaque `workspaces`/`git`/`tmp`/`quarantine` top-level metadata only. | Clean exit 0 exact data; findings `cache.corrupt` exit 1 exact details/order/cap/no content; zero writes/no quarantine/lock create; no false orphan finding; opaque dirs not descended/counted toward scan limits/findings. |
 | L4 | `cache verify` | Limits: >10,000 entries, depth>16, >1 GiB rehash budget. | `incomplete_scan:true` + `cache.corrupt` exit 1 even with no findings; no silent clean/truncation; zero writes. |
-| L5 | `cache prune --dry-run` | Fixture with temp (incl. `db.lck` sentinel/symlink), quarantine entries (files/dirs/symlink/nested), corrupt legacy+new entries, orphan blobs, state-protected blobs, shared blobs, over-cap AUR entries; absent cache; truncated scan; unsafe path/corrupt state. | Exit 0 predictions equal eventual real summary; zero writes/no lock/temp/state-lock create/no prompt/no stdin read; protected/state/pacman/workspaces/git/locks/`.lock`/usage/unknown preserved; truncated/unsafe errors map correctly. |
-| L6 | `cache prune` real | Same fixture with confirmation; default-No decline/EOF/invalid; confirmation y/yes; absent cache; lock busy; corrupt state/source state; deletion I/O fault; repeat run idempotency. | Only after y/yes; exclusive maintenance lock, read-only state refs, re-plan under lock; exact deletion categories/LRU/cap/remaining accounting; `state.corrupt` 1 on bad state before changes; `environment.lock_busy` 3 no changes; `io.error` 1 partial idempotent retry; second run zero removals; state/pacman byte-identical. |
+| L5 | `cache prune --dry-run` | Fixture with temp (incl. `db.lck` sentinel/symlink), quarantine entries (production 8-hex, legacy 4-hex, repair `q-<16hex>`, files/dirs/symlink/nested), corrupt legacy+new entries, orphan blobs, state-protected blobs, shared blobs, over-cap AUR entries; absent cache; truncated scan; unsafe path/corrupt state. | Exit 0 predictions equal eventual real summary; bounded read-only state snapshot/shared existing state lock only; no cache/state writes/no lock/temp creation/no prompt/no stdin read; protected/state/pacman/workspaces/git/locks/`.lock`/usage/unknown preserved; truncated/unsafe errors map correctly. |
+| L6 | `cache prune` real | Same fixture with confirmation; default-No decline/EOF/invalid; confirmation y/yes; absent cache; lock busy; corrupt state/source state; leaf drift/swap and vanished-confirmed race; deletion I/O fault; repeat run idempotency. | Only after y/yes; exclusive maintenance lock, bounded read-only state refs (released before scanning), re-plan under lock; per-leaf revalidation identity/type/mode/owner/nlink/size/content digest+allowlist; drift/swap aborts cancelled `plan_changed` (unsafe layout `environment.permission`) with no deletion; vanished confirmed skipped with actual summary; exact deletion categories/LRU/cap/remaining accounting; `state.corrupt` 1 on bad state before changes; `environment.lock_busy` 3 no changes; `io.error` 1 partial idempotent retry; second run zero removals; state/pacman byte-identical. |
 | L7 | Prune protection | Accepted source-state manifest/signature blobs (including shared digest with orphan), unresolved operation artifact/workspace, active pins/leases, expired pins. | Protected blobs/workspaces never deleted and counted; state tree unchanged; expired non-protected references handled per state rules. |
-| L8 | Repair compatibility | Existing repair cache tests + new aur-rpc fixtures: valid new entry accepted; valid referenced snapshot blob protected; corrupt new entry JSON/schema/key/path and missing/size-mismatched blob quarantined with existing reasons; snapshot schema-bounds-bad entry preserved by repair (validated by verify/prune corrupt classification); repair never evicts to cap; state/source protection/lock ordering unchanged; usage schema unchanged. | Existing tests pass unchanged; exact quarantine `q-<16hex>`/reason schema; no cap eviction; no pacman/state mutation; no snapshot parsing in repair. |
+| L8 | Repair compatibility | Existing repair cache tests + new aur-rpc fixtures: valid new entry accepted; valid referenced snapshot blob protected; corrupt new entry JSON/schema/key/path and missing/size-mismatched blob quarantined with existing reasons; snapshot schema-bounds-bad entry preserved by repair (validated by verify/prune corrupt classification); repair never evicts to cap; state/source protection/lock ordering unchanged; usage schema unchanged; strict new aur-rpc metadata/bounds with legacy v0.2 tolerance; unsafe existing locks fail closed and only new lock fds are chmodded. | Existing tests pass unchanged; exact quarantine `q-<16hex>`/reason schema; strict new metadata/bounds/legacy tolerance; fail-closed lock validation; no cap eviction; no pacman/state mutation; no snapshot parsing in repair. |
 
 ### 9.4 App/CLI contract (`internal/app`)
 
 | ID | Scenario | Key assertions |
 | --- | --- | --- |
-| A1 | Cache grammar/help/version: all help forms, `--json` help data, unknown/missing subcommand, extra operands, `--` operands, unknown/inapplicable flags, duplicates/conflicts, boolean `=value`. | Exit codes/codes per Sections 2/3/6; help/version exit 0 without config/cache access; missing subcommand emits `usage.missing_argument` with command/details `cache`; unknown command `command:null` where unresolved; canonical command field on resolved errors. |
-| A2 | No config loading: malformed/missing `PSCKU_CONFIG`, invalid `PSCKU_PROFILE`/`PSCKU_OFFLINE`, malformed user config/registry present; cache commands succeed/behave independent; rejected `--config`/`--no-config`/`--profile` exit 2; AUR metadata still loads config/reports config errors. | Cache commands never read config/registry/state; AUR config errors unchanged; tree snapshot no config access writes. |
+| A1 | Cache grammar/help/version: all help forms, `--json` help data, unknown/missing subcommand, extra operands, `--` operands, unknown/inapplicable flags, duplicates/conflicts, boolean `=value`, `--help --bogus` vs `--version/version/help --bogus`, top-level `cache.verify`. | Exit codes/codes per Sections 2/3/6; `--help` on valid path exits 0 ignoring unknown flags; `--version`/`version`/`help` unknown flags fail `usage.unknown_flag`; help/version never load config/cache; missing subcommand emits `usage.missing_argument` with command/details `cache`; top-level `cache.verify` unknown while `help cache.verify` works; unknown command `command:null` where unresolved; canonical command field on resolved errors. |
+| A2 | No config loading: malformed/missing `PSCKU_CONFIG`, invalid `PSCKU_PROFILE`/`PSCKU_OFFLINE`, malformed user config/registry present; cache commands succeed/behave independent; rejected `--config`/`--no-config`/`--profile` exit 2; AUR metadata still loads config/reports config errors. | Cache commands never load config/profile/offline env and never modify state; `cache status`/`verify` never read state; `cache prune` takes only a bounded read-only state snapshot and shared existing state lock (released before cache scanning); AUR config errors unchanged; tree snapshot shows no config access writes and no state/cache modification. |
 | A3 | `cache status`/`verify`: absent/present/corrupt/truncated/unsafe JSON+human exact shapes/tables, exit 0/1/3, quiet/verbose/color/NO_COLOR, stdout/stderr separation, zero-write snapshots, stdin unread. | Exact data/details/exit/human templates; `--no-input` accepted; no writes; no lock creation; no secret/content leaks. |
 | A4 | `cache prune` gates: non-TTY stdin, non-TTY stderr, `--no-input` on TTY, euid-0 (real+dry-run) before reads/prompt; TTY confirm `y`/`yes`/`Y`/`YES`, decline `n`, Empty, EOF, overlong, `maybe`; `--json` prompt on stderr/one envelope; dry-run TTY-free successful; euid-0 precedence with operands vs non-root usage precedence. | `consent.required`/`cancelled`/`policy.root_execution_denied`/`usage.invalid_argument` exact exit/codes/order; stdin read count 0 when gated; exact preview/prompt/default No; no changes on cancel/deny; zero writes dry-run. |
 | A5 | `cache prune` execution: lock busy (held exclusive lock via temp file/fake seam, including busy after confirmation), corruption state, deletion fault; preview summary equals data summary; idempotent retry; sentinel/state/pacman unchanged; exit codes. | `environment.lock_busy` 3, `state.corrupt` 1, `io.error` 1, `environment.permission` 3; no success on failure; exact JSON/human summary; no unlink lock; no writes to state/pacman. |
-| A6 | `aur search`/`info` online cache behavior with fake client: miss→fetch→commit→fresh response; second call hit zero client; expired/rollback refresh; multi-term/batch key use; empty/missing/ambiguous no cache; invalid term/target exit 2 before cache/network/dirs; transport fallback labels/old timestamp/no rewrite; non-transport no fallback/no write; touch rules. | Exact freshness fields/modes/age; client call counts/queries; never raw terms in errors/entry data; cache files modes/valid; failure no partial data; rollback stale/age null. |
-| A7 | Offline AUR/global modes: `aur search/info --offline` replay success + miss/corrupt failure; explicit `--source aur --offline`; effective config `network.offline`; auto offline search valid cache contributes vs missing warning `source.unavailable` skip/success; auto offline info valid contributes / unresolved `offline.metadata_unavailable`; zero client calls/writes; unsafe cache root `environment.permission`; valid cached info resolution errors. | Exact success/flags/freshness; exact error codes/details (`operation`/`offline:true`, auto info existing details); warning code/message; zero tree writes/no dirs/locks; cached `package.not_found`/`choice.required`; no review/build cache use. |
+| A6 | `aur search`/`info` online cache behavior with fake client: miss→fetch→commit→fresh response; second call hit zero client; expired/rollback refresh; duplicate search terms (client called per supplied position/order, cache ops at most once per unique key); multi-term/batch key use; empty/missing/ambiguous no cache; auto-mode upstream failure warning/skip vs fatal commit/touch/limit/permission/cancellation; invalid term/target exit 2 before cache/network/dirs; transport fallback labels/old timestamp/no rewrite; non-transport no fallback/no write; touch rules. | Exact freshness fields/modes/age; client call counts/queries including duplicates/order; cache op counts per unique key; auto warnings vs fatal whole-command errors exact; never raw terms in errors/entry data; cache files modes/valid; failure no partial data; rollback stale/age null. |
+| A7 | Offline AUR/global modes: `aur search/info --offline` replay success + miss/corrupt failure; explicit `--source aur --offline`; effective config `network.offline`; auto offline search valid cache contributes vs missing warning `source.unavailable` skip/success; auto offline info valid contributes / unresolved `offline.metadata_unavailable`; zero client calls/writes; unsafe cache root `environment.permission` (fatal even in auto); valid cached info resolution errors. | Exact success/flags/freshness; exact error codes/details (`operation`/`offline:true`, auto info existing details); warning code/message; zero tree writes/no dirs/locks; cached `package.not_found`/`choice.required`; no review/build cache use. |
 | A8 | Error mapping/privacy: map every new code/exit (`cache.corrupt`, `cache.limit`, `state.corrupt`, `environment.lock_busy`, `environment.permission`, `io.error`, `offline.metadata_unavailable`, `consent.required`, `cancelled`, `policy.root_execution_denied`, usage errors); human error/hint format; JSON failure envelope exact keys; secret/term/target sentinels absent from all output/details/warnings. | Exact codes/exits; `data:null`, error details object; no raw terms/targets/descriptions/secrets in stdout/stderr/JSON; canonical `cache.corrupt`/`cache.limit` not mapped to `state.corrupt`; repair still maps state.corrupt. |
 | A9 | Root read-only admission: euid seam for cache status/verify and AUR metadata with user-owned/writable/symlink cache paths → denied before content reads; root-owned non-writable path cases via unit path checks; mutating cache prune/aur denied before reads/config; admitted path doesn't change root rules for other commands. | Exact denial code/details/order; no stdout data; no stdin reads; no cache/state/network writes. |
 | A10 | Human output: freshness note for cached/offline/search/info table; cache status/verify/prune templates; `--quiet` retention; `--verbose` stderr details only; color precedence; JSON mode no human tables/summary. | Exact line templates under fixed fixtures; requested data never suppressed; no ANSI with NO_COLOR/JSON; stderr/stdout separation. |
@@ -945,10 +972,16 @@ indicate the owning tests; cross-package rows are integration/contract tests.
 7. **Legacy cache/repair compatibility:** legacy top-level
    `entries/<name>.json` remain readable by verify/prune/repair and are never
    created or LRU-evicted. All existing repair cache/source-state/locking/
-   combined-action tests must pass without fixture rewrites. Quarantine layout
-   `q-<16hex>`, reason schema, `usage.json` schema, source-state protection,
-   and optional legacy source-locks validation remain unchanged. Repair does
-   not enforce the AUR cap or parse snapshot schema/bounds.
+   combined-action tests must pass without fixture rewrites. New
+   `entries/aur-rpc/<64hex>.json` entries enforce strict metadata/bounds (exact
+   `0600` single-link owner, no special bits, 16 KiB/8 MiB bounds) while legacy
+   top-level entries preserve v0.2 tolerance (`0600` blobs, RFC3339Nano/offset
+   timestamps, legacy key tokens); repair lock acquisition fails closed on
+   non-exact/hardlinked/special existing locks and only chmods newly created
+   lock fds. Quarantine layout `q-<16hex>`, reason schema, `usage.json` schema,
+   source-state protection, and optional legacy source-locks validation remain
+   unchanged. Repair does not enforce the AUR cap or parse snapshot
+   schema/bounds.
 8. **External-source and package-system compatibility:** external source
    registry/manifests/signatures/state/offline replay/transport-fallback labels/
    source-state blob protection and existing external tests remain unchanged.
@@ -1025,10 +1058,10 @@ notes; do not paste secrets):
 | 9 | Same env: `./dist/pscku --json cache prune` with stdin non-TTY (`< /dev/null`) and with `--no-input` | Exit 5 `consent.required`; `data:null`; no prompt on stderr in non-TTY; no cache/state writes. |
 | 10 | Same env: `./dist/pscku --json cache prune --yes`; `./dist/pscku --json cache status --offline`; `./dist/pscku --json cache status --config /nonexistent` | Each exit 2 `usage.unsupported_flag`; valid command field where resolved; no config/cache reads. |
 | 11 | Same env: `./dist/pscku --json --offline aur search foo` and `./dist/pscku --json --offline aur info alpha` | Exit 3 `offline.metadata_unavailable`; details `operation`/`offline:true`; no query terms in output; zero cache/state dirs created. |
-| 12 | Same env: `./dist/pscku --json help cache`, `help cache status`, `cache.verify --help`, `cache prune --help`; `./dist/pscku --json cache bogus` | Help exit 0 topics `cache`/`cache.status`/`cache.verify`/`cache.prune` with expected text; unknown subcommand exit 2 `usage.unknown_command`. |
+| 12 | Same env: `./dist/pscku --json help cache`, `help cache status`, `help cache.verify`, `cache verify --help`, `cache prune --help`; `./dist/pscku --json cache bogus` | Help exit 0 topics `cache`/`cache.status`/`cache.verify`/`cache.prune` with expected text; unknown subcommand exit 2 `usage.unknown_command`. |
 | 13 | Built-binary e2e fixture replay (covered by `E4`; run via `go test -count=1 ./internal/e2e -run 'Cache|AUR'` or full suite) | Offline replay exit 0 with `offline:true,stale:true` and byte-identical cache/state tree; miss/corrupt exit 3; no shim calls. |
-| 14 | Optional cross-build: `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/pscku` and same for `./cmd/pscku-helper` | Both exit 0; report as cross-build only, not native execution. |
-| 15 | Repository hygiene checks: `git status --short`, `git diff --name-only`, `go list -m all`, `git diff -- docs/design/cache-offline-v0.3.md` | Only intended v0.3 files changed; no new module dependencies (stdlib + `pscku`); docs touchpoints updated; no config schema change; tests/fixtures contain no live network endpoint dependency. |
+| 14 | arm64 cross-build: `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/pscku` and same for `./cmd/pscku-helper` | Both exit 0; report as cross-build only, not native arm64 execution (verify step 6 reports 0.3.0 on the host build). |
+| 15 | Repository hygiene checks: `git status --short`, `git diff --name-only`, `go list -m all`, `git diff -- docs/design/cache-audit-resolutions.md docs/design/cache-offline-v0.3.md docs/design/cache-cli-test-v0.3.md` | Only intended v0.3 files changed; no new module dependencies (stdlib + `pscku`); docs touchpoints updated; no config schema change; review all three design docs for conflicting stale examples (`17408` checked_bytes, 4-hex-only quarantine IDs, `cache.verify --help` typo, missing `limit:"scan"` or prune `read_limit`, stale no-state wording) and confirm none remain; tests/fixtures contain no live network endpoint dependency. |
 
 - The release notes MUST explicitly state what was not verified (no live AUR
   network/real HTTP TLS, no real git/pacman/makepkg/gpg/bwrap/sudo/helper/root,

@@ -17,9 +17,13 @@ transport-only stale fallback, and strict offline replay (missing/corrupt
 entries still fail `offline.metadata_unavailable`); Git workspaces still have
 no persistent cache (`aur review`/`build` offline fail `source.unavailable`;
 `aur review`/`build`/`install` never use the AUR metadata cache); cache
-commands never load config/profile/offline environment, `cache status`/`verify`
-and `cache prune --dry-run` are zero-write, and euid-0 `cache prune` (including
-dry-run) is refused; euid-0 online AUR metadata runs in no-cache-write mode.
+commands never load config/profile/offline environment and never modify state;
+`cache status`/`verify` never read config/registry/state or create locks,
+`cache prune` (real and `--dry-run`) performs only a bounded read-only
+state-reference snapshot (shared existing state lock only, released before
+cache scanning), `cache prune --dry-run` is no-write/no-prompt, and euid-0
+`cache prune` (including dry-run) is refused; euid-0 online AUR metadata runs
+in no-cache-write mode.
 Build logs are not streamed (sandbox child stdout/stderr is discarded and
 temporary output/artifacts are cleaned after metadata reporting); the seccomp
 filter is a fixed deny-list compiled only for `amd64`/`arm64`; there is no
@@ -43,14 +47,30 @@ All cache subcommands reject `--offline`, `--config`, `--no-config`,
 operation options (`usage.unsupported_flag`, exit `2`). Parseable `--json`
 outcomes emit one `pscku.output.v1` envelope; `pscku cache` without a
 subcommand is `usage.missing_argument` (exit `2`) with details
-`command:"cache"`. `cache status` and `cache verify` are read-only zero-write;
-`cache prune --dry-run` is zero-write/no-prompt; real `cache prune` requires
-interactive stdin+stderr TTYs without `--no-input`, prints a preview, prompts
-default **No**, rejects `--yes`, and aborts `cancelled` with reason
-`plan_changed` if replanned items changed. Ordinary reads/offline replay/verify
-never quarantine or write cache entries/blobs; only explicit `cache prune`
-deletes allowlisted items and `repair --cache-maintenance` quarantines corrupt
-cache metadata/blobs. Fixed v0.3 limits (not configurable): 256 MiB class cap,
+`command:"cache"`. `cache status` and `cache verify` are read-only zero-write
+and never read config/registry/state or create locks; `cache verify` validates
+top-level metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` without
+descending their contents or counting them toward scan limits/findings.
+`cache prune` (real and `--dry-run`) takes a bounded read-only state-reference
+snapshot and may shared-open an existing state `locks/state.lock` read-only,
+releasing it before cache scanning, but never modifies state/approvals/consents/
+keyrings/source state; `--dry-run` is no-prompt/no-write. Real `cache prune`
+requires interactive stdin+stderr TTYs without `--no-input`, prints a preview,
+prompts default **No**, rejects `--yes`, revalidates each planned leaf
+(identity/type/mode/owner/nlink/size/content digest+allowlist) before unlink,
+aborts `cancelled` with reason `plan_changed` on drift/swap (unsafe layout
+`environment.permission`), and skips confirmed vanished items with an actual
+summary. `cache prune` deletes only allowlisted items and never quarantines;
+quarantine allowlists for prune accept production
+`q-<12hex>-<unixnano>-<8hex>` (`cache.Quarantine` emits 8 hex), legacy 4-hex,
+and repair `q-<16hex>`. Ordinary reads/offline replay/status/verify/dry-run
+never quarantine, modify, or delete cache entries/blobs and never write
+cache/state; only explicit `cache prune` deletes allowlisted items and
+`repair --cache-maintenance` quarantines corrupt cache metadata/blobs. The one
+narrow online exception is cache commit, which may quarantine a pre-existing
+corrupt blob at the same digest path under the strict per-blob lock before
+replacement with newly verified bytes. Fixed v0.3 limits (not configurable):
+256 MiB class cap,
 8 MiB per entry, 16 KiB entry record, 300 s online TTL, 60 s touch interval,
 10,000 lifecycle scan entries/16 depth, 1 GiB (`1073741824`) verify read budget,
 and 256 verify findings.
@@ -154,11 +174,15 @@ pscku help [command...]
 - Options may appear before or after the command path and before `--`. `--` ends
   option parsing. Operands after `--` are still validated; `--` does not make a
   flag-looking or path-like operand legal.
-- `-h`/`--help` and `--version` are resolved after the command path is known. A
-  valid command with `--help` prints its help and exits `0` without validating
-  other flags/operands or loading config. `pscku unknown --help` is still an
-  unknown-command error. `--version` prints version information and exits `0`
-  without loading config.
+- `-h`/`--help`, `--version`, `version`, and `help` are resolved after the
+  command path is known. `-h`/`--help` after a valid command path (including
+  root) prints help and exits `0`, ignoring other flags/unknown options and
+  duplicate/conflict checks (`pscku cache prune --help --bogus` is help, exit
+  `0`); `pscku unknown --help` is still an unknown-command error. By contrast,
+  `--version`, the `version` command, and the `help` command still fail on
+  unknown options or earlier syntax errors (`--version --bogus`, `version
+  --bogus`, `help cache.verify --bogus` keep `usage.unknown_flag`, exit `2`).
+  Help and version never load config or access the cache.
 - **Help grammar:** accepted forms are `pscku help` (root), space-separated paths
   such as `pscku help source add`, `pscku help aur review`, and
   `pscku help cache status`, canonical dotted token form such as
@@ -256,9 +280,9 @@ resolution or elevation.
 | `aur review <pkgbase>` | One AUR package base | Writes approval state after interactive review | Displays all files and diff for an exact commit; requires typed `approve`; noninteractive runs cannot create approval. |
 | `aur build <pkgbase>` | One AUR package base | Builds in unprivileged sandbox | Requires valid approval for exact pkgbase+commit; fixed `bwrap`; network off unless `--allow-network` with TTY confirmation; never installs. |
 | `aur install <pkgbase>` | One AUR package base | Refused in v1 | Separate explicit install step; always fails closed with `policy.verified_staging_unavailable` (`5`) until root-side staged verification exists. |
-| `cache status` | None | Read-only, zero-write | Bounded lstat-only inventory of the disposable pscku cache (`aur_rpc` class and six regular-file areas); never returns `cache.corrupt` for findings; no network/config/state access. |
-| `cache verify` | None | Read-only, zero-write | Bounded full integrity verification of canonical blobs, entries, and snapshots; findings/incomplete scan fail `cache.corrupt` (1); no quarantine or lock/dir creation; no state access. |
-| `cache prune [--dry-run]` | None | Mutating unless `--dry-run` | Explicit interactive-TTY-confirmed deletion of allowlisted temp/quarantine/corrupt cache metadata, orphan/non-state-protected blobs, and LRU AUR entries to the 256 MiB cap; `--dry-run` is zero-write preview; euid 0 refused including dry-run; no `--yes`; never touches pacman/state/approvals/keyrings/workspaces/git/usage/locks except creating missing cache `.lock` inside existing private root for real prune. |
+| `cache status` | None | Read-only, zero-write | Bounded lstat-only inventory of the disposable pscku cache (`aur_rpc` class and six regular-file areas); never returns `cache.corrupt` for findings; no network/config/state access or lock creation. |
+| `cache verify` | None | Read-only, zero-write | Bounded full integrity verification of canonical blobs, entries, and snapshots; validates top-level metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` without descending/counting their contents; findings/incomplete scan fail `cache.corrupt` (1); no quarantine or lock/dir creation; no state access. |
+| `cache prune [--dry-run]` | None | Mutating unless `--dry-run` | Explicit interactive-TTY-confirmed deletion of allowlisted temp/quarantine/corrupt cache metadata, orphan/non-state-protected blobs, and LRU AUR entries to the 256 MiB cap; `--dry-run` is no-prompt/no-write preview; both real and dry-run take a bounded read-only state-reference snapshot (shared existing state lock only, released before cache scanning) and never modify state; euid 0 refused including dry-run; no `--yes`; revalidates each leaf before unlink, aborts `plan_changed` on drift/swap, reports actual summary, modifies no state/approvals/keyrings/workspaces contents/git contents/usage/locks contents, never touches pacman, and only creates a missing cache `.lock` inside an existing private root for real prune. |
 | `repair` | None (action flags) | Mutates pscku-owned state | Idempotent pscku-owned recovery/acknowledgment only; confirmation required; `--cache-maintenance` accepts legacy+new AUR cache entries, protects valid AUR-entry/source-state referenced blobs, quarantines corrupt cache metadata, never evicts to cap; never touches pacman DB/locks/package files. |
 | `doctor` | None | Read-only | Local diagnostics only; no network, writes, elevation, or mutation. |
 | `version` | None | Read-only | Prints version information; no config load. |
@@ -748,19 +772,29 @@ install as separate gates. `install` never consults the AUR.
 - **No quarantine on ordinary read/verify (v0.3):** ordinary cache reads,
   offline replay, `cache status`, `cache verify`, and `cache prune --dry-run`
   never quarantine, modify, or delete cache entries/blobs and never write cache
-  state. A missing or content-corrupt entry is a cache miss online (never
-  served/fallback/quarantined) or `offline.metadata_unavailable` offline; unsafe
-  layout maps `environment.permission` (`3`). Explicit bulk maintenance is
-  `pscku repair --cache-maintenance` (confirmation-gated quarantine/usage
-  recompute; accepts legacy and new AUR entries, protects valid AUR-entry and
-  source-state referenced blobs, never evicts AUR entries to the cap) and
-  `pscku cache prune` (explicit interactive default-No confirmation; allowlisted
-  deletion/repair of corrupt cache metadata/temp/quarantine/orphan blobs and LRU
-  eviction of valid AUR entries to the 256 MiB cap; `--dry-run` zero-write).
-  Both hold the exclusive cache maintenance lock, fail closed on corrupt/unsafe
-  state, never touch pacman cache/DB/`db.lck`/keyring/package files, and never
-  delete `workspaces/`/`git/`/`locks/`/`usage.json` (prune creates a missing
-  cache `.lock` only inside an existing private root for real execution).
+  state; `cache status`/`verify` never read state, while `cache prune` (real
+  and `--dry-run`) performs only a bounded read-only state-reference snapshot
+  and may shared-open an existing state `locks/state.lock` read-only (releasing
+  it before cache scanning), never modifying state/approvals/consents/keyrings/
+  source state. A missing or content-corrupt entry is a cache miss online
+  (never served/fallback/quarantined) or `offline.metadata_unavailable`
+  offline; unsafe layout maps `environment.permission` (`3`). Explicit bulk
+  maintenance is `pscku repair --cache-maintenance` (confirmation-gated
+  quarantine/usage recompute; accepts legacy and new AUR entries, protects
+  valid AUR-entry and source-state referenced blobs, never evicts AUR entries
+  to the cap; new `entries/aur-rpc/<64hex>.json` entries enforce strict
+  metadata/bounds—exact `0600` single-link owner, no special bits, 16 KiB/8 MiB
+  bounds—while legacy top-level entries retain v0.2 tolerance for `0600` blobs,
+  RFC3339Nano/offset timestamps, and legacy key tokens; lock acquisition fails
+  closed on non-exact/hardlinked/special existing locks and only chmods newly
+  created lock fds) and `pscku cache prune` (explicit interactive default-No
+  confirmation; allowlisted deletion of corrupt cache metadata/temp/quarantine/
+  orphan blobs and LRU eviction of valid AUR entries to the 256 MiB cap;
+  `--dry-run` no-write/no-prompt). Both hold the exclusive cache maintenance
+  lock, fail closed on corrupt/unsafe state, never touch pacman cache/DB/
+  `db.lck`/keyring/package files, and never delete `workspaces/`/`git/`/
+  `locks/`/`usage.json` (prune creates a missing cache `.lock` only inside an
+  existing private root for real execution).
 - `repair` never deletes/modifies pacman's `db.lck`, pacman sync/local databases,
   pacman cache/log/keyring, package files, or any host package state; it never
   elevates, runs `pacman` mutations, downgrades, or retries an uncertain
@@ -833,15 +867,23 @@ pscku cache prune [--dry-run] [options]
   details `"cache"`; unknown subcommand/help topic is `usage.unknown_command`
   (`2`); inapplicable known flags are `usage.unsupported_flag` (`2`); unknown
   flags are `usage.unknown_flag` (`2`); repeated/conflicting flags are
-  `usage.conflict` (`2`). `-h`/`--help` wins on a valid command path (for
-  example `cache prune --help --bogus` is help, exit `0`); `--version --bogus`
-  keeps the unknown-flag error.
+  `usage.conflict` (`2`). `-h`/`--help` after a valid command path prints help
+  and exits `0`, ignoring other flags/unknown options (`cache prune --help
+  --bogus` is help, exit `0`); `--version`, the `version` command, and the
+  `help` command still fail on unknown options (`--version --bogus`, `version
+  --bogus`, `help cache.verify --bogus` keep `usage.unknown_flag`). Dotted
+  cache paths are valid `help` topics only: top-level `pscku cache.verify` is
+  `usage.unknown_command` while `pscku help cache.verify` works.
 - Cache subcommands never load configuration/profiles/registry and never read
   `PSCKU_CONFIG`/`PSCKU_PROFILE`/`PSCKU_OFFLINE`; invalid or missing values are
-  irrelevant. They perform no network/client calls, no elevation, no
-  pacman/db.lck/keyring/log access, no state/approval/consent/source-state
-  writes, and never touch `workspaces/`, `git/`, `usage.json`, existing lock
-  files, or unknown cache names. Their fixed limits are not configurable: AUR
+  irrelevant. All cache commands never modify state, approvals, consents,
+  keyrings, or source state; `cache status`/`verify` never read state, and
+  `cache prune` (real and `--dry-run`) performs only a bounded read-only
+  state-reference snapshot (shared existing state lock if present, released
+  before cache scanning). They perform no network/client calls, no elevation,
+  no pacman/db.lck/keyring/log access, and never touch `workspaces/`, `git/`,
+  `usage.json`, existing lock files (except shared read-only open), or unknown
+  cache names. Their fixed limits are not configurable: AUR
   class cap 256 MiB (`268435456`), per-entry combined 8 MiB (`8388608`), entry
   record 16 KiB (`16384`), lifecycle scan 10,000 entries/depth 16, verify read
   budget 1 GiB (`1073741824`), and verify findings cap 256.
@@ -892,9 +934,13 @@ pscku cache prune [--dry-run] [options]
   `blob_unsafe`, `blob_digest_mismatch`, `snapshot_invalid_json`,
   `snapshot_schema`, `snapshot_bounds`, `unexpected_entry`, `unsafe_symlink`,
   `layout_unsafe`; paths relative/sanitized/bounded; ordered by path then code;
-  capped at 256 with `findings_truncated:true`. Verify never reads state and
-  never reports unreferenced blobs as findings, never quarantines, and never
-  writes or creates locks.
+  capped at 256 with `findings_truncated:true`. Verify validates top-level
+  metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` (known directory
+  list includes them) but does not descend their contents or count them toward
+  verify scan limits/findings; status retains bounded full-tree area accounting
+  and prune uses closed allowlists/recursion. Verify never reads state and never
+  reports unreferenced blobs as findings, never quarantines, and never writes or
+  creates locks.
 - **`cache prune`:** `--dry-run` uses shared existing cache `.lock`/state
   `locks/state.lock` only if present (never creates), skips state snapshot when
   cache root is absent, no prompt/TTY, predicted summary. Real prune previews
@@ -910,15 +956,22 @@ pscku cache prune [--dry-run] [options]
   taken, state lock released before cache scanning/deletion, re-plan under
   exclusive lock; any new/changed item aborts `plan_changed` (`5`) before
   deletion; confirmed absent items skipped; absent cache after confirmation
-  returns success `exists:false` zeros creating nothing. Closed allowlists and
-  protections follow `cache-offline-v0.3.md` section 8.4/R6: temp only
-  `pscku-tmp-<32lowerhex>` (preserve `db.lck`/unknown), quarantine cache
-  `q-<12hex>-<unixnano>-<4hex>`/repair `q-<16hex>`, corrupt recognized legacy/
-  new entry metadata (not unsafe layout), unreferenced non-state-protected
-  canonical `0400` orphan blobs, and LRU AUR entry eviction only when live class
-  bytes exceed 256 MiB; legacy/external entries and state-protected blobs are
-  never evicted/deleted; online prune never touches nonallowlisted/pacman/state/
-  workspaces/git/locks/usage. Summary data is exactly
+  returns success `exists:false` zeros creating nothing. Immediately before
+  each unlink real prune revalidates leaf identity/type/mode/owner/nlink/size/
+  content digest and the allowlist; drift/swap aborts `cancelled`/`plan_changed`
+  (unsafe layout `environment.permission`), vanished confirmed items are skipped
+  and the summary reports actual removals. Closed allowlists and protections
+  follow `cache-offline-v0.3.md` section 8.4/R6: temp only
+  `pscku-tmp-<32lowerhex>` (preserve `db.lck`/unknown), production cache
+  quarantine `q-<12hex>-<unixnano>-<8hex>` (`cache.Quarantine` emits 8 hex),
+  legacy cache `q-<12hex>-<unixnano>-<4hex>`/repair `q-<16hex>`, corrupt
+  recognized legacy/new entry metadata/symlinks (not unsafe layout),
+  unreferenced non-state-protected canonical `0400` orphan blobs, and LRU AUR
+  entry eviction only when live class bytes exceed 256 MiB; legacy/external
+  entries and state-protected blobs are never evicted/deleted; online prune
+  never touches nonallowlisted/pacman/state/workspaces/git/locks/usage.
+  State-reference snapshot incomplete errors carry observed `scanned_entries`
+  plus state scan/read limits. Summary data is exactly
   `{"dry_run":bool,"exists":bool,"summary":{"temp_files","temp_bytes",
   "quarantine_entries","quarantine_bytes","corrupt_entries",
   "corrupt_entry_bytes","orphan_blobs","orphan_blob_bytes",
@@ -1241,7 +1294,11 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   and `cache prune` never load configuration/profiles/registry and never read
   `PSCKU_CONFIG`/`PSCKU_PROFILE`/`PSCKU_OFFLINE`; invalid/missing values are
   irrelevant, and `--offline`/config/profile/root/source flags are rejected
-  (`usage.unsupported_flag`, `2`) before any config access.
+  (`usage.unsupported_flag`, `2`) before any config access. All cache commands
+  never modify state; `cache status`/`verify` never read state, and
+  `cache prune` (real and `--dry-run`) performs only a bounded read-only
+  state-reference snapshot (shared existing state lock if present, released
+  before cache scanning).
 - **Official sync databases:** pscku never refreshes sync databases for
   `install` or standalone refresh. `upgrade --dry-run`, `upgradeable`, and
   read-only queries explicitly use existing cached sync databases and report
@@ -1275,18 +1332,26 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   source.
 - **AUR search:** each query term is validated (minimum 2 characters/bytes,
   1-16 terms, valid UTF-8, no controls, not leading `-`/`.`; 2..256 bytes) before
-  cache/network I/O and has a canonical per-term SHA-256 cache key/snapshot;
-  pscku intersects per-term normalized snapshots in memory by package name to
-  preserve AND semantics and sorts deterministically. Online reuse of a valid
-  entry is allowed only when `age_seconds < 300` and no clock rollback; a
-  miss/expired/rollback entry fetches the live AUR RPC v5 request per unique
-  term and commits only successful non-empty normalized snapshots (`1..500`
+  cache/network I/O and each supplied term position has a canonical per-term
+  SHA-256 cache key/snapshot; duplicate supplied terms share one cache key, but
+  live search calls the AUR RPC v5 client for each supplied term position
+  preserving duplicates/order while cache reads/writes/touches occur at most
+  once per unique cache key; pscku intersects per-term normalized snapshots in
+  memory by package name to preserve AND semantics and sorts deterministically.
+  Online reuse of a valid entry is allowed only when `age_seconds < 300` and no
+  clock rollback; a miss/expired/rollback cache key fetches the live AUR RPC v5
+  request and commits only successful non-empty normalized snapshots (`1..500`
   items). Empty results, HTTP/RPC/API/parse/schema/TLS/result-limit errors, and
   transport failures are never cached. A transport-only failure (DNS/connect/
   refused/reset/unreachable/timeout/EOF/body-read before JSON) with an existing
   valid stale entry falls back (`offline:false, stale:true`, old `fetched_at`,
   no rewrite/touch); non-transport failures never fall back and fail the whole
-  command, never returning partial results or stale entries. RPC results are
+  command, never returning partial results or stale entries. In auto mode,
+  upstream AUR query failures become warnings/skips, but cache commit/touch
+  errors, `cache.limit`, unsafe cache root/layout (`environment.permission`),
+  and context cancellation are fatal whole-command errors; offline auto search
+  skips missing/corrupt cache with warning `source.unavailable`, and offline
+  auto info preserves unresolved-target `offline.metadata_unavailable` details. RPC results are
   bounded: a search/result cap of 500 items and the server's `Too many package
   results.` error fail closed with `usage.invalid_argument` (`2`, hint to narrow
   the query) or `upstream.failed` (`1`) for transport/response-bound failures;
@@ -1294,8 +1359,13 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   `usage.invalid_argument` (`2`), `Incorrect field specified.` (if a future
   validated `by` is exposed) maps to `usage.invalid_argument` (`2`),
   404/plain-text/transport/malformed responses map to `upstream.failed` (`1`),
-  and empty exact info results map to `package.not_found` (`4`). AUR
-  RPC/metadata cache is never approval. Under euid 0 online AUR metadata runs
+  and empty exact info results map to `package.not_found` (`4`). Online commit publishes blobs before entries under the exclusive maintenance
+  lock; if a pre-existing corrupt blob occupies the same digest path, commit
+  may quarantine only that blob under the strict per-blob lock before
+  replacement with the newly verified bytes. Ordinary read/offline/status/
+  verify/dry-run paths never quarantine or write, and `aur review`/`build`/
+  `install` never read/use this cache. AUR RPC/metadata cache is never
+  approval. Under euid 0 online AUR metadata runs
   no-cache-write (read-only lookup/fresh reuse or live fetch only; no cache/
   state/lock/temp creation and no commit/touch). Cached snapshots store only
   returned normalized `name`/`pkgbase`/`version`/`description`; entry metadata,
@@ -1921,7 +1991,7 @@ hint; verbose detail stays on stderr and remains redacted.
 | Durable state | `$XDG_STATE_HOME/pscku/`, default `$HOME/.local/state/pscku/` | User-owned `0700`; includes `v1/sources/<id>.json`, `v1/approvals/<approval-key>.json` (`pscku.aur.approval.v1`), `v1/consents/<consent-ref>.json`, `v1/ops/<operation-id>/...`, `v1/locks/...`; never cache-GC'd. |
 | Logs | `$XDG_STATE_HOME/pscku/logs/pscku.log` and `pscku-audit.log` | Directory `0700`, files `0600`; bounded JSONL per logging contract; no secrets; user-owned and not tamper-proof. |
 | Root helper audit sink | `/var/log/pscku/helper-audit.jsonl` | Fixed root-owned directory `0700`, file `0600`; written only by `/usr/lib/pscku/pscku-helper`; mandatory pre-spawn audit write fails closed; never caller-selected. |
-| Disposable cache | `$XDG_CACHE_HOME/pscku/v1/`, default `$HOME/.cache/pscku/v1/` | User-owned `0700`; `.lock`, `locks/entry-<64hex>.lock`, `locks/blob-<64hex>.lock`, `tmp/pscku-tmp-<32hex>`, `blobs/sha256/<2hex>/<62hex>` (immutable `0400`; external manifest/signature + AUR normalized snapshots), `entries/aur-rpc/<64hex-key>.json` (`0600`), legacy top-level `entries/<name>.json` (read-compatible only), `quarantine/`, `workspaces/`, reserved `git/` (no persistent Git cache), repair-derived `usage.json`. Safe to delete, never authoritative for trust/approvals; `cache status|verify|prune` never load config/profile/offline env and inspect/prune only allowlisted pscku cache paths. |
+| Disposable cache | `$XDG_CACHE_HOME/pscku/v1/`, default `$HOME/.cache/pscku/v1/` | User-owned `0700`; `.lock`, `locks/entry-<64hex>.lock`, `locks/blob-<64hex>.lock`, `tmp/pscku-tmp-<32hex>`, `blobs/sha256/<2hex>/<62hex>` (immutable `0400`; external manifest/signature + AUR normalized snapshots), `entries/aur-rpc/<64hex-key>.json` (`0600`), legacy top-level `entries/<name>.json` (read-compatible only), `quarantine/` (production `q-<12hex>-<unixnano>-<8hex>`, legacy 4-hex cache IDs, repair `q-<16hex>`), `workspaces/`, reserved `git/` (no persistent Git cache), repair-derived `usage.json`. Safe to delete, never authoritative for trust/approvals; `cache status|verify|prune` never load config/profile/offline env, never modify state, inspect/prune only allowlisted pscku cache paths, and `cache prune` reads state references read-only. `cache verify` validates top-level metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` without descending/counting their contents. |
 
 Additional rules:
 
@@ -1973,24 +2043,40 @@ Additional rules:
   operation evidence, never removed by cache GC, and deleted only under explicit
   state reset/repair rules; deletion never creates a package mutation.
 - Cache lifecycle is explicit (v0.3): `pscku cache status` and `pscku cache
-  verify` are read-only zero-write; `pscku cache prune --dry-run` is a zero-write
-  preview; real `pscku cache prune` requires interactive stdin+stderr TTYs,
-  default-No confirmation, no `--yes`, refuses euid 0 (including `--dry-run`),
-  and removes only allowlisted temp/quarantine/corrupt entry metadata/orphan
-  blobs and LRU-evicted valid AUR entries to the 256 MiB class cap while
-  preserving durable state, approvals/consents/keyrings/source state,
-  workspaces/git/locks/`.lock`/`usage.json`, unknown names, and unsafe/
-  noncanonical blobs. `pscku repair --cache-maintenance` remains the
+  verify` are read-only zero-write and never read config/registry/state or
+  create locks; `cache verify` validates top-level metadata of `workspaces/`,
+  `git/`, `tmp/`, and `quarantine/` without descending their contents or
+  counting them toward scan limits/findings; `pscku cache prune --dry-run` is a
+  no-prompt/no-write preview. `cache prune` (real and `--dry-run`) performs only
+  a bounded read-only state-reference snapshot and may shared-open an existing
+  state `locks/state.lock` read-only, releasing it before cache scanning, but
+  never modifies state. Real `pscku cache prune` requires interactive
+  stdin+stderr TTYs, default-No confirmation, no `--yes`, refuses euid 0
+  (including `--dry-run`), revalidates each planned leaf identity/type/mode/
+  owner/nlink/size/content digest+allowlist before unlink, aborts
+  `plan_changed` on drift/swap (unsafe layout `environment.permission`), skips
+  vanished confirmed items with an actual summary, and removes only allowlisted
+  temp/quarantine/corrupt entry metadata/orphan blobs and LRU-evicted valid AUR
+  entries to the 256 MiB class cap while preserving durable state,
+  approvals/consents/keyrings/source state, workspaces/git/locks/`.lock`/
+  `usage.json`, unknown names, and unsafe/noncanonical blobs. Quarantine
+  allowlists accept production `q-<12hex>-<unixnano>-<8hex>`, legacy 4-hex, and
+  repair `q-<16hex>`. `pscku repair --cache-maintenance` remains the
   confirmation-gated quarantine/usage-recompute repair path (accepts legacy+new
-  AUR entries, protects valid AUR-entry and source-state referenced blobs,
-  never evicts to cap). Online external commits use the shared per-source lock
+  AUR entries, enforces strict new aur-rpc metadata/bounds while preserving
+  legacy top-level v0.2 tolerance, fails closed on unsafe existing locks, only
+  chmods new lock fds, protects valid AUR-entry and source-state referenced
+  blobs, never evicts to cap). Online external commits use the shared per-source lock
   `<state>/pscku/v1/locks/source-<id>.lock` and the exclusive cache maintenance
   lock `<cache>/pscku/v1/.lock`; repair also safely validates an optional
   legacy/known `<state>/pscku/v1/sources/locks/` directory (`0700`, owner-only,
   regular single-link `0600` `source-<valid-id>.lock` entries only, fail-closed
-  otherwise). Ordinary reads/offline replay/verify never quarantine or write;
-  the disposable cache remains safe to delete and never authoritative for trust/
-  approvals.
+  otherwise). Ordinary reads/offline replay/status/verify/dry-run never
+  quarantine, modify, or delete cache entries/blobs and never write cache/state
+  (the sole narrow online exception is cache commit quarantining a pre-existing
+  corrupt blob at the same digest under the strict per-blob lock before
+  replacement); the disposable cache remains safe to delete and never
+  authoritative for trust/approvals.
 
 ### 10.2 Environment variables
 
@@ -2913,22 +2999,36 @@ historical research/planner versions being superseded, not current
     and fail `offline.metadata_unavailable` (`3`) on missing/corrupt entries;
     auto offline search keeps warning `source.unavailable` on miss/corruption
     and auto offline info keeps unresolved-target `offline.metadata_unavailable`
-    details. `cache status`/`cache verify` are read-only zero-write (no
-    quarantine/lock creation; verify findings/incomplete scan return additive
-    `cache.corrupt`, exit `1`, bounded details, corrected `checked_bytes` =
-    canonical blob bytes only); `cache prune --dry-run` is zero-write/no-prompt;
-    real `cache prune` requires interactive stdin+stderr TTYs, default-No
-    prompt, rejects `--yes`, refuses euid 0 including `--dry-run`
-    (`policy.root_execution_denied`, `5`), preview-checks for `plan_changed`,
-    and deletes only allowlisted cache garbage/corrupt metadata/orphans and
-    LRU-evicted AUR entries to cap under state-reference protection. Online
+    details. `cache status`/`cache verify` are read-only zero-write and never
+    read config/registry/state or create locks (no quarantine; verify findings/
+    incomplete scan return additive `cache.corrupt`, exit `1`, bounded details,
+    `checked_bytes` = canonical blob bytes only; verify validates top-level
+    metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` without
+    descending/counting their contents); all cache commands never modify state,
+    while `cache prune` (real and `--dry-run`) performs only a bounded read-only
+    state-reference snapshot (shared existing state lock only, released before
+    cache scanning). `cache prune --dry-run` is no-prompt/no-write; real
+    `cache prune` requires interactive stdin+stderr TTYs, default-No prompt,
+    rejects `--yes`, refuses euid 0 including `--dry-run`
+    (`policy.root_execution_denied`, `5`), revalidates each planned leaf before
+    unlink with preview-drift `plan_changed` abort and actual summary, and
+    deletes only allowlisted cache garbage/corrupt metadata/symlinks/orphans and
+    LRU-evicted AUR entries to cap under state-reference protection (quarantine
+    allowlists include production 8-hex cache IDs and legacy 4-hex IDs plus
+    repair `q-<16hex>`). Online
     commit/size/cap/scan failures use additive `cache.limit` (`1`, details
     `operation`,`limit` in `entry_record`/`entry`/`class`/`scan`,`cap_bytes`,
-    `required_bytes`). Ordinary reads/offline replay/verify never quarantine or
-    write; repair keeps `state.corrupt` mapping and its confirmation-gated
+    `required_bytes`). Ordinary reads/offline replay/status/verify/dry-run
+    never quarantine, modify, or delete cache entries/blobs and never write
+    cache/state (the sole narrow online exception is cache commit quarantining
+    a pre-existing corrupt blob at the same digest under the strict per-blob
+    lock before replacement); repair keeps `state.corrupt` mapping and its
+    confirmation-gated
     `repair --cache-maintenance` quarantine/usage recompute (accepting legacy
-    and new AUR entries, protecting valid AUR-entry/source-state blobs, never
-    evicting to cap). Privacy: raw query terms/target lists/URLs/headers/raw
+    and new AUR entries, enforcing strict new aur-rpc metadata/bounds while
+    preserving legacy top-level v0.2 tolerance, failing closed on unsafe
+    existing locks and chmodding only new lock fds, protecting valid
+    AUR-entry/source-state blobs, never evicting to cap). Privacy: raw query terms/target lists/URLs/headers/raw
     bodies never appear in entry metadata, paths, snapshot request fields,
     quarantine reasons, lifecycle outputs, findings, or cache/offline/transport
     errors; normalized snapshots contain returned names/pkgbases/versions/

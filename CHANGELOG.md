@@ -109,25 +109,32 @@ the authoritative audit-resolution appendix
     10,000 entries/16 depth; never hashes blobs or returns `cache.corrupt`.
   - `cache verify`: read-only zero-write full bounded verification of known
     layout/modes, canonical blobs (full rehash), legacy and new entries, and
-    snapshot schema/operation/bounds; returns `cache.corrupt` (exit 1) with
-    ordered/bounded findings (closed code set, paths sanitized relative, max
-    256 with `findings_truncated:true`) or `incomplete_scan:true`; no
-    quarantine, no state reads, no false orphan findings for state-referenced
-    external blobs. Clean/absent cache exits 0 with exact
+    snapshot schema/operation/bounds; validates top-level metadata of
+    `workspaces/`, `git/`, `tmp/`, and `quarantine/` without descending their
+    contents or counting them toward verify scan limits/findings; returns
+    `cache.corrupt` (exit 1) with ordered/bounded findings (closed code set,
+    paths sanitized relative, max 256 with `findings_truncated:true`) or
+    `incomplete_scan:true`; no quarantine, no state reads, no false orphan
+    findings for state-referenced external blobs. Clean/absent cache exits 0 with exact
     `exists/verified/checked_entries/checked_blobs/checked_bytes/scanned_entries`
     fields (`checked_bytes` counts canonical blob logical bytes only).
-  - `cache prune --dry-run`: zero-write preview using shared existing locks
-    only (never creates cache/state directories or locks), no TTY or prompt,
-    same summary accounting as real prune, absent cache returns `exists:false`
-    zeros.
+  - `cache prune --dry-run`: no-prompt preview using shared existing locks
+    only (never creates cache/state directories or locks), taking a bounded
+    read-only state-reference snapshot (releasing the state lock before cache
+    scanning), no writes to cache/state, same summary accounting as real
+    prune, absent cache returns `exists:false` zeros.
   - `cache prune` real: requires interactive stdin+stderr TTYs, no
     `--no-input`, and unavailable prompt environment fails `consent.required`
     (exit 5) before scanning; read-only preview then default-No prompt
     (`Prune pscku cache (...)? [y/N]`); only `y`/`yes` proceeds; decline/EOF/
     invalid/overlong input fails `cancelled` (exit 5) with no changes; accepts
     no `--yes`. Re-plans under the exclusive cache lock using a read-only state
-    reference snapshot, and aborts `cancelled` with reason `plan_changed` if
-    the plan/identity changed since confirmation, before any deletion. Removes
+    reference snapshot (may shared-open an existing state `locks/state.lock`
+    read-only, releasing it before cache scanning), revalidates each planned
+    leaf identity/type/mode/owner/nlink/size/content digest and allowlist
+    immediately before unlink, aborts `cancelled` with reason `plan_changed`
+    on drift/swap (unsafe layout `environment.permission`), and skips vanished
+    confirmed items with an actual summary. Removes
     only allowlisted temp (`pscku-tmp-<32hex>`, preserving `db.lck` and unknown
     names), cache/repair quarantine entries, corrupt recognized entry metadata,
     unreferenced non-state-protected canonical `0400` orphan blobs, and
@@ -142,9 +149,15 @@ the authoritative audit-resolution appendix
     new entries from orphan removal, quarantines corrupt new entry
     metadata/missing/size-mismatched blobs using existing reason schema/layout,
     retains create-capable state-lock behavior, and preserves existing state/
-    source-state protection and `usage.json` schema. Repair does not parse
-    snapshot schema/bounds, does not evict entries to the cap, and does not
-    change state or external-source semantics.
+    source-state protection and `usage.json` schema. New aur-rpc entries
+    enforce strict metadata/bounds (regular single-link euid-owned exact `0600`
+    with no special bits, 16 KiB record/8 MiB combined bounds) while legacy
+    top-level entries preserve v0.2 tolerance (`0600` blobs,
+    RFC3339Nano/offset timestamps, legacy key tokens); repair lock acquisition
+    fails closed on non-exact/hardlinked/special existing locks and only chmods
+    newly created lock fds. Repair does not parse snapshot schema/bounds, does
+    not evict entries to the cap, and does not change state or external-source
+    semantics.
 - **CLI, error codes, and output** (`internal/app`, `internal/cliargs`,
   `internal/errs`, extended):
   - Canonical `cache` command group with `cache.status`, `cache.verify`, and
@@ -168,6 +181,33 @@ the authoritative audit-resolution appendix
   v0.3 cache-backed AUR/offline behavior, lifecycle commands, fixed limits,
   privacy rules, euid-0 no-cache-write mode, additive error codes, and
   remaining limitations; v0.2 release notes and research history are preserved.
+
+### Hardening fixes
+
+- **Bounded scans and fail-closed layout inspection:** lifecycle status/
+  verify/prune scans and state-reference enumeration use bounded streaming
+  directory reads and fail closed on unsafe shards/known directories/locks;
+  verify validates only top-level metadata of `workspaces/`, `git/`, `tmp/`,
+  and `quarantine/` (no content descent/counting), and incomplete state
+  snapshots report the observed `scanned_entries`.
+- **Fail-closed locks and blob handling:** existing cache/state/blob locks must
+  be exact `0600` single-link owner regular files with no special bits;
+  hardlinked/non-exact/unsafe existing locks fail closed and are never chmoded,
+  and only newly created lock descriptors are mode-established. Blob-lock
+  handling remains bounded and never unlinks persistent locks.
+- **Drift-safe/actual prune:** real prune revalidates each planned leaf
+  identity/type/mode/owner/nlink/size/content digest and the closed allowlist
+  immediately before unlink; drift/swap aborts `cancelled`/`plan_changed`
+  (unsafe layout `environment.permission`), vanished confirmed items are
+  skipped, and the summary reports actual removals. Quarantine allowlists
+  accept production `q-<12hex>-<unixnano>-<8hex>` (`cache.Quarantine` emits
+  8 hex suffix chars), legacy `q-<12hex>-<unixnano>-<4hex>`, and repair
+  `q-<16hex>`.
+- **Strict repair and arm64 build support:** repair enforces strict new
+  `entries/aur-rpc/<64hex>.json` metadata/bounds and fail-closed existing-lock
+  validation while preserving legacy top-level v0.2 tolerance; lock fstatat
+  support includes a linux/arm64 implementation for build compatibility (no
+  native arm64 runtime verification is claimed).
 
 ### Additive error codes
 

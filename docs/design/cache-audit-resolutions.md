@@ -393,6 +393,10 @@ legacy-only and never accepted for new records. Repair's v0.2 tolerance for
 exact `0400` canonical blobs, so a legacy 0600 blob is an unsafe static-layout
 blob reported by verify and preserved by prune, never served or counted valid.
 Repair does not parse snapshot schema/bounds (`cache verify`/`cache prune` do).
+Repair strict new `entries/aur-rpc/<64hex>.json` handling also enforces exact
+single-link euid-owned `0600` metadata with no special bits and 16 KiB/8 MiB
+bounds; repair lock acquisition fails closed on non-exact, hardlinked, or
+special-bit existing locks and only chmods newly created lock fds.
 
 Unsupported or unsafe static-layout blobs (non-canonical blob paths/names, or
 canonical paths with unsafe type/mode/owner/link/special bits) are preserved
@@ -950,7 +954,9 @@ any cache/state read or creation; absent-but-resolvable cache remains
 - `cache.*` commands (`cache.status`, `cache.verify`, `cache.prune`) NEVER
   load configuration, profiles, or offline environment behavior and NEVER
   inspect config or state paths for `status`/`verify` (prune inspects only
-  state reference paths after root/consent/confirmation locks as specified).
+  state reference paths through a bounded read-only snapshot and may
+  shared-open an existing state lock read-only, releasing it before cache
+  scanning, as specified). All cache commands never modify state.
   `PSCKU_CONFIG`, `PSCKU_PROFILE`, `PSCKU_OFFLINE`, user/system config files,
   profiles, and source registry files are irrelevant and MUST NOT be read;
   malformed or missing values MUST NOT cause errors.
@@ -984,11 +990,13 @@ any cache/state read or creation; absent-but-resolvable cache remains
   `cache.status`/`cache.verify`/`cache.prune` are valid `help` topics only.
 - Help/version precedence: once a command path is valid, `-h`/`--help` prints
   help and exits `0` without loading config/accessing cache/validating other
-  flags (`pscku cache prune --help --bogus` is help exit `0`). `--version`
-  prints version and exits `0` only when no earlier syntax/unknown-command/
-  unknown-flag error exists; `--version --bogus` keeps the existing
-  unknown-flag error (`usage.unknown_flag`, exit 2), including for cache
-  commands. Unknown command/group path fails before help.
+  flags or unknown options (`pscku cache prune --help --bogus` is help exit
+  `0`). `--version` prints version and exits `0` only when no earlier syntax/
+  unknown-command/unknown-flag error exists; `--version --bogus` keeps the
+  existing unknown-flag error (`usage.unknown_flag`, exit 2). The `version` and
+  `help` commands likewise still reject unknown options/earlier syntax errors
+  (only `-h`/`--help` ignores unknown flags after a valid path). Unknown
+  command/group path fails before help.
 - `cache.*` is exempt from the `--kind pacman-repo` pre-config policy: if
   presented to any `cache` subcommand, `--kind pacman-repo` (and any other
   known inapplicable option) returns `usage.unsupported_flag` (exit 2) from
@@ -1226,7 +1234,7 @@ reads state, so unreferenced state-protected external blobs are not findings.
 | --- | --- | --- |
 | `cachemanage.LifecycleMaxScanEntries` | `10000` | Visited directory-entry limit for status/verify/prune scans and state/cache reference scans where applicable. |
 | `cachemanage.LifecycleMaxScanDepth` | `16` | Maximum depth below cache root (root depth 0; entries at depth 1..16 inspected; deeper sets incomplete/truncated). |
-| `cachemanage.LifecycleMaxReadBytes` | `1073741824` (1 GiB) | Total logical bytes read/hashed for verify and lifecycle snapshot/blob validation/scan before incomplete failure; same value earlier called `VerifyMaxBytes`. |
+| `cachemanage.LifecycleMaxReadBytes` | `1073741824` (1 GiB) | Total logical bytes read/hashed for verify and lifecycle snapshot/blob validation/scan before incomplete failure; same value earlier called `VerifyMaxBytes`. Directory enumeration for lifecycle/state scans uses bounded streaming `ReadDirent`/`Readdirnames` batches capped by the remaining scan budget (no unbounded directory accumulation). |
 | `cachemanage.MaxVerifyFindings` | `256` | Findings list cap in verify failure details (with `findings_truncated:true`). |
 | `cacheentry.MaxEntryRecordBytes` | `16384` | Entry record byte cap. |
 | `cacheentry.MaxEntryBytes` | `8388608` | Combined entry record + snapshot blob cap. |
@@ -1259,7 +1267,8 @@ shape is unchanged (`exists:false`, `truncated:false`, `scanned_entries:0`,
   counts every visited directory entry (not the root). Reaching a 10000-entry
   visit limit or a child deeper than 16 sets `truncated:true` and stops;
   counts are honest lower bounds. Entries are traversed deterministically
-  (sorted names per directory, no symlink following).
+  using bounded streaming directory enumeration (sorted names per directory,
+  no symlink following); status retains bounded full-tree area accounting.
 - `classes` contains exactly `aur_rpc`:
   - `entries`: all direct entries under `entries/aur-rpc/` (files, symlinks,
     directories, other; any name).
@@ -1303,17 +1312,22 @@ Full-tree bounded scan (depth 16 / 10000 entries / `LifecycleMaxReadBytes`
 =1 GiB logical bytes hashed) covers known layout and entries/blobs:
 
 - Known directories (`blobs`, `blobs/sha256`, shards, `entries`,
-  `entries/aur-rpc`, `tmp`, `quarantine`, `locks`) validated as private
-  `0700` real directories owned by euid with no symlink; `.lock` validated as
-  private lock; unsafe known dirs/locks/root-level entries produce findings
-  `layout_unsafe` or `unsafe_symlink` (symlinks).
-- `workspaces/` and `git/` top-level directory metadata is checked, but their
-  contents are skipped for findings (not descended as findings).
-  `tmp/` and `quarantine/` contents are not findings (top dir metadata only
-  checked). Unknown top-level entries (outside known top-level names `.lock`,
-  `usage.json`, `blobs`, `entries`, `tmp`, `quarantine`, `locks`,
-  `workspaces`, `git`) produce `unexpected_entry` and are never followed.
-  `usage.json` is recognized/preserved and not parsed as state.
+  `entries/aur-rpc`, `tmp`, `quarantine`, `locks`, `workspaces`, `git`)
+  validated as private `0700` real directories owned by euid with no symlink;
+  `.lock` validated as private lock; unsafe known dirs/locks/root-level entries
+  produce findings `layout_unsafe` or `unsafe_symlink` (symlinks). The known
+  directory list includes `tmp`, `quarantine`, `workspaces`, and `git`.
+- `tmp/`, `quarantine/`, `workspaces/`, and `git/` top-level directory metadata
+  is checked, but their contents are NOT descended and are NOT counted toward
+  verify scan limits/findings. Status retains bounded full-tree area
+  accounting; prune uses closed allowlists/bounded recursion. Unknown top-level
+  entries (outside known top-level names `.lock`, `usage.json`, `blobs`,
+  `entries`, `tmp`, `quarantine`, `locks`, `workspaces`, `git`) produce
+  `unexpected_entry` and are never followed. `usage.json` is
+  recognized/preserved and not parsed as state.
+- Verify directory scanning uses bounded streaming enumeration capped by the
+  remaining entry/depth/read budget, never accumulating unbounded directory
+  listings; opaque directory contents do not consume verify scan limits.
 - Canonical blobs `blobs/sha256/<2hex>/<62hex>`:
   - canonical path with unsafe leaf (symlink/hardlink/wrong owner/wrong
     mode/not exact `0400`/special/nonregular) -> `blob_unsafe` (no hash,
@@ -1406,7 +1420,9 @@ names/layouts, or noncanonical/unsupported blobs. Closed allowlists:
     preserved names inside a candidate temp directory; a directory containing
     a preserved/unknown name is left in place rather than recursively deleting
     unknown data).
-- **Quarantine (`quarantine/`)**: only direct entries matching either
+- **Quarantine (`quarantine/`)**: only direct entries matching
+  `^q-[0-9a-f]{12}-[0-9]{1,20}-[0-9a-f]{8}$` (production cache quarantine;
+  `cache.Quarantine` emits 8 hex suffix chars) or legacy
   `^q-[0-9a-f]{12}-[0-9]{1,20}-[0-9a-f]{4}$` (cache quarantine) or
   `^q-[0-9a-f]{16}$` (repair quarantine). Symlinks unlink themselves;
   regular/nonregular non-dir unlink themselves; directories recurse only if
@@ -1495,9 +1511,13 @@ names/layouts, or noncanonical/unsupported blobs. Closed allowlists:
     details `{"operation":"cache.prune","reason":"plan_changed"}`; no
     deletions occur;
   - confirmed items now absent from re-plan are skipped (no error);
+  - immediately before each unlink revalidate the leaf fd-relative identity/
+    type/mode/owner/nlink/size and (for non-blob planned files) content digest,
+    re-apply the closed allowlist; drift/swap aborts `plan_changed` with no
+    further deletion (unsafe layout maps `environment.permission`);
   - delete only items that match a confirmed plan item (same relative path,
-    kind, size, digest identity); apply closed allowlists again; actual
-    summary reports what was actually removed and actual remaining accounting;
+    kind, size, digest identity); actual summary reports what was actually
+    removed (including skipped vanished items) and actual remaining accounting;
   - if cache root is absent after consent/prompt, return success
     `exists:false`, zero summary, `dry_run:false`, creating nothing (no lock,
     no state dirs);
@@ -1512,8 +1532,10 @@ names/layouts, or noncanonical/unsupported blobs. Closed allowlists:
   `environment.permission` (3); lock busy/cancel -> `environment.lock_busy`
   (3); incomplete scan/read bounds -> `cache.corrupt` (1) with mandatory
   prune details (`operation:"cache.prune"`, `incomplete_scan:true`,
-  `scanned_entries`, `scan_limit:10000`, `read_limit:1073741824`) no
-  deletions. State tree is byte-identical after prune/repair.
+  `scanned_entries`, `scan_limit:10000`, `read_limit:1073741824`, where
+  incomplete state-reference snapshots include the observed state
+  `scanned_entries`) no deletions. State-reference enumeration uses bounded
+  streaming directory reads. State tree is byte-identical after prune/repair.
 - Dry-run/real prune never deletes `workspaces/`, `git/`, `locks/`,
   `.lock`, `usage.json`, unknown names, or noncanonical/unsafe blobs, and
   never modifies state/approvals/consents/keyrings/pacman.
@@ -1534,7 +1556,10 @@ section governs; rows not mentioned remain required.
 | Unsafe-vs-corrupt | U9/P3/P4/P5/L1-L3/A7/A8: unsafe internal entry/blob layout (symlink/hardlink/wrong owner/mode/special/nonregular) -> `environment.permission` exit 3 for online/offline reads and structural status/prune layout; content corruption with valid layout -> online miss/refetch, offline `offline.metadata_unavailable` (3), verify `cache.corrupt` (1); verify finding mapping (`layout_unsafe`/`unsafe_symlink`/`blob_unsafe`/`snapshot_schema`/`snapshot_bounds`) and no state read/orphan findings; leaf corrupt exceptions/allowlists per 4.5/6.4. |
 | Preview drift | L5/L6/A4/A5: PreviewPrune unexported plan; dry-run shared existing `.lock`/state.lock no create, absent cache root skips state snapshot; real prune re-plans under exclusive lock; new/changed item aborts `cancelled` exit 5 reason `plan_changed` with no deletion; confirmed-absent skipped; only matching confirmed items deleted; absent cache root real prune after consent returns `exists:false` no creation; actual summary vs predicted; partial deletion `io.error` retry idempotent. |
 | fd-bound swaps | U9/P5/P7/C1/C4: swap entry/blob path after open/fstat or during read; validation/hash/decode only same fd bytes; no path reopen after validation; fd-bound `OpenBlobReadOnly`/`VerifyBlobReadOnly`/`BlobStat`; no quarantine/lock creation on read. |
-| Temp/quarantine allowlists | L5/L6: tmp only `pscku-tmp-<32lowerhex>`, preserve `db.lck`/unknown/dirs with unknown; quarantine only q cache `q-<12hex>-<unixnano>-<4hex>` and repair `q-<16hex>`, preserve unknown; symlinks unlink self; only real private 0700 owner dirs recursed bounded; temp writers always `tmp/pscku-tmp-<32hex>` never under entries/blobs; unsupported/unsafe static blobs preserved. |
+| Temp/quarantine allowlists | L5/L6: tmp only `pscku-tmp-<32lowerhex>`, preserve `db.lck`/unknown/dirs with unknown; quarantine only production cache `q-<12hex>-<unixnano>-<8hex>` (`cache.Quarantine` emits 8 hex), legacy cache `q-<12hex>-<unixnano>-<4hex>`, and repair `q-<16hex>`, preserve unknown; symlinks unlink self; only real private 0700 owner dirs recursed bounded; temp writers always `tmp/pscku-tmp-<32hex>` never under entries/blobs; unsupported/unsafe static blobs preserved. |
+| Verify opaque dirs / streaming | L1-L4/C5/A2: verify validates top-level metadata of `tmp`/`quarantine`/`workspaces`/`git` (known dir list includes them) without descending/counting contents toward scan limits/findings; status keeps bounded full-tree area accounting; prune uses closed allowlists/recursion; lifecycle/state directory enumeration uses bounded streaming reads capped by remaining scan budget. |
+| Duplicate search / auto fatal | P6/A6/A7: duplicate supplied search terms call the client per supplied term position preserving duplicates/order while cache reads/writes/touches occur at most once per unique key; auto-mode upstream AUR failures become warnings/skips, but cache commit/touch errors, `cache.limit`, unsafe cache root/layout `environment.permission`, and context cancellation are fatal whole-command errors. |
+| Prune actual/revalidation | L5/L6/A5/C5: real prune revalidates leaf identity/type/mode/owner/nlink/size/content digest+allowlist immediately before unlink; drift/swap aborts cancelled `plan_changed` (unsafe layout `environment.permission`); vanished confirmed items are skipped; summary reports actual removals/remaining accounting and state-snapshot incomplete details include observed `scanned_entries`. |
 | Multi-batch commit failure | U4/P6/A6: `aurmeta.CanonicalInfoBatches` fixed 13-byte prefix/100/4000/single-name progress; `aur.Client.Info` wire sub-split without changing keys; all batches fetched/resolved before commit; empty batch/rows cannot succeed; commits sequential under one exclusive lock; failure mid-sequence fails command with already-published valid entries allowed to remain; no partial result. |
 | Auto commit fail-closed | P2/P4/A6/A7: auto online commit/touch/unsafe-root/layout errors fail whole command (not warning/skip); auto offline search missing/corrupt skips AUR with `source.unavailable` warning; auto offline info preserves unresolved `offline.metadata_unavailable` details; touch deferred until success and attempted failure maps `lock_busy`/`io`/`permission`; skip on rollback/offline/fallback/failure. |
 | Privacy sentinel nuance | P7/A8/E5: raw terms/targets/URLs/headers/transport text absent from entry metadata/paths/quarantine/lifecycle/verify/errors/warnings; snapshot items may contain returned names/pkgbase/version/description; info queried names may equal returned names (target inferable) — tests must assert absent raw request echo outside normalized returned items and allow v0.2 validated operands/returned names in immediate `package.not_found`/`choice.required` success/errors, but not in offline/cache/transport errors. |
@@ -1574,7 +1599,10 @@ section governs; rows not mentioned remain required.
   (`cache-audit-resolutions.md`, `cache-offline-v0.3.md`,
   `cache-cli-test-v0.3.md`) and confirm no conflicting stale example
   (`17408` `checked_bytes`), enum (`limit` without `scan`), prune details
-  without `read_limit`, or missing-subcommand command field remains.
+  without `read_limit`, 4-hex-only quarantine allowlists, `cache.verify
+  --help` typo, opaque-directory descent contradictions, stale no-state/read
+  wording, or missing-subcommand command field remains; the checklist also
+  covers 0.3.0 version output and arm64 cross-build (not native execution).
 
 ## 8. Targeted edits applied to the two existing v0.3 documents
 
@@ -1621,3 +1649,37 @@ subsumed by the normative sections above.
 8. Section 9.4 A1 row notes missing subcommand emits `command:"cache"`.
 9. Section 11.1 touchpoints add this appendix as the authoritative
    amendment source for the matrix/checklist/release updates.
+
+**v0.3 bugfix-hardening addendum (normative clarifications):**
+
+1. Cache quarantine IDs accept production `q-<12hex>-<unixnano>-<8hex>`
+   (`cache.Quarantine` emits 8 hex suffix chars), legacy
+   `q-<12hex>-<unixnano>-<4hex>`, and repair `q-<16hex>`; fix all 4-hex-only
+   wording.
+2. Verify validates top-level metadata of `tmp/`, `quarantine/`,
+   `workspaces/`, and `git/` (known directory list includes them) without
+   descending contents or counting them toward verify scan limits/findings;
+   status retains bounded full-tree area accounting and prune uses closed
+   allowlists/recursion.
+3. Live AUR search calls the client for each supplied term position preserving
+   duplicates/order; cache reads/writes/touches occur at most once per unique
+   cache key. Auto-mode upstream AUR failures warn/skip, while cache commit/
+   touch errors, `cache.limit`, unsafe cache root/layout, and cancellation are
+   fatal whole-command errors.
+4. `--help` after a valid command path ignores unknown flags/options (exit 0);
+   `--version`, `version`, and `help` still reject unknown options. Dotted
+   `cache.verify` is a help topic only (`pscku cache.verify` unknown;
+   `pscku help cache.verify` works).
+5. Real prune revalidates leaf identity/type/mode/owner/nlink/size/content
+   digest+allowlist before unlink; drift/swap aborts `plan_changed`/unsafe
+   layout `environment.permission`; vanished confirmed items are skipped and
+   the summary reports actual removals; incomplete state-reference snapshots
+   include observed `scanned_entries`.
+6. Repair enforces strict new `entries/aur-rpc/<64hex>.json` metadata/bounds
+   while preserving legacy top-level v0.2 tolerance (`0600` blobs, RFC3339Nano/
+   offset timestamps, legacy key tokens); repair locks fail closed on non-exact/
+   hardlinked/special existing locks and only chmod newly created lock fds.
+7. Bounded streaming directory enumeration caps lifecycle and state-reference
+   scans by remaining scan/read budgets; checklist step 12 uses `cache verify
+   --help` (and/or `help cache.verify`) and step 15 reviews all three design
+   docs plus stale examples/version 0.3.0/arm64 cross-build notes.
