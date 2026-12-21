@@ -177,12 +177,6 @@ func satByte(size int64) int64 {
 	return size
 }
 
-func isAbsPath(p string) bool     { return filepath.IsAbs(p) }
-func cleanPath(p string) string   { return filepath.Clean(p) }
-func joinPath(a, b string) string { return filepath.Join(a, b) }
-func basePath(p string) string    { return filepath.Base(p) }
-func dirPath(p string) string     { return filepath.Dir(p) }
-
 // usableLogsDir validates and lexically cleans logsDir. Empty, relative,
 // over-long, or NUL/control-containing paths are rejected before any
 // filesystem access.

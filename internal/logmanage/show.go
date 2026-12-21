@@ -1,7 +1,6 @@
 package logmanage
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -14,42 +13,21 @@ type showFileReader struct {
 	fd        int
 	label     string
 	remaining int64
-	pending   []byte
 }
 
+// readLine reads at most maxRecordBytes+1 bytes without prefetching bytes
+// beyond the terminating newline (or the record-size cap), so a record-limit
+// stop never reads into subsequent lines.
 func (r *showFileReader) readLine(op string, maxRecordBytes int64) ([]byte, bool, *Error) {
-	if len(r.pending) == 0 && r.remaining == 0 {
+	if r.remaining == 0 {
 		return nil, true, nil
 	}
 	capLen := maxRecordBytes + 1
 	out := make([]byte, 0, 128)
+	var one [1]byte
 	for {
 		if cerr := checkContext(r.ctx, op); cerr != nil {
 			return nil, false, cerr
-		}
-		if len(r.pending) > 0 {
-			need := capLen - int64(len(out))
-			if need <= 0 {
-				return out, false, nil
-			}
-			if idx := bytes.IndexByte(r.pending, '\n'); idx >= 0 {
-				take := int64(idx + 1)
-				if take > need {
-					take = need
-				}
-				out = append(out, r.pending[:take]...)
-				r.pending = r.pending[take:]
-				return out, false, nil
-			}
-			take := int64(len(r.pending))
-			if take > need {
-				take = need
-			}
-			out = append(out, r.pending[:take]...)
-			r.pending = r.pending[take:]
-			if int64(len(out)) >= capLen {
-				return out, false, nil
-			}
 		}
 		if r.remaining == 0 {
 			if len(out) == 0 {
@@ -57,25 +35,22 @@ func (r *showFileReader) readLine(op string, maxRecordBytes int64) ([]byte, bool
 			}
 			return out, false, nil
 		}
-		need := capLen - int64(len(out))
-		if need <= 0 {
+		if int64(len(out)) >= capLen {
 			return out, false, nil
 		}
-		req := need
-		if req > r.remaining {
-			req = r.remaining
-		}
-		buf := make([]byte, req)
-		n, rerr := r.fs.read(r.fd, "logs", r.label, buf)
+		n, rerr := r.fs.read(r.fd, "logs", r.label, one[:])
 		if n > 0 {
 			r.remaining -= int64(n)
-			r.pending = append(r.pending[:0], buf[:n]...)
+			out = append(out, one[0])
 		}
 		if rerr != nil {
 			return nil, false, classifyContentOpError(op, reasonEntryUnsafe, rerr)
 		}
 		if n <= 0 {
 			return nil, false, newIOError(op, io.ErrUnexpectedEOF)
+		}
+		if one[0] == '\n' {
+			return out, false, nil
 		}
 	}
 }
@@ -238,7 +213,7 @@ func showProcessFile(ctx context.Context, rl resolvedLimits, dirfd int, fe scann
 	lineNo := 1
 	for {
 		if len(report.Records) >= rl.maxShowRecords {
-			curTrunc = len(reader.pending) > 0 || reader.remaining > 0
+			curTrunc = reader.remaining > 0
 			return true, curTrunc, nil
 		}
 		if cerr := checkContext(ctx, opShow); cerr != nil {

@@ -253,14 +253,27 @@ func classifyEntry(name string) entryClass {
 
 func parseDirentNames(buf []byte) ([]string, error) {
 	var names []string
+	names, _, err := appendDirentNamesBounded(buf, names, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+// appendDirentNamesBounded parses raw dirent records from buf into names,
+// stopping as soon as one more named entry than maxNames would be examined.
+// It processes at most the remaining limit+1 raw named entries and never
+// inspects records after the overflow is observed. A maxNames <= 0 means
+// unbounded.
+func appendDirentNamesBounded(buf []byte, names []string, maxNames int, skipDots bool) ([]string, bool, error) {
 	off := 0
 	for off < len(buf) {
 		if off+19 > len(buf) {
-			return nil, errors.New("logmanage: short dirent")
+			return nil, false, errors.New("logmanage: short dirent")
 		}
 		reclen := int(binary.NativeEndian.Uint16(buf[off+16 : off+18]))
 		if reclen < 19 || off+reclen > len(buf) {
-			return nil, errors.New("logmanage: invalid dirent")
+			return nil, false, errors.New("logmanage: invalid dirent")
 		}
 		nameStart := off + 19
 		nameEnd := off + reclen
@@ -271,11 +284,17 @@ func parseDirentNames(buf []byte) ([]string, error) {
 			}
 		}
 		if nameEnd > nameStart {
-			names = append(names, string(buf[nameStart:nameEnd]))
+			name := string(buf[nameStart:nameEnd])
+			if !skipDots || (name != "." && name != "..") {
+				if maxNames > 0 && len(names) >= maxNames {
+					return names, true, nil
+				}
+				names = append(names, name)
+			}
 		}
 		off += reclen
 	}
-	return names, nil
+	return names, false, nil
 }
 
 // readDirNamesBounded streaming-enumerates at most maxScanNames examined
@@ -293,19 +312,15 @@ func readDirNamesBounded(ctx context.Context, fs *fsRunner, dirfd, maxScanNames 
 		}
 		n, rerr := fs.readDirent(dirfd, "logs", buf)
 		if n > 0 {
-			parsed, perr := parseDirentNames(buf[:n])
+			var perr error
+			var truncated bool
+			names, truncated, perr = appendDirentNamesBounded(buf[:n], names, maxScanNames, true)
 			if perr != nil {
 				return nil, false, newIOError(op, perr)
 			}
-			for _, name := range parsed {
-				if name == "." || name == ".." {
-					continue
-				}
-				if len(names) >= maxScanNames {
-					sort.Strings(names)
-					return names, true, nil
-				}
-				names = append(names, name)
+			if truncated {
+				sort.Strings(names)
+				return names, true, nil
 			}
 		}
 		if rerr != nil {
@@ -336,6 +351,16 @@ func classifyMetaError(op, permissionReason string, err error) *Error {
 		return classifyContentOpError(op, permissionReason, ce.err)
 	}
 	return newPermissionErr(op, permissionReason, err)
+}
+
+// classifyVanishedEntry maps an ENOENT observed on a recognized entry after
+// dirent enumeration. Purge preflight drift is plan_changed; status/show
+// report the race as an I/O failure for the exact operation.
+func classifyVanishedEntry(op string) *Error {
+	if op == opPurge {
+		return newCancelledErr(opPurge, reasonPlanChanged)
+	}
+	return newIOError(op, syscall.ENOENT)
 }
 
 func statEntryAt(fs *fsRunner, dirfd int, name string) (entryMeta, bool, error) {
@@ -393,7 +418,10 @@ func collectEntries(ctx context.Context, fs *fsRunner, dirfd int, names []string
 			if err != nil {
 				return nil, classifyMetaError(op, reasonLockUnsafe, err)
 			}
-			if !exists || !meta.privateFile(euid) {
+			if !exists {
+				return nil, classifyVanishedEntry(op)
+			}
+			if !meta.privateFile(euid) {
 				return nil, newPermissionErr(op, reasonLockUnsafe, nil)
 			}
 			data.locks[streamIndex(class.stream)] = lockSnapshot{exists: true, meta: meta}
@@ -402,7 +430,10 @@ func collectEntries(ctx context.Context, fs *fsRunner, dirfd int, names []string
 			if err != nil {
 				return nil, classifyMetaError(op, reasonEntryUnsafe, err)
 			}
-			if !exists || !meta.privateFile(euid) {
+			if !exists {
+				return nil, classifyVanishedEntry(op)
+			}
+			if !meta.privateFile(euid) {
 				return nil, newPermissionErr(op, reasonEntryUnsafe, nil)
 			}
 			data.logs = append(data.logs, scannedLog{
