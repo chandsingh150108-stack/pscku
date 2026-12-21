@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 
+	"pscku/internal/orphan"
 	"pscku/internal/pacmanconf"
 	"pscku/internal/planner"
 	ver "pscku/internal/version"
@@ -188,13 +189,14 @@ type TargetSpec struct {
 
 // Request is a validated transaction request.
 type Request struct {
-	Schema           string       `json:"schema"`
-	Operation        Operation    `json:"operation"`
-	Targets          []TargetSpec `json:"targets"`
-	DryRun           bool         `json:"dry_run"`
-	Offline          bool         `json:"offline"`
-	NonInteractive   bool         `json:"non_interactive"`
-	ConsentConfirmed bool         `json:"consent_confirmed"`
+	Schema           string         `json:"schema"`
+	Operation        Operation      `json:"operation"`
+	Targets          []TargetSpec   `json:"targets"`
+	DryRun           bool           `json:"dry_run"`
+	Offline          bool           `json:"offline"`
+	NonInteractive   bool           `json:"non_interactive"`
+	ConsentConfirmed bool           `json:"consent_confirmed"`
+	Selection        *SelectionSpec `json:"selection,omitempty"`
 }
 
 // ParseOptions configures request parsing.
@@ -205,7 +207,8 @@ type ParseOptions struct {
 	ConsentConfirmed bool
 	// Groups optionally identifies known group names so group targets can be
 	// rejected explicitly with usage.invalid_target.
-	Groups map[string]struct{}
+	Groups    map[string]struct{}
+	Selection *SelectionSpec
 }
 
 // ParseOperation normalizes a CLI operation name into an Operation.
@@ -238,6 +241,24 @@ func ParseRequest(op Operation, rawTargets []string, opts ParseOptions) (Request
 		Offline:          opts.Offline,
 		NonInteractive:   opts.NonInteractive,
 		ConsentConfirmed: opts.ConsentConfirmed,
+	}
+	if opts.Selection != nil {
+		if op != OperationRemove {
+			return Request{}, newTypedError("usage.invalid_argument", "resolve", "orphan selection is only valid for remove", string(op), map[string]any{"operation": string(op)}, "use --orphans only with remove")
+		}
+		if len(rawTargets) != 0 {
+			return Request{}, newTypedError("usage.invalid_argument", "resolve", "orphan remove does not accept operands", "", map[string]any{"operation": "remove", "option": "--orphans"}, "run remove --orphans without package operands")
+		}
+		if opts.Selection.Mode != SelectionModeOrphans {
+			return Request{}, newTypedError("usage.invalid_argument", "resolve", "unsupported orphan selection mode", string(opts.Selection.Mode), map[string]any{"operation": "remove", "field": "mode"}, "use ORPHANS selection mode")
+		}
+		spec, err := ParseOrphanSelection(opts.Selection.Orphans.IncludeForeign, opts.Selection.Orphans.IncludeOptional, opts.Selection.Orphans.Keep)
+		if err != nil {
+			return Request{}, err
+		}
+		req.Selection = &spec
+		req.Targets = []TargetSpec{}
+		return req, nil
 	}
 	if op == OperationFullUpgrade {
 		if len(rawTargets) != 0 {
@@ -505,6 +526,7 @@ type Input struct {
 	Installed            InstalledState
 	UnresolvedOperations []UnresolvedOperation
 	Hooks                GateHooks
+	Orphan               *OrphanContext `json:"orphan,omitempty"`
 }
 
 // AdaptedPackage is a planner.Package plus bridge provenance metadata.
@@ -1350,6 +1372,18 @@ func validateRequestShape(req Request) error {
 	if err := validateOperation(req.Operation); err != nil {
 		return err
 	}
+	if req.Selection != nil && req.Operation != OperationRemove {
+		return newTypedError("usage.invalid_argument", stageResolve, "orphan selection is only valid for remove", string(req.Operation), map[string]any{"operation": string(req.Operation)}, "use --orphans only with remove")
+	}
+	if req.Selection != nil && req.Operation == OperationRemove {
+		if len(req.Targets) != 0 {
+			return newTypedError("usage.invalid_argument", stageResolve, "orphan remove does not accept operands", "", map[string]any{"operation": "remove", "option": "--orphans"}, "run remove --orphans without package operands")
+		}
+		if err := validateOrphanSelectionSpec(*req.Selection); err != nil {
+			return err
+		}
+		return nil
+	}
 	if req.Operation == OperationFullUpgrade {
 		if len(req.Targets) != 0 {
 			return newTypedError("usage.invalid_argument", stageResolve, "full-upgrade does not accept operands", "", map[string]any{"operation": string(req.Operation)}, "remove targets from full-upgrade")
@@ -1418,6 +1452,31 @@ func canonicalRequest(req Request) any {
 			Selector: selector,
 			Explicit: target.Explicit,
 		})
+	}
+	if req.Selection != nil {
+		keep := sortedUnique(req.Selection.Orphans.Keep)
+		return struct {
+			Schema       string                        `json:"schema"`
+			Operation    Operation                     `json:"operation"`
+			Targets      []TargetSpec                  `json:"targets"`
+			Offline      bool                          `json:"offline"`
+			Selection    *canonicalOrphanSelectionSpec `json:"selection,omitempty"`
+			OrphanDomain string                        `json:"orphan_domain,omitempty"`
+		}{
+			Schema:    schema,
+			Operation: req.Operation,
+			Targets:   targets,
+			Offline:   false,
+			Selection: &canonicalOrphanSelectionSpec{
+				Mode: SelectionModeOrphans,
+				Orphans: OrphanOptions{
+					IncludeForeign:  req.Selection.Orphans.IncludeForeign,
+					IncludeOptional: req.Selection.Orphans.IncludeOptional,
+					Keep:            keep,
+				},
+			},
+			OrphanDomain: orphanRequestDomain,
+		}
 	}
 	return struct {
 		Schema    string       `json:"schema"`
@@ -1641,6 +1700,20 @@ func ContextDigest(input Input) (string, error) {
 		}
 		return unresolved[i].Classification < unresolved[j].Classification
 	})
+	cfg := input.Config
+	catalog := input.Catalog
+	var orphanCtx *canonicalOrphanContextDoc
+	installedCanon := canonicalInstalledPackages(packages)
+	if input.Orphan != nil {
+		cfg.Offline = false
+		catalog = Catalog{}
+		installedCanon = canonicalInstalledPackagesOrphan(packages)
+		oc, err := canonicalOrphanContext(input.Orphan.Snapshot, input.Orphan.Policy)
+		if err != nil {
+			return "", err
+		}
+		orphanCtx = &oc
+	}
 	doc := struct {
 		Schema               string                      `json:"schema"`
 		Config               canonicalConfigDoc          `json:"config"`
@@ -1651,16 +1724,18 @@ func ContextDigest(input Input) (string, error) {
 		Policy               FixedPolicyV1               `json:"policy"`
 		PolicyFingerprint    string                      `json:"policy_fingerprint"`
 		UnresolvedOperations []UnresolvedOperation       `json:"unresolved_operations"`
+		Orphan               *canonicalOrphanContextDoc  `json:"orphan,omitempty"`
 	}{
 		Schema:               "pscku.plan.context.v1",
-		Config:               canonicalConfig(input.Config, true),
-		Catalog:              canonicalCatalog(input.Config, input.Catalog),
+		Config:               canonicalConfig(cfg, true),
+		Catalog:              canonicalCatalog(cfg, catalog),
 		InstalledSnapshotID:  input.Installed.SnapshotID,
 		InstalledDBStatus:    input.Installed.DBStatus,
-		Installed:            canonicalInstalledPackages(packages),
+		Installed:            installedCanon,
 		Policy:               policy,
 		PolicyFingerprint:    policyFP,
 		UnresolvedOperations: unresolved,
+		Orphan:               orphanCtx,
 	}
 	b, err := json.Marshal(doc)
 	if err != nil {
@@ -1697,6 +1772,40 @@ func canonicalInstalledPackages(pkgs []InstalledPackage) []canonicalInstalledPac
 			SourceClass: pkg.SourceClass,
 			SourceID:    pkg.SourceID,
 		})
+	}
+	return out
+}
+
+func canonicalInstalledPackagesOrphan(pkgs []InstalledPackage) []canonicalInstalledPackage {
+	out := canonicalInstalledPackages(pkgs)
+	for i := range out {
+		provides := append([]string{}, out[i].Provides...)
+		sort.Strings(provides)
+		out[i].Provides = provides
+		depends := append([]planner.Dependency{}, out[i].Depends...)
+		sort.Slice(depends, func(a, b int) bool {
+			if depends[a].Name != depends[b].Name {
+				return depends[a].Name < depends[b].Name
+			}
+			return depends[a].Constraint < depends[b].Constraint
+		})
+		out[i].Depends = depends
+		conflicts := append([]planner.Dependency{}, out[i].Conflicts...)
+		sort.Slice(conflicts, func(a, b int) bool {
+			if conflicts[a].Name != conflicts[b].Name {
+				return conflicts[a].Name < conflicts[b].Name
+			}
+			return conflicts[a].Constraint < conflicts[b].Constraint
+		})
+		out[i].Conflicts = conflicts
+		replaces := append([]planner.Dependency{}, out[i].Replaces...)
+		sort.Slice(replaces, func(a, b int) bool {
+			if replaces[a].Name != replaces[b].Name {
+				return replaces[a].Name < replaces[b].Name
+			}
+			return replaces[a].Constraint < replaces[b].Constraint
+		})
+		out[i].Replaces = replaces
 	}
 	return out
 }
@@ -1740,6 +1849,7 @@ type ResolvedNode struct {
 	SelectionReason  string     `json:"selection_reason"`
 	InstalledVersion string     `json:"installed_version,omitempty"`
 	ActionComparison string     `json:"action_comparison,omitempty"`
+	OrphanCategory   string     `json:"orphan_category,omitempty"`
 }
 
 // PlannedAction is the ordered execution action for one or more nodes.
@@ -1803,6 +1913,7 @@ type Plan struct {
 	Diagnostics            []Diagnostic         `json:"diagnostics"`
 	Unchanged              []string             `json:"unchanged"`
 	HoldPkg                bool                 `json:"holdpkg,omitempty"`
+	orphanSelection        bool
 }
 
 // CanonicalPlanBytes returns the canonical JSON encoding of the semantic plan
@@ -1813,6 +1924,10 @@ func CanonicalPlanBytes(plan Plan) ([]byte, error) {
 	copyPlan := plan
 	copyPlan.PlanDigest = ""
 	copyPlan.AuthorizesHostMutation = false
+	if copyPlan.orphanSelection {
+		copyPlan.Offline = false
+		copyPlan.Staleness = Staleness{Reasons: []string{}}
+	}
 	return json.Marshal(copyPlan)
 }
 
@@ -1829,31 +1944,52 @@ func ComputePlanDigest(plan Plan) (string, error) {
 // blocked plan is still returned for inspection together with the first
 // blocking TypedError; a resolved plan returns a nil error.
 func Resolve(req Request, input Input) (*Plan, error) {
+	plan, _, err := resolveWithSelection(req, input)
+	return plan, err
+}
+
+func resolveWithSelection(req Request, input Input) (*Plan, *orphan.Selection, error) {
 	reqDigest, err := RequestDigest(req)
 	if err != nil {
-		return nil, newTypedError("internal.invariant", stageResolve, err.Error(), "", nil, "request digest encoding failed")
+		return nil, nil, newTypedError("internal.invariant", stageResolve, err.Error(), "", nil, "request digest encoding failed")
 	}
 	ctxDigest, err := ContextDigest(input)
 	if err != nil {
-		return nil, newTypedError("internal.invariant", stageResolve, err.Error(), "", nil, "context digest encoding failed")
+		var orphanErr *orphan.Error
+		if input.Orphan != nil {
+			if req.Selection != nil && errors.As(err, &orphanErr) {
+				diag := diagnosticFromOrphanError(orphanErr)
+				plan := buildBlockedPlan(req, input, reqDigest, "", []Diagnostic{diag})
+				return plan, nil, typedErrorFromDiagnostic(diag)
+			}
+			diag := orphanInvariantDiagnostic("inconsistent orphan planning context")
+			plan := buildBlockedPlan(req, input, reqDigest, "", []Diagnostic{diag})
+			return plan, nil, typedErrorFromDiagnostic(diag)
+		}
+		return nil, nil, newTypedError("internal.invariant", stageResolve, err.Error(), "", nil, "context digest encoding failed")
 	}
 	if err := validateRequestShape(req); err != nil {
 		var typed *TypedError
 		if errors.As(err, &typed) {
 			plan := buildBlockedPlan(req, input, reqDigest, ctxDigest, []Diagnostic{typed.Diagnostic})
-			return plan, typed
+			return plan, nil, typed
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	diagnostics := evaluateGates(req, input)
 	if hasBlocking(diagnostics) {
 		plan := buildBlockedPlan(req, input, reqDigest, ctxDigest, diagnostics)
-		return plan, firstBlockingError(diagnostics)
+		return plan, nil, firstBlockingError(diagnostics)
 	}
 	if req.Operation == OperationRemove {
-		return resolveRemove(req, input, reqDigest, ctxDigest, diagnostics)
+		if req.Selection != nil {
+			return resolveRemoveOrphansResult(req, input, reqDigest, ctxDigest, diagnostics)
+		}
+		plan, err := resolveRemove(req, input, reqDigest, ctxDigest, diagnostics)
+		return plan, nil, err
 	}
-	return resolveSync(req, input, reqDigest, ctxDigest, diagnostics)
+	plan, err := resolveSync(req, input, reqDigest, ctxDigest, diagnostics)
+	return plan, nil, err
 }
 
 func evaluateGates(req Request, input Input) []Diagnostic {
@@ -2007,7 +2143,7 @@ func evaluateGates(req Request, input Input) []Diagnostic {
 			))
 		}
 	}
-	if canonicalRoot(input.Config.Root).Kind == "ALTERNATE_ROOT" && !req.DryRun {
+	if req.Selection == nil && canonicalRoot(input.Config.Root).Kind == "ALTERNATE_ROOT" && !req.DryRun {
 		diagnostics = append(diagnostics, newDiagnostic(
 			severityError, "policy.root_override_denied", stageResolve,
 			"alternate-root plans are read-only and cannot authorize host mutation",
@@ -2021,6 +2157,15 @@ func evaluateGates(req Request, input Input) []Diagnostic {
 }
 
 func resolveRemove(req Request, input Input, reqDigest, ctxDigest string, diagnostics []Diagnostic) (*Plan, error) {
+	if req.Selection != nil {
+		plan, _, err := resolveRemoveOrphansResult(req, input, reqDigest, ctxDigest, diagnostics)
+		return plan, err
+	}
+	if input.Orphan != nil {
+		diag := orphanInvariantDiagnostic("orphan context supplied for ordinary remove")
+		plan := buildBlockedPlan(req, input, reqDigest, ctxDigest, append(diagnostics, diag))
+		return plan, typedErrorFromDiagnostic(diag)
+	}
 	if err := validateResolvedConfig(input.Config, false); err != nil {
 		var typed *TypedError
 		if errors.As(err, &typed) {
@@ -3012,6 +3157,7 @@ func finalizePlan(req Request, input Input, reqDigest, ctxDigest string, root Ro
 		Diagnostics:            diagnostics,
 		Unchanged:              unchanged,
 		HoldPkg:                hold,
+		orphanSelection:        req.Selection != nil && req.Operation == OperationRemove,
 	}
 	digest, err := ComputePlanDigest(*plan)
 	if err == nil {

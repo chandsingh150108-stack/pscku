@@ -1,0 +1,52 @@
+{
+  "schema": "pscku.orphan.golden.v1",
+  "provenance": {
+    "synthetic": true,
+    "ci_auto_update": false,
+    "note": "hand-authored deterministic plannerbridge orphan fixtures; values recorded by implementation and compared by default tests"
+  },
+  "cases": {
+    "orphan_plan": {
+      "request_digest": "sha256:846710112e8adf113f91edfce38d38955c05804f7eea66048f1857bd1f2531bd",
+      "context_digest": "sha256:49e3476c84812b486dceb17841905e4790766e824c786a1e50e32b8d702e3be2",
+      "plan_digest": "sha256:6e7466bcf1ea670f3a77b31523f595fb68fa6cf70b32529d00bc7baa364d7d07",
+      "canonical_plan_sha256": "sha256:6e7466bcf1ea670f3a77b31523f595fb68fa6cf70b32529d00bc7baa364d7d07"
+    },
+    "orphan_plan_include_foreign": {
+      "request_digest": "sha256:eb29235a068f957b1f570c83a8815f46496ab40b07ef5481e5cfdd818066921e",
+      "context_digest": "sha256:c7a91e87014bdde2e04e072b133514820a43d2c8b6d23fceb08d9952aa948c5f",
+      "plan_digest": "sha256:cd1161fbca2c1c77df9dd23385c43c2c8b70a2fa356ad941a96e75cb840c050b",
+      "canonical_plan_sha256": "sha256:cd1161fbca2c1c77df9dd23385c43c2c8b70a2fa356ad941a96e75cb840c050b"
+    },
+    "orphan_plan_keep": {
+      "request_digest": "sha256:ef1a4699b262ea95e9d5783cfca329ad6dbc65054a9eaaa28732279c1ec4e86a",
+      "context_digest": "sha256:f064b67f30904a5c0477414f7db786589c3e081c8b550290ec151ce798cd4c78",
+      "plan_digest": "sha256:268bda0e520ed36f97dc02bad1cf91654e00fb78b38ce29f0b320871a08c13e1",
+      "canonical_plan_sha256": "sha256:268bda0e520ed36f97dc02bad1cf91654e00fb78b38ce29f0b320871a08c13e1"
+    },
+    "orphan_plan_noop": {
+      "request_digest": "sha256:846710112e8adf113f91edfce38d38955c05804f7eea66048f1857bd1f2531bd",
+      "context_digest": "sha256:68f6535dfe5d03a017033deaf3f7f70c432035e9f63be8258224d8fcba869da3",
+      "plan_digest": "sha256:b8afe7c899e7acb5afac9067ff13caf02cfc2dc4556c7d244cb7163ba866b7fd",
+      "canonical_plan_sha256": "sha256:b8afe7c899e7acb5afac9067ff13caf02cfc2dc4556c7d244cb7163ba866b7fd"
+    },
+    "domain_separation_orphan_lib": {
+      "request_digest": "sha256:846710112e8adf113f91edfce38d38955c05804f7eea66048f1857bd1f2531bd",
+      "context_digest": "sha256:dbad63a9658d9b18e46236572b08e621e986754d8942055170eb5a8f3b013809",
+      "plan_digest": "sha256:673204d0da7cbf684b95ec322f3c3203bb54f4c89693b394c21e4664f0c31531",
+      "canonical_plan_sha256": "sha256:673204d0da7cbf684b95ec322f3c3203bb54f4c89693b394c21e4664f0c31531"
+    },
+    "domain_separation_ordinary_lib": {
+      "request_digest": "sha256:83921a49acca6f5c29a84f1ee64f358413351304f976c64d6d9bb355f2e5ad5b",
+      "context_digest": "sha256:4c5f76f0aac895bd24e3d35dc57dc8d3106651086983cbcfff482d4dc7c39c34",
+      "plan_digest": "sha256:2c8387b5c6db2e0bc294e6c161698ce425c389eea407f15f4e8b011140b9b8bd",
+      "canonical_plan_sha256": "sha256:2c8387b5c6db2e0bc294e6c161698ce425c389eea407f15f4e8b011140b9b8bd"
+    },
+    "ordinary_remove_legacy": {
+      "request_digest": "sha256:4ceec2342aba189ee3032c1318f843a9ec87f8d5321964e39467c2fe2b11a213",
+      "context_digest": "sha256:ba5a59253fa44cf38a8b1742a0f3ad4fa51359ae866b91abbb8d49ea44c2cd5f",
+      "plan_digest": "sha256:afbf6d184c6434825d493b87777034344581178e30fbdc8f12292959962d902b",
+      "canonical_plan_sha256": "sha256:afbf6d184c6434825d493b87777034344581178e30fbdc8f12292959962d902b"
+    }
+  }
+}
