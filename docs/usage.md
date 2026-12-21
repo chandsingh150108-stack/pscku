@@ -111,6 +111,13 @@ PSCKU_VERSION=0.3.0 make build
 ./dist/pscku --json version
 ```
 
+Release scope, component history, observed verification evidence, unverified
+boundaries, and known limitations for this release line are recorded in
+[`release/v0.3.0.md`](release/v0.3.0.md) and
+[`../CHANGELOG.md`](../CHANGELOG.md); v0.2.0 and v0.1.0 release notes remain in
+[`release/v0.2.0.md`](release/v0.2.0.md) and
+[`release/v0.1.0.md`](release/v0.1.0.md).
+
 ## Installation, helper boundary, and admin policy
 
 `make` does not install either binary, provision the build rootfs, or create or

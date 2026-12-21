@@ -277,6 +277,37 @@ the authoritative audit-resolution appendix
   still fail `source.unavailable`; `aur install` still fails
   `policy.verified_staging_unavailable`.
 
+### Verification and bugfixes
+
+Verification results were observed on the code tree at HEAD
+`7c6ccac4603da81d999f93bec9068b43d5700c11` (2026-12-21) on Linux/amd64 with
+Go `go1.27.5-X:nodwarf5` and `PSCKU_VERSION=0.3.0`: `go test -count=1 ./...`
+and `go test -race -count=1 ./...` each exited `0` with all 52 packages `ok`;
+`go vet ./...` and `make fmt-check` exited `0`; and
+`env PSCKU_VERSION=0.3.0 make release` exited `0` (52 packages `ok`, built
+`pscku` `0.3.0` with commit
+`7c6ccac4603da81d999f93bec9068b43d5700c11` and date
+`2026-12-21T03:58:29Z`, plus `pscku-helper`, and
+`cd dist && sha256sum -c SHA256SUMS` reported both `OK`).
+`./dist/pscku --version` printed the expected `0.3.0` line and
+`./dist/pscku --json version` emitted a one-line `pscku.output.v1` envelope
+with `data.version` `0.3.0`;
+Linux/arm64 `CGO_ENABLED=0` cross-builds of `./cmd/pscku` and
+`./cmd/pscku-helper` exited `0` (cross-build only; no native arm64 runtime).
+Independent testing/regression runs on fixed trees found and drove fixes: the
+52-package unit/race/vet/fmt/release checks, 300 built-binary cache checks and
+28 PTY prune checks (on earlier fixed revision `a6e4f56`), isolated XDG smoke
+checklist steps 7–12, full e2e, post-fix overlay/regression tests, static
+security/correctness fixes, and the final code-tree matrix above. No final
+tag-tree release build or deterministic-artifact claim beyond these observed
+results is made here; the tag/docs commit is recorded by release finalization.
+See [`docs/release/v0.3.0.md`](docs/release/v0.3.0.md) for the observed
+command/result table, the explicit "What was not verified here" boundaries (no
+live AUR network/TLS, no real git/AUR fetch, no real
+pacman/makepkg/gpg/bwrap/sudo/helper/root/package transactions, no native
+arm64 runtime, no actual Go 1.23 toolchain locally, no push/publish/deploy),
+and the complete v0.3.0 limitations.
+
 ### Known limitations
 
 - The AUR metadata cache is disposable and advisory only: it never establishes
