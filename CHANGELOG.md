@@ -218,6 +218,34 @@ Go 1.23 toolchain run, push/publish/deploy/sign, or host config/DB access was
 performed; see [`docs/release/v0.5.0.md`](docs/release/v0.5.0.md) for the full
 observed table, unverified boundaries, and limitations.
 
+### Final tagged-tree verification
+
+On the clean annotated `v0.5.0` tagged tree at commit
+`331ecfc22d7516e03070fa80146151d23d6b237e` with no `PSCKU_VERSION` override,
+`env -u PSCKU_VERSION make release` exited `0`: its test run reported all 55
+packages `ok`, vet and fmt-check passed, the build reported `built pscku 0.5.0`
+from tag `v0.5.0` with commit
+`331ecfc22d7516e03070fa80146151d23d6b237e` (date `2026-12-21T22:49:12Z`)
+writing `dist/SHA256SUMS`, and checksum verification reported `pscku: OK` and
+`pscku-helper: OK`. `cat dist/SHA256SUMS` reported
+`c18bd8051e43583f709384b7ce9d134cf5b2ca6e6d37c167cfb580fc78902275  pscku` and
+`6b39a872b6d9089052c74ac8182deb2b6cf6bae30cf8c6bda244f0d996d85d94  pscku-helper`;
+`cd dist && sha256sum -c SHA256SUMS` exited `0` with both binaries `OK`;
+`./dist/pscku --version` printed `pscku 0.5.0` with that tag-target commit;
+and `./dist/pscku --json version` returned `data.name` `pscku` and
+`data.version` `0.5.0`.
+
+After this section, the release docs commit is the final tag target
+(`v0.5.0` is moved to that docs-only commit; code commit remains
+`c7d1e401ed8b9f27347ed8160927c13060c43419`). The standalone `go vet ./...`,
+`go test -count=1 ./...`, `go test -race -count=1 ./...`, `make fmt-check`,
+`gofmt`, arm64 cross-builds, and isolated XDG smoke listed above were run on
+code commit `c7d1e401ed8b9f27347ed8160927c13060c43419` before this docs-only
+commit and were not re-run after it; the final tagged-tree release/checksum/
+version/JSON observations on the final docs-only tag target are reported with
+the release task record. See `docs/release/v0.5.0.md` for the full observed
+table, unverified boundaries, and limitations.
+
 ### Known limitations
 
 - Orphan-specific: no durable requested/keep store (`--keep` per-invocation
