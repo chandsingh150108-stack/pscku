@@ -7,11 +7,19 @@ and human output, error/exit contracts, interaction gates, and the deterministic
 acceptance test matrix and release checklist. It adds no implementation code and
 does not change the v0.2 contracts where v0.3 does not explicitly extend them.
 
+**Audit-resolution authority:** This document is amended by
+[`cache-audit-resolutions.md`](cache-audit-resolutions.md), the normative
+audit-resolution appendix for pscku v0.3. That appendix supersedes any
+conflicting wording in this document, including its test matrix and release
+checklist; provisions it does not contradict remain normative.
+
 **Normative language.** MUST, MUST NOT, SHOULD, and MAY are used as in RFC 2119.
 All field names, tokens, byte values, exit statuses, and file paths are
 normative. All timestamps are UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 
-**Related contracts:** [`cache-offline-v0.3.md`](cache-offline-v0.3.md)
+**Related contracts:** [`cache-audit-resolutions.md`](cache-audit-resolutions.md)
+(authoritative audit resolutions),
+[`cache-offline-v0.3.md`](cache-offline-v0.3.md)
 (storage schema, keys, TTL, fallback, locking, prune action classes),
 [`cli-contract.md`](cli-contract.md) (invocation grammar, JSON envelope, error
 families, stream rules, interaction rules), [`security-model.md`](security-model.md),
@@ -95,17 +103,21 @@ pscku help cache.prune
 
 All existing help forms apply to the new group:
 
-- `pscku help`, `pscku --help`, `pscku -h`: root help; includes a `cache` group
-  line with summary `Inspect, verify, or prune the pscku cache` (wording may be
-  equivalent but MUST list `cache` and its three subcommands).
+- `pscku help`, `pscku --help`, `pscku -h`: root help; includes the `cache`
+  group line. The existing generic root-help template is unchanged and need
+  not list every subcommand at root; the cache summary MAY name
+  `status`/`verify`/`prune` (for example `Inspect, verify, or prune the pscku
+  cache`).
 - `pscku help cache`, `pscku cache --help`, `pscku cache -h`: group help;
   topic `"cache"`, kind group. Usage line
-  `pscku cache <status|verify|prune> [options] [--]` (or equivalent showing all
-  three subcommands); lists `status`, `verify`, `prune` summaries; advertises
-  only presentation flags common to all three (`-h/--help`, `--version`,
-  `--json`, `--color`, `--no-color`, `--quiet`, `--verbose`, `--no-input`) and
-  MUST NOT advertise `--config`, `--no-config`, `--profile`, `--offline`,
-  `--root`, `--source`, `--yes`, `--plan-digest`, or `--dry-run` at group level.
+  `pscku cache <status|verify|prune> [options] [--] [operands...]` (the
+  existing generic group template retaining `[operands...]` is acceptable
+  because operands are rejected at execution); lists `status`, `verify`,
+  `prune` summaries; advertises only presentation flags common to all three
+  (`-h/--help`, `--version`, `--json`, `--color`, `--no-color`, `--quiet`,
+  `--verbose`, `--no-input`) and MUST NOT advertise `--config`,
+  `--no-config`, `--profile`, `--offline`, `--root`, `--source`, `--yes`,
+  `--plan-digest`, or `--dry-run` at group level.
 - `pscku help cache status`, `pscku help cache.status`,
   `pscku cache status --help`/`-h`: topic `"cache.status"`, kind command;
   usage `pscku cache status [options]`; mutation section states read-only;
@@ -279,8 +291,11 @@ newline on stdout:
 - `command` is the canonical dotted command path when resolved (`aur.search`,
   `aur.info`, `cache.status`, `cache.verify`, `cache.prune`, `help`, ...), or
   `null` when no valid command path could be identified (for example an unknown
-  top-level command or unknown `cache` subcommand before resolution). Help
-  responses use `command:"help"` and `data:{"topic":...,"text":...}`.
+  top-level command or unknown `cache` subcommand before resolution). A missing
+  subcommand for a known group (`pscku cache` with no help/version request)
+  emits `command:"cache"` (and details `command:"cache"`), matching the
+  existing `source` group behavior. Help responses use `command:"help"` and
+  `data:{"topic":...,"text":...}`.
 - Failure envelopes have `ok:false`, `data:null`, `error` with exactly
   `code`, `message`, `details` (object), and `warnings` array. Human error/hint
   text is printed to stderr and is never a separate JSON field.
@@ -438,8 +453,14 @@ Success (exit `0`) data shape:
 - At the 10,000-entry/depth-16 scan limit, `truncated` is `true` and counts are
   honest lower bounds; tests assert deterministic limits. Symlinks are never
   followed; hard-linked regular files are counted once by device/inode in
-  `areas`/totals. `entries` area includes legacy and new entry files;
-  `aur_rpc.entry_bytes` counts files under `entries/aur-rpc`.
+  `areas`/totals. `entries` area includes legacy and new entry files under
+  `entries/`; `aur_rpc.entries` counts all direct entries under
+  `entries/aur-rpc/`; `valid_entries` are those passing strict entry metadata
+  validation regardless of blob presence; `invalid_entries = entries -
+  valid_entries`; `aur_rpc.entry_bytes` counts only valid entry JSON record
+  bytes (not invalid files); referenced blobs require canonical `0400`
+  single-link euid-owned regular metadata (lstat only); missing/invalid
+  referenced blobs count in `missing_blobs`.
 
 ### 5.4 `cache.verify` data and failure details
 
@@ -451,12 +472,16 @@ Clean/absent success (exit `0`):
   "verified": true,
   "checked_entries": 4,
   "checked_blobs": 8,
-  "checked_bytes": 17408,
+  "checked_bytes": 16384,
   "scanned_entries": 32
 }
 ```
 
 Absent cache returns `exists:false`, `verified:true`, all counts `0`.
+`checked_entries` counts entry candidates inspected (legacy and aur-rpc
+including invalid), `checked_blobs` counts canonical blobs actually
+hash-checked, and `checked_bytes` counts only their logical bytes (16384 here,
+not 17408 including entry bytes).
 
 On any finding or incomplete scan, the envelope is `ok:false`, `data:null`, and
 `error.code` is `cache.corrupt` with exit status `1`:
@@ -468,7 +493,7 @@ On any finding or incomplete scan, the envelope is `ok:false`, `data:null`, and
   "scan_limit": 10000,
   "checked_entries": 4,
   "checked_blobs": 8,
-  "checked_bytes": 17408,
+  "checked_bytes": 16384,
   "findings": [
     {
       "code": "blob_digest_mismatch",
@@ -483,8 +508,8 @@ On any finding or incomplete scan, the envelope is `ok:false`, `data:null`, and
 
 - `details` contains exactly the fields shown (minus optional `digest`):
   booleans `incomplete_scan`, `findings_truncated`; integers `scanned_entries`,
-  `scan_limit`, `checked_entries`, `checked_blobs`, `checked_bytes`; array
-  `findings` (possibly `[]`).
+  `scan_limit`, `checked_entries`, `checked_blobs`, `checked_bytes` (logical
+  bytes of canonical blobs hashed only); array `findings` (possibly `[]`).
 - Each finding has exactly `code`, `path`, `message`, plus optional `digest`
   (64 lowercase hex) only for canonical-blob findings. `path` is relative to
   `<cache>/pscku/v1`, slash-separated, bounded/sanitized, and never an absolute
@@ -497,8 +522,9 @@ On any finding or incomplete scan, the envelope is `ok:false`, `data:null`, and
   `snapshot_bounds`, `unexpected_entry`, `unsafe_symlink`, `layout_unsafe`.
 - Findings are ordered by `path` then `code`, capped at 256 with
   `findings_truncated:true` while still returning `cache.corrupt` exit `1`.
-  Any scan depth/entry limit or `VerifyMaxBytes = 1 GiB` hit sets
-  `incomplete_scan:true` and returns `cache.corrupt` even with `findings:[]`.
+  Any scan depth/entry limit or `LifecycleMaxReadBytes = 1 GiB`
+  (`VerifyMaxBytes` denotes the same bound) hit sets `incomplete_scan:true`
+  and returns `cache.corrupt` even with `findings:[]`.
 - Unsafe cache root itself fails `environment.permission` (exit `3`), not
   `cache.corrupt`. Unsafe layouts/entries/symlinks inside the root produce
   findings and `cache.corrupt`. State-referenced unreferenced blobs are not
@@ -540,13 +566,20 @@ Success (exit `0`) for both dry-run and confirmed real execution:
   follows consent/prompt gates and performs no creation).
 - `summary` has exactly the 15 fields shown, all integers except
   `remaining_aur_over_cap` boolean. Field semantics follow
-  `cache-offline-v0.3.md` section 8.4; `protected_blobs` counts blobs skipped
-  from deletion by state/entry reference protection, and `remaining_*` is live
-  class accounting after (or predicted after) actions.
+  `cache-offline-v0.3.md` section 8.4; `protected_blobs` counts unique
+  candidate digests skipped from blob deletion solely because state references
+  protect them (entry-referenced blobs are not deletion candidates and are not
+  counted), and `remaining_*` is live class accounting after (or predicted
+  after) actions; LRU eviction fields (`evicted_aur_*`) are separate from
+  orphan-blob fields.
 - `cache prune` never returns `data` on failure; deletion/lock/state failures
   use the error table in Section 6 and never claim success for partial work. A
-  `cache.corrupt` prune failure uses `details:{"operation":"cache.prune",
-  "incomplete_scan":true,"scanned_entries":<int>,"scan_limit":10000}`.
+  `cache.corrupt` prune failure uses
+  `details:{"operation":"cache.prune","incomplete_scan":true,
+  "scanned_entries":<int>,"scan_limit":10000,"read_limit":1073741824}`.
+  Preview/confirmation drift aborts `cancelled` (exit 5) with
+  `details:{"operation":"cache.prune","reason":"plan_changed"}` before any
+  deletion.
 
 ## 6. Exit statuses and error codes
 
@@ -555,7 +588,7 @@ Success (exit `0`) for both dry-run and confirmed real execution:
 | Code | Exit | Commands/triggers | Notes |
 | --- | --- | --- | --- |
 | `cache.corrupt` | `1` | `cache verify` findings/incomplete scan; `cache prune` bounded cache scan/re-plan cannot complete safely (`incomplete_scan:true`). | Additive v0.3 runtime code; details shapes in 5.4/5.5. Never used by `cache status` for findings. |
-| `cache.limit` | `1` | Online AUR refresh commit rejects per-entry record >16 KiB / combined >8 MiB, or class cap 256 MiB still cannot be satisfied after LRU eviction. | Additive v0.3 runtime code; details bounded (`operation`, `limit`, `cap_bytes`, `required_bytes`), no terms/targets. Never returns a stale/partial success. |
+| `cache.limit` | `1` | Online AUR refresh commit rejects per-entry record >16 KiB / combined >8 MiB, class cap 256 MiB still cannot be satisfied after LRU eviction, or online accounting scan exceeds 10000 entries (`limit:"scan"`). | Additive v0.3 runtime code; details bounded (`operation`, `limit`, `cap_bytes`, `required_bytes`), no terms/targets. Never returns a stale/partial success. |
 | `io.error` | `1` | Cache read/write/fsync/rename/delete/lock I/O failure during online commit, verify read failure, prune deletion/re-plan failure. | Partial idempotent prune progress allowed, but never success on failure. |
 | `state.corrupt` | `1` | `cache prune` read-only state/source-state reference snapshot finds corrupt state or source state; `repair --cache-maintenance` failures preserve existing `state.corrupt` mapping. | Never repairs/rewrites state; no cache changes on failure. |
 | `upstream.failed` | `1` | Live AUR search/info failure without fallback: transport-only failure with no valid stale entry, non-2xx/API/RPC error, malformed JSON/schema, TLS verification/protocol error, result/response size limit beyond search cap. | Never falls back on non-transport failures; never caches errors. |
@@ -594,9 +627,10 @@ Success (exit `0`) for both dry-run and confirmed real execution:
 - `cancelled`: mandatory `operation:"cache.prune"` and bounded `reason`; no
   cache/state content.
 - `cache.limit`: details `{"operation":"aur.search"|"aur.info",
-  "limit":"entry"|"entry_record"|"class","cap_bytes":<int>,
-  "required_bytes":<int>}` with caps `8388608`, `16384`, or `268435456` as
-  applicable; no content/terms/targets.
+  "limit":"entry"|"entry_record"|"class"|"scan","cap_bytes":<int>,
+  "required_bytes":<int>}` with caps `8388608`, `16384`, `268435456`, or
+  `10000` (`scan`, `required_bytes` = observed entry count) as applicable; no
+  content/terms/targets.
 - Human error format uses the existing concise stderr lines:
   `pscku: error: <message> [<code>]`, optional `hint: ...`, and `--verbose`
   details only on stderr. No stack traces by default.
@@ -837,7 +871,7 @@ indicate the owning tests; cross-package rows are integration/contract tests.
 
 | ID | Scenario | Key assertions |
 | --- | --- | --- |
-| A1 | Cache grammar/help/version: all help forms, `--json` help data, unknown/missing subcommand, extra operands, `--` operands, unknown/inapplicable flags, duplicates/conflicts, boolean `=value`. | Exit codes/codes per Sections 2/3/6; help/version exit 0 without config/cache access; unknown command `command:null` where unresolved; canonical command field on resolved errors. |
+| A1 | Cache grammar/help/version: all help forms, `--json` help data, unknown/missing subcommand, extra operands, `--` operands, unknown/inapplicable flags, duplicates/conflicts, boolean `=value`. | Exit codes/codes per Sections 2/3/6; help/version exit 0 without config/cache access; missing subcommand emits `usage.missing_argument` with command/details `cache`; unknown command `command:null` where unresolved; canonical command field on resolved errors. |
 | A2 | No config loading: malformed/missing `PSCKU_CONFIG`, invalid `PSCKU_PROFILE`/`PSCKU_OFFLINE`, malformed user config/registry present; cache commands succeed/behave independent; rejected `--config`/`--no-config`/`--profile` exit 2; AUR metadata still loads config/reports config errors. | Cache commands never read config/registry/state; AUR config errors unchanged; tree snapshot no config access writes. |
 | A3 | `cache status`/`verify`: absent/present/corrupt/truncated/unsafe JSON+human exact shapes/tables, exit 0/1/3, quiet/verbose/color/NO_COLOR, stdout/stderr separation, zero-write snapshots, stdin unread. | Exact data/details/exit/human templates; `--no-input` accepted; no writes; no lock creation; no secret/content leaks. |
 | A4 | `cache prune` gates: non-TTY stdin, non-TTY stderr, `--no-input` on TTY, euid-0 (real+dry-run) before reads/prompt; TTY confirm `y`/`yes`/`Y`/`YES`, decline `n`, Empty, EOF, overlong, `maybe`; `--json` prompt on stderr/one envelope; dry-run TTY-free successful; euid-0 precedence with operands vs non-root usage precedence. | `consent.required`/`cancelled`/`policy.root_execution_denied`/`usage.invalid_argument` exact exit/codes/order; stdin read count 0 when gated; exact preview/prompt/default No; no changes on cancel/deny; zero writes dry-run. |
@@ -960,6 +994,12 @@ Implementation/release MUST update, at minimum:
 - `docs/design/cache-offline-v0.3.md`: status/link to this companion; section
   8.1 is aligned with this document and requires all `cache` subcommands to
   reject `--offline` as `usage.unsupported_flag` (exit `2`).
+- `docs/design/cache-audit-resolutions.md`: authoritative audit-resolution
+  appendix; matrices, checklist rows, release notes, and any conflicting
+  wording in this document MUST be updated/read consistently with its R1-R7
+  resolutions (lock order/state-lock concurrency, euid-0 no-cache-write,
+  root/config/CLI precedence, transport/fallback/touch, multi-batch commits,
+  privacy nuance, counters, prune allowlists/preview drift, scan/read caps).
 - `docs/design/security-model.md` and `docs/research/cache-offline.md` /
   `docs/research/test-strategy.md`: update only if status/privacy/test-strategy
   statements still claim AUR metadata is uncached or cache has no lifecycle

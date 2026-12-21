@@ -7,8 +7,15 @@ v0.2 limitations in `README.md` or `docs/usage.md`, this contract governs the
 v0.3 implementation. No Go code or other document is changed by this design
 record.
 
-**Related contracts:** `docs/design/cli-contract.md` (CLI envelope, exit
-codes, stream rules, repair and AUR workflow contracts),
+**Audit-resolution authority:** This contract is amended by
+[`cache-audit-resolutions.md`](cache-audit-resolutions.md), the normative
+audit-resolution appendix for pscku v0.3. That appendix supersedes any
+conflicting wording in this document; provisions it does not contradict remain
+normative.
+
+**Related contracts:** [`cache-audit-resolutions.md`](cache-audit-resolutions.md)
+(authoritative audit resolutions), `docs/design/cli-contract.md` (CLI
+envelope, exit codes, stream rules, repair and AUR workflow contracts),
 `docs/design/security-model.md`, `docs/research/cache-offline.md` (cache
 taxonomy, integrity, locking, and privacy rationale), and the v0.2
 implementation in `internal/cache`, `internal/aurmeta`, `internal/app/aur.go`,
@@ -36,10 +43,13 @@ Decisions fixed by this contract:
 3. The cache is disposable. Deleting the whole cache must not change durable
    state, approvals, consents, source rollback state, pins, or package state.
 4. Cache keys are opaque 64-lowercase-hex SHA-256 digests derived from a
-   domain-separated request identity. Raw query terms and raw target lists
-   MUST NOT appear in entry metadata, filenames, snapshot blobs, quarantine
-   reasons, diagnostics, or lifecycle output. Returned package names and
-   descriptions necessarily appear in the normalized snapshot.
+   domain-separated request identity. Raw request query terms and target lists
+   MUST NOT appear in entry metadata, filenames, quarantine reasons,
+   diagnostics, lifecycle output, or error/warning details. Normalized
+   snapshots necessarily contain returned package names, pkgbases, versions,
+   and descriptions (for info, queried names may equal returned names, so the
+   target list can be inferred); snapshots never store the request URL,
+   headers, raw query encoding, or raw upstream body.
 5. The metadata class cap, per-entry cap, TTL, and scan bounds are fixed
    constants. They are not configurable and add no `pscku.config.v1` keys.
 6. All cache writes are atomic (`temp + fsync + rename + directory fsync`) and
@@ -700,15 +710,19 @@ Semantics:
   `truncated:true`, and preserves counts as lower bounds; it MUST NOT claim
   complete totals when truncated. `scanned_entries` is the actual visited
   entry count.
-- `classes.aur_rpc.entries` counts JSON files under `entries/aur-rpc/`;
-  `invalid_entries` counts files failing strict entry decode/path-key binding/
-  bounds; `valid_entries` is the remainder. `referenced_blobs` counts unique
-  digests from valid entries whose canonical blob file exists as a private
-  regular file (lstat only, no hashing); `referenced_blob_bytes` sums those
-  existing blob logical sizes; `missing_blobs` counts unique referenced digests
-  whose blob is absent. `total_bytes` = `entry_bytes +
-  referenced_blob_bytes`; `over_cap` = `total_bytes > cap_bytes` for the
-  scanned subset (honest only when `truncated:false`).
+- `classes.aur_rpc.entries` counts all direct entries under
+  `entries/aur-rpc/` (files, symlinks, directories, other; any name).
+  `valid_entries` counts those passing strict entry metadata validation
+  (exact layout/mode/owner/single-link/no special bits, canonical
+  `<64hex>.json` key binding, schema, bounds, timestamps) regardless of blob
+  presence; `entry_bytes` sums only their JSON record bytes; `invalid_entries`
+  = `entries - valid_entries`. `referenced_blobs` counts unique digests from
+  valid entries whose canonical blob exists as a private `0400` single-link
+  euid-owned regular file with no special bits (lstat only, no hashing);
+  `referenced_blob_bytes` sums those existing blob logical sizes;
+  `missing_blobs` counts unique referenced digests whose blob is absent or
+  invalid. `total_bytes` = `entry_bytes + referenced_blob_bytes`; `over_cap` =
+  `total_bytes > cap_bytes` (a lower bound when `truncated:true`).
 - `areas` counts regular files by area (`entries` includes both legacy and
   AUR entries, `blobs` includes all blobs, etc.); hard-linked files are counted
   once by device/inode; `total_files`/`total_bytes` sum unique regular files.
@@ -732,9 +746,10 @@ Checks:
    `entries/aur-rpc`, `tmp`, `quarantine`, `locks`) private/regular/no symlink;
    unexpected types/symlinks are findings, never followed.
 2. Every canonical blob `blobs/sha256/<2hex>/<62hex>`: regular single-link
-   owner euid mode `0400`; fully rehash and compare SHA-256 to path digest;
-   malformed/non-canonical names/types are findings. Count total bytes checked
-   against `VerifyMaxBytes = 1 GiB`.
+   owner euid mode `0400` with no special bits; fully rehash and compare
+   SHA-256 to path digest; malformed/non-canonical names/types are findings.
+   Count total logical bytes of canonical blobs actually hash-checked against
+   `LifecycleMaxReadBytes = 1 GiB` (`VerifyMaxBytes` denotes the same bound).
 3. Every entry record under `entries/`:
    - legacy top-level entry: strict legacy v0.2 validation (schema, key,
      digest, size>=0, optional created_at), referenced blob exists canonical
@@ -749,8 +764,8 @@ Checks:
    manifest/signature blobs are referenced only by durable state, not entries.
    It does not read/modify state or approvals.
 5. Scan stops at `LifecycleMaxScanEntries = 10000` entries / depth 16 or
-   `VerifyMaxBytes = 1 GiB`; any limit hit makes the scan incomplete and is an
-   error (`incomplete_scan:true`), never a silent truncation.
+   `LifecycleMaxReadBytes = 1 GiB`; any limit hit makes the scan incomplete
+   and is an error (`incomplete_scan:true`), never a silent truncation.
 
 Clean success JSON `data` (exit 0):
 
@@ -760,10 +775,16 @@ Clean success JSON `data` (exit 0):
   "verified": true,
   "checked_entries": 4,
   "checked_blobs": 8,
-  "checked_bytes": 17408,
+  "checked_bytes": 16384,
   "scanned_entries": 32
 }
 ```
+
+`checked_entries` counts entry candidates inspected (legacy top-level and
+`entries/aur-rpc` including invalid), `checked_blobs` counts canonical blobs
+actually hash-checked, `checked_bytes` counts only their logical bytes (16384
+here, not entry bytes), and `scanned_entries` counts visited directory
+entries.
 
 If any finding exists or the scan is incomplete, return envelope `ok:false`,
 `data:null`, exit `1`, error code `cache.corrupt`, with `details`:
@@ -775,7 +796,7 @@ If any finding exists or the scan is incomplete, return envelope `ok:false`,
   "scan_limit": 10000,
   "checked_entries": 4,
   "checked_blobs": 8,
-  "checked_bytes": 17408,
+  "checked_bytes": 16384,
   "findings": [
     {"code": "blob_digest_mismatch", "path": "blobs/sha256/ab/<62hex>", "message": "blob digest does not match path", "digest": "<64hex>"}
   ],
@@ -837,8 +858,11 @@ CLI/consent rules:
      atomically replaced state records; prune holds the exclusive cache lock,
      which also excludes external-source commits.
   3. Recompute the plan under the lock using the fresh state references; if
-     the bounded scan cannot complete (limit/depth exceeded) fail
-     `cache.corrupt` exit 1 before any deletion. Perform only these action
+     the bounded scan cannot complete (entry/depth/read limit exceeded) fail
+     `cache.corrupt` exit 1 before any deletion with details including
+     `operation:"cache.prune"`, `incomplete_scan:true`,
+     `scanned_entries`, `scan_limit:10000`, and `read_limit:1073741824`.
+     Perform only these action
      classes, never broader than the preview:
      - Remove all recognized temp files/directories under `tmp/` without
        following symlinks (preserve any entry named `db.lck`, consistent with
@@ -906,8 +930,10 @@ Field semantics: `temp_*` and `quarantine_*` removed entries/bytes;
 `orphan_blobs`/`orphan_blob_bytes` unreferenced blobs removed outside LRU
 eviction; `evicted_aur_entries`/`evicted_aur_entry_bytes` LRU entry metadata
 removed; `evicted_aur_blob_bytes` snapshot blob bytes removed as a consequence
-of LRU eviction; `protected_blobs` blobs skipped because state/entry
-references protect them; `remaining_aur_*` post-action live class accounting
+of LRU eviction; `protected_blobs` counts unique candidate digests skipped
+from blob deletion solely because state references protect them
+(entry-referenced blobs are not deletion candidates and are not counted);
+`remaining_aur_*` post-action live class accounting
 (also predicted for dry-run); `remaining_aur_over_cap` true only if cap still
 exceeded (should be false after eviction). Exit 0 even if nothing to prune.
 Errors: root 5, consent 5, cancel 5, lock busy 3, unsafe state/cache paths 3,
