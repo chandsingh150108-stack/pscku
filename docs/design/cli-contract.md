@@ -1,7 +1,8 @@
 # pscku CLI v1 contract
 
-**Status:** Design contract for implementation; **v0.3.0** is the current
-narrowed implementation and test target in this repository. v0.3 implements the
+**Status:** Design contract for implementation; **v0.4.0** is the current
+implementation target in this repository. The **v0.3.0** narrowed baseline and
+its historical notes are preserved below. v0.3 implements the
 documented read-only official/AUR surface, official mutations, source
 registry/keyring, verified signed-manifest external metadata (`search`/`info`
 with durable `pscku.source.state.v1` state, content-addressed manifest/signature
@@ -39,7 +40,41 @@ v0.3 cache/AUR/offline rules are in
 [`cache-audit-resolutions.md`](cache-audit-resolutions.md). Examples use
 illustrative package versions and outputs.
 
-**v0.3.0 implementation notes:** the cache CLI adds additive canonical commands
+**v0.4.0 implementation notes:** v0.4 adds the additive unprivileged `logs`
+command group (`logs.status` read-only metadata-only zero-write, `logs.show`
+read-only strict-schema zero-write, and `logs.purge` mutating with a
+`--dry-run` zero-write preview) and the additive runtime error code
+`logs.corrupt` (family `runtime`, exit `1`), with no change to existing v0.3
+commands, config schema, or log record/redaction schema versions. The `logs`
+group accepts only common presentation/help/version flags plus `--dry-run` on
+`logs.purge`, never loads config/profiles/registry or reads `PSCKU_CONFIG`/
+`PSCKU_PROFILE`/`PSCKU_OFFLINE`, accesses only `paths.Resolve().LogsDir`
+(`<state>/pscku/logs`), and every executed `logs.*` command (including
+`--dry-run`) refuses euid 0 with `policy.root_execution_denied` (`5`) before
+environment/path/scan/lock/prompt/stdin activity; help/version short-circuits
+remain exit `0`. `logs status`/`show`/`purge --dry-run` never write;
+`logs show` validates untrusted JSONL against the fixed schema and fails closed
+`logs.corrupt` on the first invalid record; real `logs purge` requires
+interactive stdin+stderr TTYs, default-No confirmation, and only unlinks planned
+canonical active/rotated log leaves while preserving unknown entries and
+persistent `.lock` sidecars. Fixed nonconfigurable limits and layout/lock rules
+are owned by [`logs-cli-v0.4.md`](logs-cli-v0.4.md); its event catalog adds
+`error_code` to `transaction.start`/`transaction.finish`/`build.start`/
+`build.finish` only. v0.4 also wires best-effort, default-on local structured
+logging (operational `pscku.log`, audit `pscku-audit.log`) into eligible real
+mutations after existing gates, with no logging disable config/flag/env switch,
+fixed rotation caps, no build-log retention (`log_retained:false`), and audit
+`approval.changed` only when a new durable `aur review` approval is created;
+diagnostics bundles, telemetry, crash upload, and log streaming remain absent.
+Normative v0.4 logging behavior is in
+[`logs-cli-v0.4.md`](logs-cli-v0.4.md),
+[`logging-integration-v0.4.md`](logging-integration-v0.4.md),
+[`logging-architecture-v0.4.md`](logging-architecture-v0.4.md), and
+[`logging-audit-resolutions-v0.4.md`](logging-audit-resolutions-v0.4.md), with
+the deterministic test strategy in
+[`logging-test-v0.4.md`](logging-test-v0.4.md).
+
+**v0.3.0 implementation notes (historical):** the cache CLI adds additive canonical commands
 `cache.status`, `cache.verify`, and `cache.prune`, additive runtime error codes
 `cache.corrupt` and `cache.limit` (both exit `1`), and no config schema change.
 All cache subcommands reject `--offline`, `--config`, `--no-config`,
@@ -162,6 +197,7 @@ pscku [options] <command> [command-arguments and options] [--] [operands...]
 pscku source <add|list|remove|enable|disable> [options] [--] [operands...]
 pscku aur <search|info|review|build|install> [options] [--] [operands...]
 pscku cache <status|verify|prune> [options] [--] [operands...]
+pscku logs <status|show|purge> [options] [--] [operands...]
 pscku help [command...]
 ```
 
@@ -182,21 +218,26 @@ pscku help [command...]
   `--version`, the `version` command, and the `help` command still fail on
   unknown options or earlier syntax errors (`--version --bogus`, `version
   --bogus`, `help cache.verify --bogus` keep `usage.unknown_flag`, exit `2`).
-  Help and version never load config or access the cache.
+  Help and version never load config or access the cache or logs directory.
 - **Help grammar:** accepted forms are `pscku help` (root), space-separated paths
-  such as `pscku help source add`, `pscku help aur review`, and
-  `pscku help cache status`, canonical dotted token form such as
-  `pscku help source.add`, `pscku help aur.review`, and
-  `pscku help cache.verify`, group help via `pscku source --help`,
-  `pscku aur --help`, `pscku cache --help`, `pscku help source`,
-  `pscku help aur`, `pscku help cache`, and per-command
-  `pscku <command> --help`/`-h`. A dotted top-level `pscku cache.status` token
-  without `help` is an unknown top-level command (`usage.unknown_command`, `2`);
-  dotted cache paths are valid help topics only. An unknown topic is
+  such as `pscku help source add`, `pscku help aur review`,
+  `pscku help cache status`, and `pscku help logs status`, canonical dotted
+  token form such as `pscku help source.add`, `pscku help aur.review`,
+  `pscku help cache.verify`, `pscku help logs.show`, group help via
+  `pscku source --help`, `pscku aur --help`, `pscku cache --help`,
+  `pscku logs --help`, `pscku help source`, `pscku help aur`,
+  `pscku help cache`, `pscku help logs`, and per-command
+  `pscku <command> --help`/`-h` (including `pscku logs status --help`,
+  `pscku logs show --help`, `pscku logs purge --help`). A dotted top-level
+  `pscku cache.status` or `pscku logs.status` token without `help` is an
+  unknown top-level command (`usage.unknown_command`, `2`); dotted cache/logs
+  paths are valid help topics only. An unknown topic is
   `usage.unknown_command` (`2`); extra/invalid topic tokens are
   `usage.invalid_argument` (`2`). Help and version never load config or access
-  the cache. A missing subcommand (`pscku cache` without help/version) is
-  `usage.missing_argument` (`2`) with command/details `"cache"`.
+  the cache or logs directory. A missing subcommand (`pscku cache` or
+  `pscku logs` without help/version) is `usage.missing_argument` (`2`) with
+  command/details `"cache"`/`"logs"` respectively; root help orders the groups
+  `source`, `aur`, `cache`, `logs`, then `repair`/`doctor`/`version`/`help`.
 - A bare `pscku` with both stdin and stdout terminals prints concise help on
   stdout and exits `0`. Otherwise it is `usage.no_command` with exit `2`.
 - Unknown commands/options are errors, never ignored. A close spelling may be
@@ -228,7 +269,14 @@ For deterministic failures, validation proceeds in this order:
    with `policy.root_execution_denied` (`5`); euid-0 read-only invocations are
    admitted only when every config/registry/keyring/root path they would access
    is root-owned and non-user-writable, otherwise they are refused before
-   reading user paths (Section 6.7);
+   reading user paths (Section 6.7). Every executed `logs.*` command
+   (`logs.status`, `logs.show`, `logs.purge`, including `logs purge --dry-run`)
+   fails closed with `policy.root_execution_denied` (`5`) when euid is `0`
+   before environment resolution, path stat/open/readdir, scanning, locking,
+   prompting, or stdin reads; root read-only path admission is never used for
+   `logs`. Usage/applicability checks (`2`) precede the gate, while `logs`
+   operand rejection (`2`) follows it (see [`logs-cli-v0.4.md`](logs-cli-v0.4.md)
+   Section 2.3);
 3. config/environment selection and strict config loading (`3`) under the
    admission decision from step 2;
 4. operand/argument validation (`2`); all usage validation that does not require
@@ -283,6 +331,9 @@ resolution or elevation.
 | `cache status` | None | Read-only, zero-write | Bounded lstat-only inventory of the disposable pscku cache (`aur_rpc` class and six regular-file areas); never returns `cache.corrupt` for findings; no network/config/state access or lock creation. |
 | `cache verify` | None | Read-only, zero-write | Bounded full integrity verification of canonical blobs, entries, and snapshots; validates top-level metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` without descending/counting their contents; findings/incomplete scan fail `cache.corrupt` (1); no quarantine or lock/dir creation; no state access. |
 | `cache prune [--dry-run]` | None | Mutating unless `--dry-run` | Explicit interactive-TTY-confirmed deletion of allowlisted temp/quarantine/corrupt cache metadata, orphan/non-state-protected blobs, and LRU AUR entries to the 256 MiB cap; `--dry-run` is no-prompt/no-write preview; both real and dry-run take a bounded read-only state-reference snapshot (shared existing state lock only, released before cache scanning) and never modify state; euid 0 refused including dry-run; no `--yes`; revalidates each leaf before unlink, aborts `plan_changed` on drift/swap, reports actual summary, modifies no state/approvals/keyrings/workspaces contents/git contents/usage/locks contents, never touches pacman, and only creates a missing cache `.lock` inside an existing private root for real prune. |
+| `logs status` | None | Read-only, metadata-only, zero-write | Bounded metadata inventory of `$XDG_STATE_HOME/pscku/logs/` (operational/audit active/rotation/lock presence and bytes, unknown/scan counts); never reads log content, locks, writes, or reports `logs.corrupt`; euid 0 refused; never loads config/profile/offline env or accesses state/cache siblings. |
+| `logs show` | None | Read-only, zero-write | Deterministic ordered strict-schema read of recognized active/canonical-rotation log files only; fails closed `logs.corrupt` on first invalid record with exact bounded details; bounded to 512 records/8 MiB with honest `truncated`; no semantic re-redaction or raw rejected-line echo; no locks/writes; euid 0 refused. |
+| `logs purge [--dry-run]` | None | Mutating unless `--dry-run` | Interactive stdin+stderr TTY default-No confirmed deletion of planned recognized active/canonical-rotation log leaves only; `--dry-run` is zero-write/no-prompt/no-lock preview; never parses JSONL content; revalidates identity/metadata/digests under operational-then-audit locks with one aggregate 2000 ms wait; preserves unknown entries and persistent `.lock` sidecars; euid 0 refused including `--dry-run`; no `--yes`. |
 | `repair` | None (action flags) | Mutates pscku-owned state | Idempotent pscku-owned recovery/acknowledgment only; confirmation required; `--cache-maintenance` accepts legacy+new AUR cache entries, protects valid AUR-entry/source-state referenced blobs, quarantines corrupt cache metadata, never evicts to cap; never touches pacman DB/locks/package files. |
 | `doctor` | None | Read-only | Local diagnostics only; no network, writes, elevation, or mutation. |
 | `version` | None | Read-only | Prints version information; no config load. |
@@ -842,15 +893,18 @@ install as separate gates. `install` never consults the AUR.
   `{"name": "pscku", "version": string}`; human output is one line
   `pscku <version>`.
 - Accepted help forms: `pscku help`, `pscku help <command...>` space-separated
-  paths (`pscku help source add`, `pscku help aur review`), canonical dotted
-  token form (`pscku help source.add`, `pscku help aur.review`), group help via
-  `pscku source --help`, `pscku aur --help`, `pscku help source`, `pscku help
-  aur`, and per-command `pscku <command> --help`/`-h`. Generates help to stdout
-  and exits `0` without loading config. Unknown topic is exit `2` with
-  `usage.unknown_command`; extra/invalid topic tokens are exit `2` with
-  `usage.invalid_argument`. JSON data is `{"topic": string, "text": string}`
-  where `topic` is the canonical dotted command path or group path (or `"pscku"`
-  at the root).
+  paths (`pscku help source add`, `pscku help aur review`,
+  `pscku help cache status`, `pscku help logs status`), canonical dotted
+  token form (`pscku help source.add`, `pscku help aur.review`,
+  `pscku help cache.verify`, `pscku help logs.show`), group help via
+  `pscku source --help`, `pscku aur --help`, `pscku cache --help`,
+  `pscku logs --help`, `pscku help source`, `pscku help aur`,
+  `pscku help cache`, `pscku help logs`, and per-command
+  `pscku <command> --help`/`-h`. Generates help to stdout and exits `0` without
+  loading config. Unknown topic is exit `2` with `usage.unknown_command`;
+  extra/invalid topic tokens are exit `2` with `usage.invalid_argument`. JSON
+  data is `{"topic": string, "text": string}` where `topic` is the canonical
+  dotted command path or group path (or `"pscku"` at the root).
 
 ### 3.13 `cache status|verify|prune`
 
@@ -998,6 +1052,227 @@ pscku cache prune [--dry-run] [options]
   --cache-maintenance` remains the separate quarantine/usage-recompute path
   that never evicts to the cap.
 
+### 3.14 `logs status|show|purge` (v0.4)
+
+```text
+pscku logs status [options]
+pscku logs show [options]
+pscku logs purge [--dry-run] [options]
+pscku help logs
+pscku help logs status
+pscku help logs show
+pscku help logs purge
+pscku help logs.status
+pscku help logs.show
+pscku help logs.purge
+```
+
+Normative v0.4 rules for the `logs` group, events, limits, exact JSON/human
+templates, layout validation, and error details are owned by
+[`logs-cli-v0.4.md`](logs-cli-v0.4.md) (with integration/architecture/test
+companions [`logging-integration-v0.4.md`](logging-integration-v0.4.md),
+[`logging-architecture-v0.4.md`](logging-architecture-v0.4.md),
+[`logging-test-v0.4.md`](logging-test-v0.4.md), and
+[`logging-audit-resolutions-v0.4.md`](logging-audit-resolutions-v0.4.md)).
+The canonical commands are `logs.status` (read-only metadata-only zero-write),
+`logs.show` (read-only zero-write strict-schema reader), and `logs.purge`
+(mutating; `--dry-run` is a read-only zero-write preview). All three take no
+operands; every operand is `usage.invalid_argument` (`2`) after the euid gate.
+`pscku logs` without a subcommand is `usage.missing_argument` (`2`) with
+`command:"logs"` and parser details
+`{"command":"logs","argument_index":<n>}` (`2` for bare `pscku logs`). Unknown
+subcommands (including `logs prune`), unknown flags, repeated single-occurrence
+options, boolean `=value`, and conflicts follow existing `usage.*` (`2`) rules.
+There are no aliases, `--yes`, `logs tail`/`follow`, file/path operands, or
+config/profile/offline/root/source options.
+
+- **Help/version:** root help lists the `logs` group after `cache` and before
+  `repair`; group help (`pscku logs --help`, `pscku logs -h`, `pscku help logs`)
+  has topic `logs`, usage
+  `pscku logs <status|show|purge> [options] [--] [operands...]`, subcommand
+  summaries, only presentation flags at group level, and no `--dry-run` at group
+  level. Command help topics `logs.status` (`pscku logs status [options]`,
+  read-only), `logs.show` (`pscku logs show [options]`, read-only), and
+  `logs.purge` (`pscku logs purge [--dry-run] [options]`, mutating; advertises
+  `--dry-run` and default-No confirmation, never `--yes`) are reachable via
+  space/dotted `help` forms and `--help`/`-h`. Once a valid path is known,
+  help wins over other flags (`pscku logs purge --help --bogus` is help, exit
+  `0`); unknown group/subcommand still fails first (`pscku logs bogus --help`
+  is `usage.unknown_command`). `--version`/`version`/`help` still fail on
+  unknown options (`usage.unknown_flag`, `2`). Help/version never load config,
+  read environment paths, or access the logs directory.
+- **Options and applicability:** all three accept only `-h`/`--help`,
+  `--version`, `--json`, `--color <auto|always|never>`, `--no-color`,
+  `--quiet`, `--verbose`, and `--no-input`. `--dry-run` is accepted only by
+  `logs.purge`; any known inapplicable flag (`--dry-run` on status/show,
+  `--yes`, `--config`, `--no-config`, `--profile`, `--offline`, `--root`,
+  `--source`, `--plan-digest`, source/AUR/repair flags, and `--kind
+  pacman-repo`) is `usage.unsupported_flag` (`2`) through applicability (not a
+  pre-config `policy.source_unsupported`), matching `cache.*` parity for
+  `--kind pacman-repo`; unknown options are `usage.unknown_flag` (`2`).
+  `--no-input` is a no-op on `logs status`/`show`/`purge --dry-run` and fails
+  real `logs purge` with `consent.required` (`5`, reason `no_input`) before
+  scanning/prompt/stdin. `--json` emits one envelope on stdout; real purge
+  preview/prompt remain on stderr. `--quiet` never suppresses requested data,
+  errors, warnings, or the purge prompt; `--verbose` adds bounded stderr detail
+  only.
+- **Validation order and euid-0 refusal:** pure argv/help/version/applicability
+  errors (`2`) → euid-0 gate (`policy.root_execution_denied`, `5`) for every
+  executed `logs.*` including `logs purge --dry-run`, before environment
+  resolution, path stat/open/readdir, scanning, locking, prompting, or stdin →
+  operand rejection (`2`) → real-purge TTY/consent gate (`consent.required`,
+  `5`, checked in reason order `stdin_not_tty`, `stderr_not_tty`, `no_input`,
+  `prompt_unavailable`) → path resolution (`environment.state_unavailable`, `3`,
+  reason `logs_unavailable`) → layout/scan/preview/prompt/execution.
+  `policy.root_execution_denied` details are exactly
+  `{"command":"logs.status"|"logs.show"|"logs.purge"}` with no paths/content.
+  `logs` never loads configuration/profiles/registry/state content and never
+  reads `PSCKU_CONFIG`/`PSCKU_PROFILE`/`PSCKU_OFFLINE`; invalid/missing values are
+  irrelevant. No `logs` command performs network I/O, elevation, package
+  operations, subprocess execution, or structured log/audit emission (so no
+  self-created records after purge).
+- **Single path root, layout, and locks:** commands access only
+  `paths.Resolve().LogsDir` (`<state>/pscku/logs`, default
+  `$HOME/.local/state/pscku/logs`) and, for safety checks, its ancestors (via
+  `lstat`; no sibling state/approvals/consents/keyrings/source-state/audit/pins/
+  ops/locks under `<state>/pscku/v1`, cache, workspaces, config, or registry).
+  Existing ancestors must be real non-symlink directories; non-pscku ancestors
+  reject non-sticky group/world-write bits; if present `<state>/pscku` and
+  `LogsDir` must be euid-owned real `0700` directories with no special bits; a
+  missing component means logs are absent (`exists:false`, no creation), and any
+  unsafe/error layout fails `environment.permission` (`3`, reason
+  `logs_dir_unsafe`) without repair. Recognized names are exactly active
+  `pscku.log`/`pscku-audit.log`, canonical rotations
+  `pscku.log.<N>`/`pscku-audit.log.<N>` with `N` matching
+  `^[1-9][0-9]{0,17}$` (`.999` and other positive 1–18 digit suffixes are
+  canonical; `.0`, `.01`, `.0001`, compressed names, and all other entries are
+  unknown and preserved untouched/counted only), and persistent lock sidecars
+  `pscku.log.lock`/`pscku-audit.log.lock` (never read as log or unlinked).
+  Recognized entries must be regular euid-owned exact-`0600` single-link files
+  with no special bits, accessed via an opened read-only `LogsDir` dirfd with
+  dirfd-relative `O_NOFOLLOW|O_CLOEXEC` (content opens add `O_NONBLOCK`);
+  unsafe recognized entries fail `environment.permission` (`3`, reason
+  `entry_unsafe` or `lock_unsafe`) before content read/prompt/unlink.
+  Enumeration is streaming and bounded to `MaxScanEntries = 1024` examined
+  entries (at most 1025 raw dirents to detect overflow). Fixed nonconfigurable
+  limits: `MaxScanEntries=1024`, `MaxShowRecords=512`,
+  `MaxShowBytes=8388608` (8 MiB), `MaxRecordBytes=16384` (16 KiB),
+  `PurgeMaxRevalidateBytes=67108864` (64 MiB for preview and independently for
+  under-lock revalidation; total invocation read/hash `<=128 MiB`, any single
+  leaf `>64 MiB` rejected), and `LockWait=2000` ms aggregate real-purge lock
+  wait; status byte sums saturate at `9007199254740992` (`2^53`). No config key
+  or option changes any limit.
+- **`logs status`:** metadata-only, zero-write, no content opens/hashing/parsing,
+  no locks, and never returns `logs.corrupt` for content findings or scan
+  truncation. On scan overflow it succeeds with `truncated:true` and honest
+  lower-bound counts over the first 1024 sorted names. Exact success JSON
+  `data`: `{"exists":bool,"truncated":bool,"scanned_entries":int,
+  "scan_limit":1024,"unknown_entries":int,"streams":{"operational":
+  {"active_exists","active_bytes","rotated_files","rotated_bytes",
+  "total_bytes","lock_exists"},"audit":{...same...}}}`; absent returns
+  `exists:false` with all counts/booleans false/zero. Human output is
+  `No pscku logs found.\n` when absent, otherwise the four fixed
+  present/Operational/Audit/Unknown-lines template in `logs-cli-v0.4.md` §5.1.
+- **`logs show`:** deterministic order operational then audit; within each
+  stream canonical rotations in descending numeric suffix order then active base
+  file last; lines ascending from `1`. Recognized log files only (never lock
+  sidecars/unknown entries). Every line is strict-schema validated (UTF-8/no BOM,
+  controls/bidi, compact JSON object/no duplicate keys/no trailing data, closed
+  common/event keys per the 21-event catalog including the additive
+  `error_code` allowlist extension on `transaction.*`/`build.*`, field
+  rules/lengths/numbers, at most 16 event attributes, line `<= MaxRecordBytes`).
+  First invalid record fails closed `ok:false`, `data:null`, `logs.corrupt`
+  (exit `1`) with no previously accepted records/partial output and exact record details
+  `{"operation":"logs.show","stream":"operational"|"audit",
+  "file":"<recognized canonical basename>","line":<1-based>,"reason":"<closed
+  reason>"}`; closed reasons are `record_too_large`,
+  `unterminated_record`, `blank_line`, `invalid_utf8`, `control_character`,
+  `invalid_json`, `duplicate_key`, `not_object`, `trailing_data`,
+  `missing_field`, `unknown_field`, `wrong_type`, `invalid_value`,
+  `field_too_large`, and `too_many_attributes`. Directory scan overflow fails
+  `logs.corrupt` with directory-level null details reason `scan_limit` (same
+  shape for `logs.purge`). No raw rejected lines/content/paths are emitted.
+  Success `data` shape:
+  `{"exists":bool,"truncated":bool,"scanned_entries":int,"scan_limit":1024,
+  "max_records":512,"max_bytes":8388608,"returned_records":int,
+  "returned_bytes":int,"unknown_entries":int,"records":[{"stream","file",
+  "line","record":{...}}]}`. At 512 returned records the scan stops immediately
+  without reading/validating record 513; byte limit counts raw source line
+  bytes including `\n` with only one bounded `MaxRecordBytes+1` lookahead and
+  total source read `<= MaxShowBytes+MaxRecordBytes+1`; truncation is success
+  with `truncated:true` and corruption beyond the stop point is undetected
+  (documented limitation). Human output is `No pscku logs found.\n` absent,
+  `No log records.\n` present-empty, otherwise one structural line per record
+  `<stream> <file>:<line> <ts> <level> <event>[ <event-field>=<json-value>]...`
+  with compact JSON escaping (no HTML escaping, controls/bidi escaped) and a
+  truncation line when truncated; `logs show` performs no semantic redaction or
+  re-sanitization of schema-valid values and never emits rejected raw content.
+  Absent-directory data returns `exists:false`, zero counts, `records:[]`.
+- **`logs purge --dry-run`:** zero-write/no-prompt/no-lock/no creation; validates
+  layout/scan (overflow fails `logs.corrupt` `scan_limit`), plans all recognized
+  active+canonical-rotation leaves for both streams regardless of JSONL content
+  (purge never parses record content; layout-valid corrupt JSONL is purgeable),
+  metadata-validates lock sidecars only, and hashes each planned leaf's snapshot
+  bytes with SHA-256 within the 64 MiB preview budget (over-limit fails
+  `logs.corrupt` reason `revalidate_limit` with directory-level null details
+  before output). Returns `dry_run:true` predicted summary with
+  `vanished_files:0`, `vanished_bytes:0`, `locks_created:0`; absent returns
+  `exists:false`, all summary integers `0`. Human mode prints only the result
+  summary.
+- **Real `logs purge`:** gates/order above; requires interactive stdin+stderr
+  TTYs, `--no-input` absent, prompt environment available, default **No**
+  prompt on stderr after an aggregate preview (no log content/paths/package
+  names/host details; prompt uses counts only). Decline/empty/EOF/invalid/
+  overlong input fails `cancelled` (`5`) with operation `logs.purge` and reasons
+  `declined`/`empty_input`/`eof`/`invalid_input`/`overlong_input`; preview or
+  prompt I/O failure is `io.error` (`1`); no filesystem changes on refusal.
+  After confirmation: re-check `LogsDir`/preview `(dev,ino)` (absent
+  handling; replaced/changed → `cancelled` reason `plan_changed` with zero
+  unlink/lock creation; unsafe → `environment.permission`); acquire both stream
+  locks through the validated `LogsDir` dirfd in fixed order **operational then
+  audit**, creating missing sidecars only here with `O_CREAT|O_EXCL|O_NOFOLLOW|
+  O_CLOEXEC` + `fchmod(0600)` + `fstat` verification (created count `0..2`
+  feeds `locks_created`; created sidecars persist forever and are never
+  unlinked). Both acquisitions share one aggregate `LockWait=2000` ms deadline;
+  context cancellation wins (`cancelled`/`context_cancelled`); timeout is
+  `environment.lock_busy` (`3`, details
+  `{"operation":"logs.purge","reason":"lock_busy","wait_ms":<effective>}`);
+  unsafe/fake/replaced lock is `environment.permission` (`lock_unsafe`);
+  acquired locks release in reverse order (audit then operational) on failure.
+  Under both locks revalidate dir identity, re-scan within the scan bound and compare
+  the plan before the first unlink (new recognized file or changed planned leaf
+  identity/type/mode/owner/nlink/size → `cancelled`/`plan_changed` with zero
+  unlink; confirmed absent planned leaf skipped/counted vanished), then per leaf
+  immediately before unlink revalidate metadata/identity and stream SHA-256 over
+  exactly snapshot bytes within the independent 64 MiB under-lock budget
+  (exhaustion → `cancelled`/`plan_changed`), and unlink only the validated
+  canonical leaf basename via dirfd-relative `unlinkat` (no truncation/rewrite/
+  rename; lock sidecars/unknown/unplanned entries untouched); fsync the
+  `LogsDir` dirfd after unlink(s) (fsync error → `io.error`, stop further
+  unlinks, never success). Increment actual counts/bytes only on successful
+  unlink; partial progress after the first unlink is never reported as success
+  and retry is idempotent. Success `data` shape:
+  `{"dry_run":bool,"exists":bool,"summary":{"operational_files",
+  "operational_bytes","audit_files","audit_bytes","total_files","total_bytes",
+  "vanished_files","vanished_bytes","unknown_entries_preserved",
+  "locks_created"}}`; absent/directory vanished before any unlink returns
+  `exists:false` with all summary integers `0`. Human stdout is the fixed
+  `Logs purge (dry_run=<bool>, exists=<bool>)` + ten summary lines template in
+  `logs-cli-v0.4.md` §5.3.5; `--json` writes only the single envelope.
+- **Error mapping summary:** `logs.corrupt` is an additive runtime code (family
+  `runtime`, exit `1`) returned only by `logs.show`/`logs.purge` with the exact
+  record-level or directory/budget-level details above; `logs.status` never
+  returns it. `environment.permission` (`3`) reasons are `logs_dir_unsafe`,
+  `entry_unsafe`, `lock_unsafe`; `environment.state_unavailable` (`3`) reason
+  `logs_unavailable`; `io.error` (`1`) details `{"operation":<op>}`;
+  `cancelled` (`5`) reasons `context_cancelled` (all commands) or
+  `plan_changed`/prompt-input reasons (purge only); `consent.required` (`5`)
+  reasons above. Details never contain raw log content, decoded field values,
+  secrets, absolute paths, environment dumps, or causes. Human errors use the
+  existing concise stderr format; `--json` failure writes one failure envelope
+  with `warnings:[]` and `data:null`.
+
+
 ## 4. Options
 
 ### 4.1 Common options
@@ -1012,10 +1287,10 @@ pscku cache prune [--dry-run] [options]
 | `--quiet` | none | All operational commands | Sets presentation verbosity to `quiet` (overrides `ui.verbosity`); suppresses non-essential human progress, headers, and chatter. Never suppresses requested data, errors, warnings/security warnings, required mutation results, or changes JSON fields/schema. Conflicts with `--verbose`. |
 | `--verbose` | none | All | Sets presentation verbosity to `verbose` (overrides `ui.verbosity`); extra diagnostics on stderr only; never changes JSON stdout, never dumps env/config/secrets. Conflicts with `--quiet`. |
 | `--no-input` | none | All operational commands | Disables every prompt, including confirmation, provider choice, AUR review, and elevation prompt forwarding, even on a TTY. Does not imply consent. Real package mutations with `--no-input` fail closed with `policy.unattended_unsupported` (`5`) before elevation. |
-| `--config <path>` | path | Operational commands except `source`/`cache`; ignored without loading by help/version | Uses only this config file (and its includes). No `~`, env, glob, or URI expansion; `-` is rejected. Mutually exclusive with `--no-config`. Rejected by `cache` subcommands as `usage.unsupported_flag` (`2`) without config reads. |
-| `--no-config` | none | Same as `--config`; rejected by `source` and `cache` | Disables config discovery, `PSCKU_CONFIG`, `PSCKU_PROFILE`, profiles, and managed external-source registry for this invocation. Mutually exclusive with `--config`/`--profile`. |
-| `--profile <name>` | `^[a-z0-9][a-z0-9_-]{0,31}$` | Same as `--config`; rejected by `source` and `cache` | Selects a profile per the config contract; unknown profile is `config.profile_unknown` (`3`). Mutually exclusive with `--no-config`. |
-| `--offline` | none | `search`, `info`, `upgradeable`, `list`, `doctor`, `aur search`, `aur info`, `aur review`, `aur build`, `aur install`, and `install`/`remove`/`upgrade` with `--dry-run`; rejected by `source` and `cache` | No network attempts. Real package mutations are refused with `offline.refused` (`3`) before network/elevation; external metadata and AUR `search`/`info` use verified cached metadata only (AUR offline replay is read-only zero-write with `offline:true, stale:true`; missing/corrupt cached AUR metadata fails `offline.metadata_unavailable`, `3`); stale/missing cached metadata blocks new plans requiring fresh data. No silent stale override exists in v1; official sync-DB preview staleness is warned explicitly (Section 6.4). `cache` subcommands reject `--offline` (`usage.unsupported_flag`, `2`), never read `network.offline`/`PSCKU_OFFLINE`, and perform no network I/O. |
+| `--config <path>` | path | Operational commands except `source`/`cache`/`logs`; ignored without loading by help/version | Uses only this config file (and its includes). No `~`, env, glob, or URI expansion; `-` is rejected. Mutually exclusive with `--no-config`. Rejected by `cache` and `logs` subcommands as `usage.unsupported_flag` (`2`) without config reads. |
+| `--no-config` | none | Same as `--config`; rejected by `source`, `cache`, and `logs` | Disables config discovery, `PSCKU_CONFIG`, `PSCKU_PROFILE`, profiles, and managed external-source registry for this invocation. Mutually exclusive with `--config`/`--profile`. |
+| `--profile <name>` | `^[a-z0-9][a-z0-9_-]{0,31}$` | Same as `--config`; rejected by `source`, `cache`, and `logs` | Selects a profile per the config contract; unknown profile is `config.profile_unknown` (`3`). Mutually exclusive with `--no-config`. |
+| `--offline` | none | `search`, `info`, `upgradeable`, `list`, `doctor`, `aur search`, `aur info`, `aur review`, `aur build`, `aur install`, and `install`/`remove`/`upgrade` with `--dry-run`; rejected by `source`, `cache`, and `logs` | No network attempts. Real package mutations are refused with `offline.refused` (`3`) before network/elevation; external metadata and AUR `search`/`info` use verified cached metadata only (AUR offline replay is read-only zero-write with `offline:true, stale:true`; missing/corrupt cached AUR metadata fails `offline.metadata_unavailable`, `3`); stale/missing cached metadata blocks new plans requiring fresh data. No silent stale override exists in v1; official sync-DB preview staleness is warned explicitly (Section 6.4). `cache` subcommands reject `--offline` (`usage.unsupported_flag`, `2`), never read `network.offline`/`PSCKU_OFFLINE`, and perform no network I/O. |
 | `--root <path>` | absolute existing directory | `search`, `info`, `list`, `upgradeable`, `doctor`, and `install`/`remove`/`upgrade` with `--dry-run` | Unprivileged read-only alternate package root. Uses consistent `--root`-aware pacman-conf/query resolution; canonical root plus DBPath/CacheDir/db.lck/hook paths are included in plan context/digest. Never forwarded to the helper; real mutations fail `policy.root_override_denied` (`5`); non-host-root plans cannot authorize mutation. Unsupported commands (including all `aur` commands) reject it as `usage.unsupported_flag` (`2`). |
 
 `source` subcommands reject `--config`, `--no-config`, `--profile`, `--offline`,
@@ -1032,7 +1307,18 @@ only by `cache prune` (rejected on `cache status`/`cache verify`); they reject
 no-op for read-only `cache status`/`verify`/`cache prune --dry-run` and fails
 real `cache prune` with `consent.required` (`5`). `--kind pacman-repo` on any
 `cache` subcommand is `usage.unsupported_flag` (`2`) through applicability, not
-a pre-config policy error. `aur search`/`info` accept config/profile/offline;
+a pre-config policy error.
+All `logs` subcommands follow the same applicability shape with canonical
+commands in Section 3.14 and [`logs-cli-v0.4.md`](logs-cli-v0.4.md): they accept
+only the common presentation/help/version flags plus `--dry-run` on
+`logs purge` (rejected on `logs status`/`logs show`), reject `--offline`,
+`--config`, `--no-config`, `--profile`, `--root`, `--source`, `--yes`,
+`--plan-digest`, source/AUR/repair flags, and other operation flags with
+`usage.unsupported_flag` (`2`) without config/profile/offline reads;
+`--no-input` is a no-op for `logs status`/`show`/`purge --dry-run` and fails
+real `logs purge` with `consent.required` (`5`, reason `no_input`), and
+`--kind pacman-repo` on `logs.*` is `usage.unsupported_flag` (`2`) through
+applicability like `cache.*`, not a pre-config `policy.source_unsupported`. `aur search`/`info` accept config/profile/offline;
 `aur review`/`build`/`install` accept config/profile/offline (subject to the
 offline/confirmation rules above) and reject `--root` and `--source` with
 `usage.unsupported_flag`; they never use the AUR metadata cache. `aur install`
@@ -1045,8 +1331,8 @@ make no network calls.
 
 | Option | Value | Commands | Behavior |
 | --- | --- | --- | --- |
-| `--dry-run` | none | `install`, `remove`, `upgrade`, and `cache prune` only | Read-only preview; for package mutations no confirmation prompt, elevation, or package/config/durable-state mutation (including cache/state/journal/approvals); online mode may perform read-only network metadata requests to build an in-memory snapshot, and with `--yes` still produces only a dry-run. For `cache prune --dry-run`: zero-write, no prompt/TTY/stdin read, no lock/dir/state creation, predicted prune summary with `dry_run:true`; rejected on `cache status`/`cache verify` as `usage.unsupported_flag` (`2`). |
-| `--yes` | none | `install`, `remove`, `upgrade` | Suppresses pscku's confirmation prompt only for a fully resolved, revalidated plan on an interactive TTY. Binds to the revalidated resolved plan digest; never maps to `pacman --noconfirm`, never answers pacman prompts, and never bypasses unattended policy, provider choices, review, `HoldPkg`, verification, root/offline policy, or authentication. |
+| `--dry-run` | none | `install`, `remove`, `upgrade`, `cache prune`, and `logs purge` only | Read-only preview; for package mutations no confirmation prompt, elevation, or package/config/durable-state mutation (including cache/state/journal/approvals); online mode may perform read-only network metadata requests to build an in-memory snapshot, and with `--yes` still produces only a dry-run. For `cache prune --dry-run`: zero-write, no prompt/TTY/stdin read, no lock/dir/state creation, predicted prune summary with `dry_run:true`; rejected on `cache status`/`cache verify` as `usage.unsupported_flag` (`2`). For `logs purge --dry-run`: zero-write, no prompt/TTY/stdin read, no lock/dir/state creation, predicted purge summary with `dry_run:true`; rejected on `logs status`/`logs show` as `usage.unsupported_flag` (`2`). |
+| `--yes` | none | `install`, `remove`, `upgrade` (rejected on `logs`, `source`, `cache`, and `aur`) | Suppresses pscku's confirmation prompt only for a fully resolved, revalidated plan on an interactive TTY. Binds to the revalidated resolved plan digest; never maps to `pacman --noconfirm`, never answers pacman prompts, and never bypasses unattended policy, provider choices, review, `HoldPkg`, verification, root/offline policy, or authentication. |
 | `--plan-digest <sha256>` | exact `sha256:<64 lowercase hex>` | `install`, `remove`, `upgrade` | Binds execution (or a new dry-run comparison) to a prior preview's exact `plan_digest`. Drift or mismatch fails `plan.stale` (`5`) with no elevation. |
 | `--source <auto\|official\|external\|aur>` | enum, default `auto` | `search`, `info` only | Read-only source restriction/order selector. Not a mutating-install selector. On `install`/`remove`/`upgrade`, source selection is unsupported: `--source external`/`aur` fails `policy.source_unsupported` (`5`), and any other inapplicable `--source` use is `usage.unsupported_flag` (`2`). |
 | `--kind <manifest>` | enum, default `manifest` | `source add` | Selects the external-source format. Only `manifest` is accepted in v1; `--kind pacman-repo` is recognized-but-unsupported and fails `policy.source_unsupported` (`5`) before config loading/resolution (same pre-config exception bucket as `--source external|aur` on mutations); any other unknown value is `usage.invalid_argument` (`2`). |
@@ -1088,6 +1374,9 @@ or planner input construction; no such planner options are generated.
 - Offline/root/unattended restrictions are precondition/policy failures
   (`3`/`5`), not usage conflicts, because the option is meaningful for that
   command.
+- `logs` commands have no `--yes`/unattended purge mode. `--dry-run` + `--yes`
+  on `logs purge` is rejected because `--yes` is `usage.unsupported_flag` (`2`);
+  repeated/conflicting common options follow existing `usage.conflict` (`2`).
 
 ## 5. Argument validation and option-injection rules
 
@@ -1444,6 +1733,20 @@ the v1 CLI and any attempt to plan/install from an external source fails closed
   adopting it. These read-only root admission checks/refusals are
   side-effect-free and occur before reading file contents or any user state.
   `version`/`help` never load config or access paths.
+- **euid-0 `logs.*` refusal (v0.4):** every executed `logs` command
+  (`logs status`, `logs show`, `logs purge`, including `logs purge --dry-run`)
+  fails closed `policy.root_execution_denied` (`5`) with details
+  `{"command":"logs.status"|"logs.show"|"logs.purge"}` before environment path
+  resolution, `LookupEnv`, `lstat`/open/readdir, scanning, locking, prompting,
+  or stdin reads. `logs` never uses root read-only path admission, has no
+  root-owned logs path, and root never reads/writes/inspects user logs; help and
+  version short-circuits resolved by the parser (`pscku logs --help`,
+  `pscku logs status --help`, `pscku help logs.status`, `--version`) still exit
+  `0` with no path/config access. Usage/applicability errors (`2`) precede the
+  gate; `logs` operand rejection (`2`) follows it (Section 3.14;
+  [`logs-cli-v0.4.md`](logs-cli-v0.4.md) §2.3/§6). Root invocation also never
+  constructs a structured-logging session (logging integration is disabled when
+  euid is 0).
 - **euid-0 AUR no-cache-write mode:** online AUR metadata commands under euid 0
   (after root read-only admission) may perform a read-only cache lookup reusing
   a valid fresh entry and may fetch live data on a miss/expired/rollback entry
@@ -1556,8 +1859,10 @@ Rules:
   with dots (`search`, `info`, `install`, `remove`, `upgrade`, `upgradeable`,
   `list`, `source.add`, `source.list`, `source.remove`, `source.enable`,
   `source.disable`, `aur.search`, `aur.info`, `aur.review`, `aur.build`,
-  `aur.install`, `repair`, `doctor`, `version`, `help`), or `null` only for an
-  error before command resolution. `ok` is a JSON boolean.
+  `aur.install`, `cache.status`, `cache.verify`, `cache.prune`, `logs.status`,
+  `logs.show`, `logs.purge`, `repair`, `doctor`, `version`, `help`; group name
+  `logs` (or `cache`) for the missing-subcommand parser error), or `null` only
+  for an error before command resolution. `ok` is a JSON boolean.
 - On success, `error` is `null` and `data` is the command-specific object from
   Section 3. On failure, `data` is `null`, `error` is non-null, and `error` has
   exactly the required fields `code` (stable dot-namespaced string), `message`
@@ -1610,6 +1915,22 @@ Rules:
   `dry_run`, `exists`, `summary` with the 15 bounded removal/remaining fields
   (see `docs/usage.md` and `cache-cli-test-v0.3.md` Section 5.5); failure
   details shapes are exact and sanitized (no cached content/terms/targets).
+- `logs status`/`logs show`/`logs purge` data (v0.4): exact field names, types,
+  limits, ordering, and human templates are owned by
+  [`logs-cli-v0.4.md`](logs-cli-v0.4.md) Section 5. `logs status` returns
+  `exists`, `truncated`, `scanned_entries`, `scan_limit:1024`,
+  `unknown_entries`, `streams.operational`/`streams.audit` each with
+  `active_exists`, `active_bytes`, `rotated_files`, `rotated_bytes`,
+  `total_bytes`, `lock_exists`. `logs show` returns `exists`, `truncated`,
+  `scanned_entries`, `scan_limit:1024`, `max_records:512`, `max_bytes:8388608`,
+  `returned_records`, `returned_bytes`, `unknown_entries`, and `records` (each
+  `{"stream","file","line","record"}` with the closed canonical record payload;
+  empty `[]`, never null). `logs purge` returns `dry_run`, `exists`, and
+  `summary` with `operational_files`, `operational_bytes`, `audit_files`,
+  `audit_bytes`, `total_files`, `total_bytes`, `vanished_files`,
+  `vanished_bytes`, `unknown_entries_preserved`, and `locks_created`. Failure
+  details for `logs.*` are the exact bounded shapes in Section 8.2 below and
+  `logs-cli-v0.4.md` Section 6.
 - `Diagnostic`: canonical shared planner/CLI diagnostic object used everywhere
   (`error.details.diagnostics`, warnings/plan details, and planner mapping) with
   exactly:
@@ -1676,11 +1997,11 @@ Rules:
 | Exit | Meaning | Examples |
 | --- | --- | --- |
 | `0` | Success | Completed operation; empty search/list/upgradeable/doctor-warning result; resolved `--dry-run` plan; help/version; idempotent no-op. |
-| `1` | General/runtime failure | Unclassified child/transaction failure, I/O/state/cache corruption (`cache.corrupt`, `state.corrupt`), cache limit (`cache.limit`), internal/build/upstream failure, doctor error findings, partial/unknown interrupted transaction. |
+| `1` | General/runtime failure | Unclassified child/transaction failure, I/O/state/cache corruption (`cache.corrupt`, `state.corrupt`), cache limit (`cache.limit`), log corruption (`logs.corrupt`, v0.4), internal/build/upstream failure, doctor error findings, partial/unknown interrupted transaction. |
 | `2` | Command-line usage error | Unknown command/flag, missing/extra operand, invalid package/path/digest/value, conflicting/unsupported option, bare no-command in non-TTY. |
-| `3` | Environment/precondition/config failure | Invalid config/env, missing required tool, unsafe state/cache permission (`environment.permission`), elevation/sandbox/source/offline metadata unavailable (`offline.metadata_unavailable`), offline-refused mutation, lock busy. |
+| `3` | Environment/precondition/config failure | Invalid config/env, missing required tool, unsafe state/cache/log permission (`environment.permission`, including `logs_dir_unsafe`/`entry_unsafe`/`lock_unsafe`), unresolvable logs path (`environment.state_unavailable`, `logs_unavailable`), elevation/sandbox/source/offline metadata unavailable (`offline.metadata_unavailable`), offline-refused mutation, lock busy (including `logs` aggregate purge lock timeout with `wait_ms`). |
 | `4` | Requested target/resource not found | Missing package, repository, external source, dependency, review/approval record, AUR commit, or operation id (`state.operation_not_found`). |
-| `5` | Refused/policy/consent/review/cancelled | Unattended/non-TTY/`--no-input` mutation (including held removals), unresolved provider choice, missing `--yes`, AUR review required, planner/API-only noninteractive held-removal refusal (`policy.holdpkg`; CLI unattended mutations use `policy.unattended_unsupported`), root override/root execution denial (including euid-0 `cache prune` real or `--dry-run`), non-official selection, verified staging unavailable, stale plan, unresolved operation, verification failure, user cancellation, duplicate source, source removal unconfirmed, real `cache prune` non-TTY/`--no-input` (`consent.required`), prune decline/EOF/`plan_changed` (`cancelled`). |
+| `5` | Refused/policy/consent/review/cancelled | Unattended/non-TTY/`--no-input` mutation (including held removals), unresolved provider choice, missing `--yes`, AUR review required, planner/API-only noninteractive held-removal refusal (`policy.holdpkg`; CLI unattended mutations use `policy.unattended_unsupported`), root override/root execution denial (including euid-0 `cache prune` real/`--dry-run` and every executed `logs.*` command including `logs purge --dry-run`), non-official selection, verified staging unavailable, stale plan, unresolved operation, verification failure, user cancellation, duplicate source, source removal unconfirmed, real `cache prune`/`logs purge` non-TTY/`--no-input` (`consent.required`), prune/logs purge decline/EOF/`plan_changed` (`cancelled`). |
 | `130` | Interrupted before an unresolved mutation | SIGINT converted to a clean cancellation; shell convention `128 + 2`. An interrupted package mutation that may have changed the host reports `1` (`transaction.partial`/`transaction.unknown`) instead of success. |
 
 Raw child exit statuses (including pacman `1`/`127`, `makepkg`, or elevator
@@ -1719,9 +2040,36 @@ diagnostic where practical:
 - **Runtime (`1`):** `runtime.error`, `io.error`, `upstream.failed`,
   `build.failed`, `transaction.failed`, `transaction.partial`,
   `transaction.unknown`, `transaction.interrupted`, `state.corrupt`,
-  `cache.corrupt`, `cache.limit`, `doctor.findings`. `cache.corrupt` and
-  `cache.limit` are additive v0.3 codes; repair keeps `state.corrupt` mapping.
+  `cache.corrupt`, `cache.limit`, `logs.corrupt`, `doctor.findings`.
+  `cache.corrupt` and `cache.limit` are additive v0.3 codes; `logs.corrupt` is
+  the additive v0.4 runtime code (family `runtime`, exit `1`); repair keeps
+  `state.corrupt` mapping.
 - **Interrupted (`130`):** `interrupted`.
+
+### 8.2.1 v0.4 `logs.*` error and details mapping
+
+`logs.*` uses the same envelope/error families as other commands. All details
+are bounded and never contain raw log content, decoded field values, secrets,
+absolute host paths, environment dumps, or causes. `logs.status` never returns
+`logs.corrupt` (content and scan truncation are never corruption for status).
+
+| Code | Exit | Trigger | Exact `details` |
+| --- | --- | --- | --- |
+| `usage.unknown_command` | `2` | Unknown top-level/`logs` subcommand or help topic (`logs prune`, `logs bogus`, top-level `logs.status`) | Existing bounded details (hint may suggest spelling). |
+| `usage.missing_argument` | `2` | `pscku logs` without subcommand; missing option value | `{"command":"logs","argument_index":<n>}` (`2` for bare `pscku logs`) / existing missing-option shape. |
+| `usage.invalid_argument` | `2` | Any operand on `logs.*` (after euid gate); invalid option value; boolean `=value` | Existing bounded details. |
+| `usage.unknown_flag` | `2` | Unrecognized option (never echoes `=value`) | Existing bounded details. |
+| `usage.conflict` | `2` | Repeated single-occurrence option; `--quiet`+`--verbose`; `--no-color`+`--color=always`; config conflicts | Existing bounded details. |
+| `usage.unsupported_flag` | `2` | Any known inapplicable option for `logs.*` (including `--yes`, `--dry-run` on status/show, config/profile/offline/root/source/plan-digest/source/AUR/repair flags, and `--kind pacman-repo`) | Existing bounded details `{"command","option","argument_index"}`. |
+| `policy.root_execution_denied` | `5` | Any executed `logs.status`/`logs.show`/`logs.purge` (including `--dry-run`) under euid `0`, before env/path/scan/lock/prompt/stdin | Exactly `{"command":"logs.status"|"logs.show"|"logs.purge"}`. |
+| `environment.state_unavailable` | `3` | `LogsDir` cannot be resolved (`StateAvailable` false/empty path) | `{"operation":"logs.status"|"logs.show"|"logs.purge","reason":"logs_unavailable"}`. |
+| `environment.permission` | `3` | Unsafe logs directory/ancestor/recognized entry/lock sidecar, unsafe/fake/replaced lock, or unsafe swap/race during open/revalidation | Exactly `{"operation":"logs.status"|"logs.show"|"logs.purge","reason":"logs_dir_unsafe"|"entry_unsafe"|"lock_unsafe"}`. |
+| `environment.lock_busy` | `3` | Real purge aggregate lock-wait deadline expiry before both stream locks are acquired | Exactly `{"operation":"logs.purge","reason":"lock_busy","wait_ms":<effective LockWait>}` (`2000` default or injected lower test limit); context cancellation wins. |
+| `logs.corrupt` | `1` | `logs.show`: first invalid record in deterministic order or directory scan limit; `logs.purge` (dry-run/real preflight): directory scan limit or preview read-budget exceed/leaf `>64 MiB` (`revalidate_limit`). Never returned by `logs.status`. | Record-level (show only) `{"operation":"logs.show","stream":"operational"|"audit","file":"<recognized canonical basename>","line":<1-based>,"reason":"<record reason>"}`; directory/budget-level `{"operation":"logs.show"|"logs.purge","stream":null,"file":null,"line":0,"reason":"scan_limit"|"revalidate_limit"}`. Record reasons: `record_too_large`, `unterminated_record`, `blank_line`, `invalid_utf8`, `control_character`, `invalid_json`, `duplicate_key`, `not_object`, `trailing_data`, `missing_field`, `unknown_field`, `wrong_type`, `invalid_value`, `field_too_large`, `too_many_attributes`. |
+| `io.error` | `1` | Open/read/close/stat/unlink/fsync failure not classified as unsafe/permission; vanished file after enumeration/open/read/close; short read/early EOF before snapshot size; real purge preview/prompt I/O failure or unlink/dir-fsync failure | Exactly `{"operation":"logs.status"|"logs.show"|"logs.purge"}`. Partial purge progress stops further unlinks and is never success. |
+| `consent.required` | `5` | Real `logs.purge` without stdin TTY, without stderr TTY, with `--no-input`, or prompt environment unavailable | `{"operation":"logs.purge","reason":"stdin_not_tty"|"stderr_not_tty"|"no_input"|"prompt_unavailable"}` before scan/preview/prompt/stdin. |
+| `cancelled` | `5` | Real purge decline/empty/EOF/overlong/invalid input; preflight/execution drift; context cancellation at gates/loops/preview/prompt/execution; `logs.show`/`logs.status` context cancellation | Purge: `{"operation":"logs.purge","reason":"declined"|"empty_input"|"eof"|"invalid_input"|"overlong_input"|"context_cancelled"|"plan_changed"}`; show/status: `{"operation":"logs.show"|"logs.status","reason":"context_cancelled"}`. |
+
 
 ### 8.3 Planner-to-CLI code and exit mapping
 
@@ -1892,7 +2240,11 @@ hint; verbose detail stays on stderr and remains redacted.
   `--json` does not imply `--no-input` or `--yes`; on a TTY, prompts remain on
   stderr while stdout remains one JSON document. Automation should use `--json`
   with read-only commands or previews; unattended real mutations are not supported
-  in v1.
+  in v1. v0.4 real `logs purge` follows the same interactive stdin+stderr TTY and
+  default-No stderr prompt rules (no `--yes`; `--no-input` fails
+  `consent.required` reason `no_input`; decline/EOF/invalid input fails
+  `cancelled`); `logs status`/`show`/`purge --dry-run` never prompt or read stdin
+  and are zero-write.
 - `--yes` only suppresses pscku's own plan-confirmation prompt after any provider
   choice, review, trust, digest revalidation, policy, and precondition checks
   pass. It
@@ -1989,7 +2341,7 @@ hint; verbose detail stays on stderr and remains redacted.
 | Managed external registry | `$XDG_CONFIG_HOME/pscku/sources.json` | Strict `pscku.sources.v1` (Section 3.8), kind `"manifest"` only in v1; regular non-symlink file mode `0600` in `0700` directory; owner/mode checks; independent of `config.json`; loaded unless `--no-config`. |
 | Managed external keyring | `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` | Private per-source directory `0700`, files `0600`, no symlinks; explicit `--key-file` public-key import only; matching full fingerprints required. |
 | Durable state | `$XDG_STATE_HOME/pscku/`, default `$HOME/.local/state/pscku/` | User-owned `0700`; includes `v1/sources/<id>.json`, `v1/approvals/<approval-key>.json` (`pscku.aur.approval.v1`), `v1/consents/<consent-ref>.json`, `v1/ops/<operation-id>/...`, `v1/locks/...`; never cache-GC'd. |
-| Logs | `$XDG_STATE_HOME/pscku/logs/pscku.log` and `pscku-audit.log` | Directory `0700`, files `0600`; bounded JSONL per logging contract; no secrets; user-owned and not tamper-proof. |
+| Logs | `$XDG_STATE_HOME/pscku/logs/` (default `$HOME/.local/state/pscku/logs/`): active `pscku.log` and `pscku-audit.log`; canonical rotations `pscku.log.<N>`/`pscku-audit.log.<N>` (`N` matches `^[1-9][0-9]{0,17}$`; `.999` canonical); persistent lock sidecars `pscku.log.lock`/`pscku-audit.log.lock` | Directory `0700` (euid-owned, real, no special bits), logs/locks regular euid-owned exact `0600`, nlink `1`, no special bits; bounded allowlisted JSONL schema/redaction version `"1"`, no secrets, user-owned and not tamper-proof; fixed nonconfigurable caps operational `1 MiB`/`5` files/`14 days` and audit `256 KiB`/`4` files/`90 days`; no daily rotation/compression/build-log retention; lock sidecars persistent and never unlinked; `logs status`/`show`/`purge --dry-run` zero-write, `logs purge` only unlinks planned canonical active/rotation leaves and never accesses sibling state/cache/config. |
 | Root helper audit sink | `/var/log/pscku/helper-audit.jsonl` | Fixed root-owned directory `0700`, file `0600`; written only by `/usr/lib/pscku/pscku-helper`; mandatory pre-spawn audit write fails closed; never caller-selected. |
 | Disposable cache | `$XDG_CACHE_HOME/pscku/v1/`, default `$HOME/.cache/pscku/v1/` | User-owned `0700`; `.lock`, `locks/entry-<64hex>.lock`, `locks/blob-<64hex>.lock`, `tmp/pscku-tmp-<32hex>`, `blobs/sha256/<2hex>/<62hex>` (immutable `0400`; external manifest/signature + AUR normalized snapshots), `entries/aur-rpc/<64hex-key>.json` (`0600`), legacy top-level `entries/<name>.json` (read-compatible only), `quarantine/` (production `q-<12hex>-<unixnano>-<8hex>`, legacy 4-hex cache IDs, repair `q-<16hex>`), `workspaces/`, reserved `git/` (no persistent Git cache), repair-derived `usage.json`. Safe to delete, never authoritative for trust/approvals; `cache status|verify|prune` never load config/profile/offline env, never modify state, inspect/prune only allowlisted pscku cache paths, and `cache prune` reads state references read-only. `cache verify` validates top-level metadata of `workspaces/`, `git/`, `tmp/`, and `quarantine/` without descending/counting their contents. |
 
@@ -2042,6 +2394,42 @@ Additional rules:
   with bounded non-secret context/timestamps. Consent records are retained with
   operation evidence, never removed by cache GC, and deleted only under explicit
   state reset/repair rules; deletion never creates a package mutation.
+- Log lifecycle and structured logging (v0.4): `logs status`, `logs show`, and
+  `logs purge [--dry-run]` access only `paths.Resolve().LogsDir`
+  (`<state>/pscku/logs`) and its ancestor safety checks, never load config/
+  profiles/registry/state content or read `PSCKU_CONFIG`/`PSCKU_PROFILE`/
+  `PSCKU_OFFLINE`, and never access sibling state/approvals/consents/keyrings/
+  source state/audit/pins/ops/locks, cache, workspaces, config, or the helper
+  audit sink. Recognized layout is exactly the active/rotated operational and
+  audit log names plus persistent `.lock` sidecars; canonical rotation suffixes
+  are `^[1-9][0-9]{0,17}$` (`.999` canonical), while `.0`, `.01`, leading-zero/
+  noncanonical suffixes, compressed names, subdirectories, symlinks, and other
+  files are unknown entries preserved untouched and counted only. Fixed
+  nonconfigurable limits are `MaxScanEntries=1024` (at most 1025 raw dirents),
+  `MaxShowRecords=512`, `MaxShowBytes=8388608`, `MaxRecordBytes=16384`,
+  `PurgeMaxRevalidateBytes=67108864` separately for preview and under-lock
+  revalidation (total invocation read/hash `<=128 MiB`, any single leaf `>64
+  MiB` rejected), `LockWait=2000` ms aggregate real-purge wait, `MaxLockWait=
+  500ms` per logger record, `MaxInputBytes=65536`, `MaxFieldBytes=1024`,
+  `MaxAttributes=16`, and `MaxArrayItems=16`; status byte sums saturate at
+  `9007199254740992` (`2^53`). Every executed `logs.*` command including
+  `--dry-run` refuses euid 0 before env/path/scan/lock/prompt/stdin; help/version
+  short-circuits remain exit `0`. Real `logs purge` requires interactive
+  stdin+stderr TTYs, default-No confirmation, locks operational then audit under
+  one aggregate wait, preserves unknown entries and lock sidecars, and only
+  unlinks planned canonical log leaves (never state/approvals/cache/helper audit/
+  pacman/journald); it never parses JSONL content. `logs show` strict-validates
+  records and fails closed `logs.corrupt`; `logs status` is metadata-only and
+  never returns `logs.corrupt`. Structured logging is default-on best-effort
+  for eligible real mutations only: no new config keys/env vars/CLI flags or
+  disable switch; `--quiet`/`--verbose`/`--json`/`--no-color`/`--offline`/
+  `--no-config` do not change persistent log format/location; audit
+  `approval.changed` is emitted only when a new durable `aur review` approval is
+  created (action `approve` only); diagnostics bundles, telemetry, crash upload,
+  build-log retention, compression, and log streaming are absent. See
+  [`logs-cli-v0.4.md`](logs-cli-v0.4.md),
+  [`logging-integration-v0.4.md`](logging-integration-v0.4.md), and
+  [`logging-privacy.md`](../research/logging-privacy.md) status notes.
 - Cache lifecycle is explicit (v0.3): `pscku cache status` and `pscku cache
   verify` are read-only zero-write and never read config/registry/state or
   create locks; `cache verify` validates top-level metadata of `workspaces/`,
@@ -2088,15 +2476,20 @@ Only this allowlist is consulted; unknown `PSCKU_*` variables have no effect:
 | `XDG_STATE_HOME` | Durable state/log/managed-keyring base when absolute. No pscku-specific state override exists in v1. |
 | `XDG_CACHE_HOME` | Disposable cache base when absolute. No pscku-specific cache override exists in v1; unusable cache bases fail `environment.state_unavailable` (`3`) when required, while absent-but-resolvable cache is `exists:false` for read-only/prune outcomes. |
 | `HOME` | Fallback base for XDG defaults; never a state/config override when an XDG variable is usable. |
-| `PSCKU_CONFIG` | Explicit config path when non-empty; ignored when `--config` or `--no-config` is given. Empty means unset. Never read by `cache` commands. |
-| `PSCKU_PROFILE` | Profile name when non-empty and no CLI `--profile`; empty means unset; ignored with `--no-config`. Never read by `cache` commands. |
-| `PSCKU_OFFLINE` | Exactly `true`, `false`, `1`, or `0`; invalid value is `config.env_value` (`3`) for config-loading commands. Lower priority than explicit `--offline`. Never read by `cache` commands (invalid/missing values are irrelevant there). |
+| `PSCKU_CONFIG` | Explicit config path when non-empty; ignored when `--config` or `--no-config` is given. Empty means unset. Never read by `cache` or `logs` commands. |
+| `PSCKU_PROFILE` | Profile name when non-empty and no CLI `--profile`; empty means unset; ignored with `--no-config`. Never read by `cache` or `logs` commands. |
+| `PSCKU_OFFLINE` | Exactly `true`, `false`, `1`, or `0`; invalid value is `config.env_value` (`3`) for config-loading commands. Lower priority than explicit `--offline`. Never read by `cache` or `logs` commands (invalid/missing values are irrelevant there). |
 | `NO_COLOR` | Non-empty disables automatic color only when effective `ui.color`/`--color` is `auto`; explicit config/profile `ui.color=always` or `--color=always` overrides it, and explicit CLI overrides all. |
 
-Explicitly **not** recognized in v1: `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`,
+Explicitly **not** recognized in v1/v0.4: `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`,
 inherited `SUDO_ASKPASS`/`ASKPASS`, `PATH`-based helper/elevation selection, and
-any elevation/desktop helper selector. Unknown `PSCKU_*` variables are ignored
-(except allowlisted ones above); they are never settings.
+any elevation/desktop helper selector. No v0.4 logging or `logs` environment
+switch exists: there is no logging-disable env var (for example
+`PSCKU_NO_TELEMETRY` or a `PSCKU_LOG*` switch), no telemetry environment, and
+`logs` commands read only the same pure XDG/HOME base resolution as
+`paths.Resolve` (they never read `PSCKU_CONFIG`/`PSCKU_PROFILE`/
+`PSCKU_OFFLINE`). Unknown `PSCKU_*` variables are ignored (except allowlisted
+ones above); they are never settings.
 
 Config/source value precedence is CLI flag > allowlisted environment > active
 profile > user config > system config > built-in default, as defined in the
@@ -2124,9 +2517,27 @@ paths.
 - **No secrets in local records.** Config, source registry, managed keyring
   (public keys only), durable state, cache, locks, journals, approvals,
   diagnostics, and logs never store credentials. Logs are allowlisted structured
-  JSONL; raw argv/env/config/child output and search query text are not logged.
-  URLs are reduced to sanitized origins, paths are symbolically labeled/redacted,
-  and password/authorization values are always replaced with a fixed marker.
+  JSONL (`schema_version`/`redaction_version` `"1"`); raw argv/operands/env/
+  config/child output/error text, search query text, source IDs/locations,
+  filesystem/workspace/cache/state paths, URLs/origins, and secrets are never
+  supplied by the v0.4 integration. Integration projects events only through a
+  typed field-allowlist wrapper: `command.*`/`transaction.*`/`source`/`repair`
+  records carry no `target_names` (always nil) and no package names;
+  `package_base`/`commit` are supplied only on `build.*` and the audit
+  `approval.changed` record, and `approval.changed` is emitted only when a new
+  durable `aur review` approval is created (`action="approve"`,
+  `approval_kind="aur_review"`, 64-hex `approval_id`). Build records always use
+  `log_retained:false`; no build logs/child output are retained. The reserved
+  legacy `path` field is unreachable (`unknown_field` in `logs show`). URLs are
+  reduced to sanitized origins where the schema allows, paths are symbolically
+  labeled/redacted, and password/authorization values are always replaced with
+  a fixed marker. `logs show` validates untrusted on-disk JSONL against the
+  fixed closed schema and fails closed `logs.corrupt` on the first invalid
+  record without echoing rejected raw content/paths; schema-valid allowlisted
+  values are displayed structurally without semantic re-redaction (`logs show`
+  is not an export/sanitization guarantee). `logs status` is metadata-only and
+  never reads content or emits names/paths; `logs.*` commands never write
+  structured log or audit records.
 - **No secret in environment/config.** Config schema has no credential fields;
   unknown keys fail. Source records have no auth/token fields. Authentication
   secrets remain inside the administrator-configured elevation tool/agent and
@@ -2136,12 +2547,24 @@ paths.
   desktop surface remains dormant/future.
 - **Local privacy and helper audit exception.** User state/cache/log files are
   user-only (`0700`/`0600`), never placed in `/tmp` shared paths, `/var/log`, or
-  `/var/log/pacman.log`; there is no telemetry or automatic diagnostics upload in
-  v1. `--offline` makes no network attempts, including metadata/diagnostics. The
-  single root-owned audit sink is the fixed helper audit
-  `/var/log/pscku/helper-audit.jsonl` written only by the fixed helper, with
-  bounded sanitized records and fail-closed pre-spawn writes; user audit logging
-  remains under `$XDG_STATE_HOME/pscku/logs/`.
+  `/var/log/pacman.log`; there is no telemetry, diagnostics bundle, crash upload,
+  or automatic diagnostics upload in v1/v0.4. `--offline` makes no network
+  attempts, including metadata/diagnostics. The single root-owned audit sink is
+  the fixed helper audit `/var/log/pscku/helper-audit.jsonl` written only by the
+  fixed helper, with bounded sanitized records and fail-closed pre-spawn writes;
+  user operational/audit logs remain under `$XDG_STATE_HOME/pscku/logs/`
+  (`pscku.log`, `pscku-audit.log`, canonical `.N` rotations, persistent `.lock`
+  sidecars) and are not tamper-proof. v0.4 logging is default-on with no
+  config/flag/env disable switch and fixed nonconfigurable caps (operational
+  1 MiB/5 files/14 days; audit 256 KiB/4 files/90 days; no daily rotation,
+  compression, or build-log retention); audit integration writes only
+  `approval.changed` for newly created approvals; `logs status`/`show`/`purge
+  --dry-run` are zero-write and real `logs purge` is interactive-TTY default-No
+  and only unlinks planned canonical log leaves without touching approvals/
+  consents/keyrings/source state/cache/workspaces/helper audit; every executed
+  `logs.*` refuses euid 0 with `policy.root_execution_denied` (`5`) before
+  environment/path/scan/lock/prompt/stdin, and root never constructs a logger or
+  reads/writes user logs.
 
 ## 12. Concrete examples
 
@@ -2680,7 +3103,7 @@ pscku --json version
   "schema": "pscku.output.v1",
   "ok": true,
   "command": "version",
-  "data": {"name": "pscku", "version": "0.3.0"},
+  "data": {"name": "pscku", "version": "0.4.0"},
   "error": null,
   "warnings": []
 }
@@ -2760,6 +3183,142 @@ pscku --json repair --acknowledge-operation op-abc123 --resolution no-change-ver
 # exit status: 5; code consent.required (or cancelled) unless confirmed on a TTY
 ```
 
+### 12.8 Logs lifecycle (v0.4, illustrative)
+
+The following synthetic examples illustrate the v0.4 `logs` surface; exact
+templates and validation rules are owned by
+[`logs-cli-v0.4.md`](logs-cli-v0.4.md). No test execution is claimed here.
+
+```sh
+pscku --json logs status
+```
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "logs.status",
+  "data": {
+    "exists": false,
+    "truncated": false,
+    "scanned_entries": 0,
+    "scan_limit": 1024,
+    "unknown_entries": 0,
+    "streams": {
+      "operational": {
+        "active_exists": false,
+        "active_bytes": 0,
+        "rotated_files": 0,
+        "rotated_bytes": 0,
+        "total_bytes": 0,
+        "lock_exists": false
+      },
+      "audit": {
+        "active_exists": false,
+        "active_bytes": 0,
+        "rotated_files": 0,
+        "rotated_bytes": 0,
+        "total_bytes": 0,
+        "lock_exists": false
+      }
+    }
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+Non-root `pscku --json logs show` on a present logs directory returns the
+bounded prefix `data` shape with `records` entries in deterministic order
+(operational before audit; descending canonical rotations then active file;
+ascending line numbers), or fails with `logs.corrupt` (exit `1`, `data:null`,
+exact record/directory details) on the first invalid record or scan overflow.
+A schema-valid record example:
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "logs.show",
+  "data": {
+    "exists": true,
+    "truncated": false,
+    "scanned_entries": 2,
+    "scan_limit": 1024,
+    "max_records": 512,
+    "max_bytes": 8388608,
+    "returned_records": 1,
+    "returned_bytes": 318,
+    "unknown_entries": 0,
+    "records": [
+      {
+        "stream": "operational",
+        "file": "pscku.log",
+        "line": 1,
+        "record": {
+          "schema_version": "1",
+          "ts": "2026-12-20T15:04:05.123Z",
+          "level": "WARN",
+          "event": "build.finish",
+          "app_version": "0.4.0",
+          "component": "builder",
+          "invocation_id": "c1f6b7e2a4d94e2f8b3c5a6d7e8f9012",
+          "seq": 42,
+          "result": "failure",
+          "error_code": "build.failed",
+          "duration_ms": 1234,
+          "exit_code": 4,
+          "sandbox": "bwrap",
+          "log_retained": false,
+          "commit": "0123456789abcdef0123456789abcdef01234567",
+          "package_base": "example",
+          "redaction_version": "1"
+        }
+      }
+    ]
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+`pscku --json logs purge --dry-run` is a zero-write/no-prompt/no-lock preview
+that returns `dry_run:true`, predicted summary counts, and zero
+`vanished_*`/`locks_created`:
+
+```json
+{
+  "schema": "pscku.output.v1",
+  "ok": true,
+  "command": "logs.purge",
+  "data": {
+    "dry_run": true,
+    "exists": true,
+    "summary": {
+      "operational_files": 2,
+      "operational_bytes": 2300,
+      "audit_files": 1,
+      "audit_bytes": 500,
+      "total_files": 3,
+      "total_bytes": 2800,
+      "vanished_files": 0,
+      "vanished_bytes": 0,
+      "unknown_entries_preserved": 1,
+      "locks_created": 0
+    }
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+Real `pscku logs purge` requires interactive stdin+stderr TTYs and default-No
+confirmation; non-TTY or `--no-input` fails `consent.required` (`5`) before
+scanning/prompt/stdin, and `--yes` is `usage.unsupported_flag` (`2`). All
+executed `logs.*` commands under euid 0 fail `policy.root_execution_denied`
+(`5`) with `details:{"command":"logs.<verb>"}` before environment/path access.
+
+
 ## 13. v1 boundaries and deferred items
 
 - No arbitrary `pacman`/`makepkg` flag pass-through, no aliases, no standalone
@@ -2772,6 +3331,19 @@ pscku --json repair --acknowledge-operation op-abc123 --resolution no-change-ver
   `--cache-maintenance` (quarantine/usage recompute/protection; never LRU
   eviction), and neither touches package-system repair, rollback, or pacman
   lock/DB/cache/package-file changes.
+- v0.4 adds only the explicit `logs status|show|purge` lifecycle group and
+  best-effort local structured logging for eligible mutating operations, with
+  no new config keys/env vars/aliases. No `logs tail`/`follow`/streaming,
+  filtering/query language, line-range/file/path/root operands, `--yes`/
+  unattended purge, `logs prune`/`logs clear` alias, compression, export,
+  rotation trigger, retention tuning, repair/quarantine, or root access path is
+  provided; `logs` commands never access approvals/consents/keyrings/source
+  state/cache/workspaces/helper audit/pacman logs/journald. There is no logging
+  disable config/flag/env switch, no build-log retention (`log_retained` always
+  `false`), and no diagnostics bundle, telemetry, crash upload, or automatic
+  upload in v0.4; local logs are user-owned, not tamper-proof, and `logs show`
+  is strict structural validation/display only (bounded prefix; corruption after
+  the stop point is undetected).
 - `remove --recursive`, `remove --no-save`, and all `--include-foreign`/
   `--include-optional` behavior are deferred until reviewed chroot/helper action
   variants and the protected-root remove-orphans policy exist. v1 remove is
@@ -2809,12 +3381,16 @@ pscku --json repair --acknowledge-operation op-abc123 --resolution no-change-ver
   streaming/JSON Lines event output are not v1 compatibility promises. Scripts
   must rely on the envelope, exit codes, and stable fields documented above.
 - The full v1 contract surface is not entirely implemented or verified; v0.3.0
-  implements the narrowed subset documented in `README.md`/`docs/usage.md`
-  (including the v0.3 cache/AUR/offline contracts), while broader behaviors
-  still require the implementation tests described here, including canary-
-  secret leakage tests for argv, stderr/stdout, JSON, logs, state, keyring, and
-  cache, plus helper/TTY/unattended/plan-digest/source-registry/offline/
-  cache-lifecycle fixtures.
+  implemented the narrowed subset documented in `README.md`/`docs/usage.md`
+  (including the v0.3 cache/AUR/offline contracts), and v0.4.0 is the current
+  implementation target adding the `logs` lifecycle and structured logging
+  contracts in [`logs-cli-v0.4.md`](logs-cli-v0.4.md),
+  [`logging-integration-v0.4.md`](logging-integration-v0.4.md), and
+  [`logging-test-v0.4.md`](logging-test-v0.4.md), while broader behaviors still
+  require the implementation tests described here and in those contracts,
+  including canary-secret leakage tests for argv, stderr/stdout, JSON, logs,
+  state, keyring, and cache, plus helper/TTY/unattended/plan-digest/source-
+  registry/offline/cache-lifecycle/log-lifecycle/logging-integration fixtures.
   Tests must cover helper/child stdio mapping (pacman stdout redirected to pscku
   stderr, stdout reserved for data/envelope, unrelated fds closed), canonical
   `Diagnostic` schema/lowercase stages, provider-only choices, AUR approval mode/
@@ -3037,3 +3613,56 @@ historical research/planner versions being superseded, not current
     returned names, and low-entropy key hashes are not cryptographic secrecy.
     Fixed limits are not configurable; `aur review`/`build`/`install` never use
     this cache.
+
+17. **v0.4 logs lifecycle and structured logging (adds to v0.3; supersedes
+    `logging-privacy.md` and `cli-ux.md` research proposals where they
+    conflict).** v0.4 adds canonical `logs.status`, `logs.show`, and
+    `logs.purge [--dry-run]`, help topics `logs`/`logs.status`/`logs.show`/
+    `logs.purge`, and additive runtime code `logs.corrupt` (exit `1`). Every
+    executed `logs.*` command (including `--dry-run`) refuses euid 0 with
+    `policy.root_execution_denied` (`5`) before environment/path/scan/lock/
+    prompt/stdin; help/version remain exit `0`; `logs` never loads config/
+    profile/registry/state content or reads `PSCKU_CONFIG`/`PSCKU_PROFILE`/
+    `PSCKU_OFFLINE`, and accesses only `LogsDir` plus ancestor safety checks.
+    `logs status` is metadata-only, zero-write, and never reports
+    `logs.corrupt`; `logs show` is zero-write strict-schema validation that
+    fails closed `logs.corrupt` on the first invalid record with exact bounded
+    details and displays schema-valid values structurally without semantic
+    re-redaction; purge never parses JSONL content, `--dry-run` is zero-write/
+    no-prompt/no-lock, and real purge requires interactive stdin+stderr TTYs,
+    default-No confirmation, locks operational then audit under one aggregate
+    `LockWait=2000` ms deadline, and only unlinks planned canonical active/
+    rotated leaves while preserving unknown/noncanonical entries and persistent
+    `.lock` sidecars. Canonical rotation grammar is shared
+    `^[1-9][0-9]{0,17}$` (`.999` canonical; `.0`/`.01`/leading-zero/compressed
+    names are unknown/preserved); fixed nonconfigurable limits are
+    `MaxScanEntries=1024`, `MaxShowRecords=512`, `MaxShowBytes=8388608`,
+    `MaxRecordBytes=16384`, `PurgeMaxRevalidateBytes=67108864` separately for
+    preview and under-lock revalidation (total invocation `<=128 MiB`, no leaf
+    `>64 MiB`), and `LockWait=2000` ms. Structured logging is best-effort,
+    default-on for eligible real mutating operations only (read-only/dry-run/
+    refused/`cache.*`/`logs.*`/help/version/euid-0 paths emit nothing and create
+    no logs/state-root files), with no logging disable config/flag/env switch;
+    `--quiet`/`--verbose`/`--json`/`--no-color`/`--offline`/`--no-config` do not
+    change persistent log format/location. Fixed caps are operational `1 MiB`/
+    `5` files (`active+rotated`)/`14 days` and audit `256 KiB`/`4` files/`90
+    days` (no daily rotation, compression, user tuning, or build-log retention;
+    `log_retained` is always `false`). Only typed allowlisted fields are
+    emitted: no `target_names` on integration events, no package names/source
+    IDs/URLs/paths/raw error or child output, and `package_base`/`commit` only
+    on `build.*` and `approval.changed`; audit `approval.changed` is emitted
+    only when a new durable `aur review` approval is created (`action="approve"`,
+    `approval_kind="aur_review"`, 64-hex `approval_id`; reject/revoke not
+    implemented). Record schema/redaction versions remain `"1"`; the only
+    schema change is the additive `error_code` allowlisting on
+    `transaction.start`/`transaction.finish`/`build.start`/`build.finish`; the
+    reserved `path` field is unreachable/rejected. Diagnostics bundles,
+    telemetry, crash upload, log streaming, and `PSCKU_NO_TELEMETRY`/logging
+    consent purposes remain absent; `logs.*` never emit structured log/audit
+    records; the fixed root helper audit sink is unchanged and separate. See
+    [`logs-cli-v0.4.md`](logs-cli-v0.4.md),
+    [`logging-integration-v0.4.md`](logging-integration-v0.4.md),
+    [`logging-architecture-v0.4.md`](logging-architecture-v0.4.md),
+    [`logging-audit-resolutions-v0.4.md`](logging-audit-resolutions-v0.4.md),
+    [`logging-test-v0.4.md`](logging-test-v0.4.md), and
+    [`../research/logging-privacy.md`](../research/logging-privacy.md).

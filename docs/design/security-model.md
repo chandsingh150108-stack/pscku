@@ -1,12 +1,24 @@
 # pscku security model
 
-**Status:** Planning / design contract, dated 2026-12-20, with a narrowed
-**v0.3.0** implementation now present in Go packages and tests. This document
-remains the security requirements reference; `README.md`, `docs/usage.md`, and
-release notes define the v0.3 implemented scope and fail-closed/deferred
-surfaces. The security test inventory below remains a v1 requirements checklist,
-with the implemented package tests covering the narrowed surface and the v0.3
-cache/AUR/offline matrix in
+**Status:** Security requirements reference for pscku, dated 2026-12-20, with
+the **v0.4.0** implementation target current in this repository. The narrowed
+**v0.3.0** implementation and historical notes remain preserved below. v0.4.0
+adds the unprivileged `logs status|show|purge` lifecycle and default-on
+best-effort structured logging for eligible real mutating operations, with
+additive runtime code `logs.corrupt` (exit `1`) and no change to existing v0.3
+commands, config schema, or log schema/redaction versions (`"1"`). Normative
+v0.4 logging behavior is owned by
+[`logs-cli-v0.4.md`](logs-cli-v0.4.md),
+[`logging-integration-v0.4.md`](logging-integration-v0.4.md),
+[`logging-architecture-v0.4.md`](logging-architecture-v0.4.md),
+[`logging-audit-resolutions-v0.4.md`](logging-audit-resolutions-v0.4.md), and
+[`logging-test-v0.4.md`](logging-test-v0.4.md); CLI grammar/status and
+privacy research status are aligned in [`cli-contract.md`](cli-contract.md) and
+[`../research/logging-privacy.md`](../research/logging-privacy.md). The security
+test inventory below remains a requirements checklist (not a report of executed
+verification); `README.md`, `docs/usage.md`, and release notes define
+implemented scope, and no test-pass claim is inferred from this status header.
+The v0.3 cache/AUR/offline matrix remains described in
 [`cache-offline-v0.3.md`](cache-offline-v0.3.md),
 [`cache-cli-test-v0.3.md`](cache-cli-test-v0.3.md), and the authoritative
 [`cache-audit-resolutions.md`](cache-audit-resolutions.md). Additive v0.3
@@ -51,7 +63,64 @@ only probed); external signed manifests are metadata-only (no artifact
 download/install) and `aur install` remains fail-closed; state and cache locks
 are advisory `flock` locks assuming a local filesystem.
 
-**v0.3.0 implementation notes:** the v0.3 cache contract is defined by
+**v0.4.0 implementation notes:** the v0.4 logging surface keeps user logs
+private under `paths.Resolve().LogsDir` (`<state>/pscku/logs`, default
+`$HOME/.local/state/pscku/logs/`): active `pscku.log`/`pscku-audit.log`,
+canonical rotations `pscku.log.<N>`/`pscku-audit.log.<N>` with `N` matching
+`^[1-9][0-9]{0,17}$` (`.999` canonical; `.0`, `.01`, leading-zero/compressed/
+other names are unknown entries preserved untouched), and persistent lock
+sidecars `pscku.log.lock`/`pscku-audit.log.lock` (never unlinked). Directories
+are `0700` and recognized files/locks regular euid-owned exact `0600` with
+`nlink=1` and no special bits, accessed via a validated `LogsDir` dirfd with
+`O_NOFOLLOW|O_CLOEXEC` (`O_NONBLOCK` for content); unsafe layout/entry/lock
+fails `environment.permission` with reasons `logs_dir_unsafe`/`entry_unsafe`/
+`lock_unsafe` and is never repaired. Every executed `logs.*` command (including
+`logs purge --dry-run`) refuses euid 0 with `policy.root_execution_denied` (`5`)
+before environment resolution, path stat/open/readdir, scan, lock, prompt, or
+stdin; root read-only admission is not used for `logs`, and root never
+constructs a logger or reads/writes user logs. `logs status` is metadata-only
+zero-write and never reports `logs.corrupt`; `logs show` is zero-write strict
+schema validation of untrusted JSONL, failing closed `logs.corrupt` (exit `1`)
+on the first invalid record with exact bounded details and displaying
+schema-valid values structurally without semantic re-redaction; `logs purge
+--dry-run` is zero-write/no-prompt/no-lock and works on layout-valid files
+regardless of JSONL content (purge does not parse records); real `logs purge`
+requires interactive stdin+stderr TTYs and default-No confirmation, acquires
+operational-then-audit stream locks under one aggregate `LockWait=2000` ms
+deadline (missing sidecars created only after confirmation with exact `0600`
+and never unlinked), revalidates identity/metadata/SHA-256 under both locks
+(preview and under-lock budgets each `64 MiB`; total `<=128 MiB`; any leaf
+`>64 MiB` rejected), and only unlinks planned canonical active/rotation leaves
+via dirfd-relative `unlinkat` while preserving unknown entries/locks/state/
+cache/approvals/consents/keyrings/source state/helper audit/pacman logs/
+journald. Fixed nonconfigurable limits: `MaxScanEntries=1024` (at most 1025 raw
+dirents to detect overflow), `MaxShowRecords=512`, `MaxShowBytes=8388608`,
+`MaxRecordBytes=16384`, `PurgeMaxRevalidateBytes=67108864` per hash phase,
+`LockWait=2000` ms aggregate purge wait, logger `MaxLockWait=500ms` per record,
+`MaxInputBytes=65536`, `MaxFieldBytes=1024`, `MaxAttributes=16`,
+`MaxArrayItems=16`; status byte sums saturate at `2^53`. Structured logging is
+default-on best-effort for eligible real mutations only (after existing gates;
+read-only/dry-run/refused/`cache.*`/`logs.*`/help/version/euid-0 paths emit
+nothing and create no logs/state-root files), with no logging disable config/
+flag/env switch and fixed rotation caps operational `1 MiB`/`5` files/`14 days`
+and audit `256 KiB`/`4` files/`90 days` (no daily rotation, compression, user
+tuning, or build-log retention; `log_retained:false`). Only typed allowlisted
+fields are emitted: no raw argv/operands/env/config/paths/URLs/source IDs/child
+output/error text, `target_names` always nil on integration events, and
+`package_base`/`commit` only on `build.*` and `approval.changed`; the audit
+`approval.changed` record is emitted only when a new durable `aur review`
+approval is created (`action="approve"`, `approval_kind="aur_review"`, 64-hex
+`approval_id`; reject/revoke not implemented). The only schema change is the
+additive `error_code` allowlisting on `transaction.start`/`transaction.finish`/
+`build.start`/`build.finish`; `path` is reserved/unreachable. Diagnostics
+bundles, telemetry, crash upload, log streaming/export, and logging consent
+purposes remain absent; the fixed root helper audit sink
+`/var/log/pscku/helper-audit.jsonl` is unchanged and separate. Local logs remain
+user-owned and not tamper-proof; `logs show` is bounded-prefix structural display
+(corruption after the stop point undetected), purge is not crash-atomic/secure
+erase, and lock sidecars persist even on later failure.
+
+**v0.3.0 implementation notes (historical):** the v0.3 cache contract is defined by
 [`cache-offline-v0.3.md`](cache-offline-v0.3.md) and
 [`cache-cli-test-v0.3.md`](cache-cli-test-v0.3.md), amended by the authoritative
 [`cache-audit-resolutions.md`](cache-audit-resolutions.md) (R1-R7). Cache files
@@ -201,9 +270,9 @@ requirements for implementation and review.
   is side-effect-free. Root read-only operation is limited to root-owned paths or
   refusal.
 - Treat every package name, URL, JSON document, `.SRCINFO`, `PKGBUILD`, archive,
-  database field, child-process output, path, source registry entry, and
-  environment value as untrusted input until validated at the boundary that
-  consumes it.
+  database field, child-process output, path, source registry entry, on-disk
+  log record read back by `logs show`, and environment value as untrusted input
+  until validated at the boundary that consumes it.
 - Preserve package origin, integrity, and signature policy from source retrieval
   through cache use and through root-side package enforcement.
 - Prevent filesystem escape, symlink/hardlink traversal, TOCTOU substitution,
@@ -279,9 +348,9 @@ requirements for implementation and review.
 | A4 | User files, shell/home configuration, SSH/GPG agents, keyrings, tokens, and desktop session | An unsandboxed build or hijacked helper can read, exfiltrate, or modify them. |
 | A5 | Authentication secrets: passwords, PAM/polkit credentials, system-elevation agent/session state | Must remain entirely in the admin-configured system elevation stack; disclosure permits unauthorized elevation or account compromise. pscku v1 never captures, reads, or forwards them. |
 | A6 | pscku configuration, external registry `$XDG_CONFIG_HOME/pscku/sources.json`, managed external keyring `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, approvals/review/consent records (`$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json`), accepted source revisions, pins, journals, locks, cache/quarantine | Tampering can bypass human review, inject unsigned sources, roll back source freshness, poison future builds/installs, corrupt state, or evade locking. Root helper must never read user registry/keyring/state. |
-| A7 | pscku workspaces, build logs, diagnostics, user-local logs/audit (`$XDG_STATE_HOME/pscku/logs/`), telemetry-off state, and crash artifacts | These may contain source code, package names, paths, usernames, credentials, or other private data; user logs are not tamper-proof. |
+| A7 | pscku workspaces, diagnostics, user-local logs/audit (`$XDG_STATE_HOME/pscku/logs/`: `pscku.log`, `pscku-audit.log`, canonical `.N` rotations, persistent `.lock` sidecars), telemetry-off state, and crash artifacts | These may contain private operational/audit metadata; `logs show` treats on-disk records as untrusted input and `logs status` is metadata-only; v0.4 retains no build logs/child output (`log_retained:false`), and user logs are not tamper-proof and are refused to root via euid-0 `logs.*` refusal. |
 | A8 | Fixed helper `/usr/lib/pscku/pscku-helper` (root-owned `0755`, non-setuid), fixed helper audit sink `/var/log/pscku/helper-audit.jsonl` (root-owned dir `0700`, file `0600`), and administrator elevation policy (sudoers/doas/polkit) | These files are the authority boundary; if writable, misconfigured, or over-broad, least privilege and audit fail closed are lost. |
-| A9 | Availability: disk/inodes, memory/CPU/PIDs, terminal integrity, and network capacity | Archive bombs, log floods, fork bombs, lock holding, or blocking helpers can exhaust resources or corrupt interactive output. |
+| A9 | Availability: disk/inodes, memory/CPU/PIDs, terminal integrity, and network capacity | Archive bombs, log floods, fork bombs, lock holding, or blocking helpers can exhaust resources or corrupt interactive output. v0.4 bounds log scan (1024 entries/1025 raw dirents), show output (512 records/8 MiB), purge hashing (64 MiB preview + 64 MiB under-lock; total <=128 MiB; leaf <=64 MiB), and lock waits (500 ms logger per record; 2000 ms aggregate purge), with fixed nonconfigurable rotation caps and non-fatal logging failures. |
 
 ## 3. Actors and trust assumptions
 
@@ -297,7 +366,7 @@ requirements for implementation and review.
 | Fixed root-owned pscku helper | **Trusted minimal TCB** at `/usr/lib/pscku/pscku-helper`. Parses a closed request grammar for exactly three actions, validates operands independently, writes fail-closed root-owned audit to `/var/log/pscku/helper-audit.jsonl`, and executes the fixed admin pacman path/argv. It never reads user config, external registry, state, cache, or logs and imports no network/AUR/build/GUI logic. |
 | `pacman` / libalpm and administrator-provisioned sandbox tools (`bwrap`, rootfs template) | **Trusted to enforce their own configured policy** (signatures, keyring, db lock, hooks, download sandbox; namespaces/seccomp/cgroups). v1 builds use fixed `bwrap`; accepted packages/scripts remain root-equivalent or build-user-equivalent. |
 | Desktop notification helpers and session environment (`notify-send`, TTY, D-Bus/display variables) | **Dormant/deferred/future only in v1.** v1 CLI emits no desktop notifications and does not invoke notification/askpass/`zenity`/`kdialog`/elevation helpers. If explicitly enabled later, environment hints remain untrusted and helper paths must be compiled/fixed; notifications are non-critical and may fail silently. |
-| User configuration, external registry, user keyring, state, and logs | **Untrusted input to unprivileged pscku only.** Strictly parsed/frozen/admitted by mode/owner/no-symlink; authoritative for user source policy but never read or adopted by the root helper. |
+| User configuration, external registry, user keyring, state, and logs | **Untrusted input to unprivileged pscku only.** Strictly parsed/frozen/admitted by mode/owner/no-symlink; log files read back by `logs show` are untrusted JSONL validated against a closed schema and failing closed `logs.corrupt` on the first invalid record, while `logs status` reads metadata only; authoritative for user source policy but never read or adopted by the root helper. Root and euid-0 `logs.*` are refused before any user-log access. |
 | Linux kernel and local filesystem | **Trusted to enforce syscalls, ownership, fd resolution, mounts, and file modes** when available. pscku must fail closed if required containment/locking primitives are unavailable, not rely on optional sysctls. |
 
 ## 4. Trust boundaries and data flow
@@ -353,8 +422,8 @@ Additional boundaries:
 | B3 Unprivileged orchestration -> elevation | Only `/usr/lib/pscku/pscku-helper` may be launched, by the administrator-configured fixed system elevator. Pass only the closed action and validated targets; never raw pacman flags, `--noconfirm`, file paths, URLs, `-U`, config/root/dbpath/keyring/hook overrides, caller environment, or a user-selected helper/elevator path. Authentication stays inside the system elevator; pscku never handles askpass/passwords. |
 | B4 Helper -> root pacman -> root filesystem | Helper is already root at the fixed path, uses fixed absolute executable, fixed minimal env/cwd, explicit action argv with `--` before operands, writes mandatory audit first, and leaves pacman policy/lock verification intact. For interactive mutations stdin and stderr inherit the terminal, pacman stdout is redirected to pscku stderr (never stdout), unrelated caller fds are closed, and stdin+stderr must be TTYs; `--json` reserves stdout for one final envelope only. Package installation remains root-equivalent for package contents; v1 official-only does not make hooks safe. |
 | B5 AUR/source/archive -> build workspace/sandbox | Materialize reviewed snapshot into a fresh private directory; run untrusted build code only unprivileged in the fixed `bwrap` sandbox (network off by default) whose fixed admin-provisioned rootfs must already contain required build/check dependencies; no host home/sockets/secrets; outputs are untrusted until validated. Network-enabled builds require explicit per-invocation interactive TTY (stdin+stderr) approval and audit; v1 never auto-installs AUR build/check dependencies. |
-| B6 Untrusted fields -> terminal/logs/diagnostics | Allowlist schema and fixed message templates; escape/strip controls and ANSI; redact secrets and private paths; never log raw argv/env/body/child streams by default. User logs are local and not tamper-proof; helper audit uses the fixed root-owned sink. |
-| B7 User cache/state/registry/keyring -> privileged consumer | Root must never trust or read a user-writable path, user registry/keyring/state/config/log, or a prior unprivileged verification. In v1 the helper accepts no local package path; plans requiring local/AUR/external artifact installation fail closed `policy.verified_staging_unavailable` before consent/elevation. Future local install must stage/re-verify bytes and enforce root-owned hook policy in root-owned storage before `pacman -U`. |
+| B6 Untrusted fields -> terminal/logs/diagnostics | Allowlist schema and fixed message templates; typed wrapper only; escape/strip controls and ANSI; redact secrets and private paths; never log raw argv/env/body/child streams/error text. v0.4 `logs show` validates every on-disk record strictly (UTF-8/no BOM, no raw/decoded controls/bidi, compact closed object/event fields, bounds) and fails closed `logs.corrupt` on the first invalid record without echoing rejected raw content/paths; `logs status` is metadata-only; `logs purge` never parses JSONL content; schema-valid values are displayed structurally with no semantic re-redaction. User logs are local (`0700`/`0600`), default-on, not tamper-proof; helper audit uses the separate fixed root-owned sink. |
+| B7 User cache/state/registry/keyring/logs -> privileged consumer | Root must never trust or read a user-writable path, user registry/keyring/state/config/log, or a prior unprivileged verification. In v1 the helper accepts no local package path; plans requiring local/AUR/external artifact installation fail closed `policy.verified_staging_unavailable` before consent/elevation. Future local install must stage/re-verify bytes and enforce root-owned hook policy in root-owned storage before `pacman -U`. v0.4 additionally refuses every executed `logs.*` command (including `logs purge --dry-run`) at euid 0 with `policy.root_execution_denied` before environment/path/scan/lock/prompt/stdin; root read-only admission is not used for logs and no root-owned user-log path exists. |
 | B8 Admin/host policy and user config -> pscku | pscku reads effective pacman policy read-only (for example via `pacman-conf`) and never modifies it. Per `config-format.md`, system pscku config is the base and user/profile overrides may change documented settings (`sources.order`, `network`, `ui`); these are user policy, not security-boundary weakening. The code-fixed helper path/grammar, closed action set, fixed sandbox, signature rules, and non-configurable security controls cannot be overridden by config. The root helper reads no user config, registry, keyring, state, cache, or log. |
 
 ### Untrusted input summary
@@ -386,11 +455,17 @@ does one of these is a security defect, not a compatibility trade-off.
    euid-0 check MUST occur before reading/loading any user config, registry,
    state, logs, or network and MUST be side-effect-free; it covers `repair` and
    `source add/remove/enable/disable` (config/state writes) as well as package
-   mutations/builds. Builds are for a normal unprivileged user in the fixed
-   `bwrap` sandbox; installation is a separate, explicitly approved transaction.
-   Mutating/build/state-config-writing commands invoked as euid 0 MUST fail
-   closed; root read-only use is limited to root-owned paths or refusal and never
-   reads/writes user config/registry/state/cache/logs.
+   mutations/builds. Every executed `logs.*` command (`logs status`, `logs show`,
+   `logs purge`, including `logs purge --dry-run`) MUST fail closed under euid 0
+   with `policy.root_execution_denied` (`5`) before environment resolution,
+   `LookupEnv`, path stat/open/readdir, scanning, locking, prompting, or stdin;
+   root read-only admission MUST NOT be used for `logs`; help/version short-
+   circuits remain exit `0`. Builds are for a normal unprivileged user in the
+   fixed `bwrap` sandbox; installation is a separate, explicitly approved
+   transaction. Mutating/build/state-config-writing commands invoked as euid 0
+   MUST fail closed; root read-only use is limited to root-owned paths or
+   refusal and never reads/writes user config/registry/state/cache/logs; root
+   never constructs a structured logger.
 2. **MUST NOT** elevate `makepkg`, `git`, a package build, a shell, the whole
    pscku process, or any local-package install path. The only privileged pscku
    component is `/usr/lib/pscku/pscku-helper` with the closed actions in Section
@@ -453,32 +528,50 @@ does one of these is a security defect, not a compatibility trade-off.
     config/registry/state/logs to the helper, or log raw secrets/credentials/
     source contents/environment dumps. External keys live only under
     `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` with `0700`/`0600`/no-symlink.
+    v0.4 `logs.*` commands NEVER load config/profiles/registry/state content,
+    NEVER read `PSCKU_CONFIG`/`PSCKU_PROFILE`/`PSCKU_OFFLINE`, NEVER access
+    sibling state/approvals/consents/keyrings/source-state/audit/pins/ops/locks,
+    cache, workspaces, or config, and access only `LogsDir` plus ancestor safety
+    checks; `logs.*` never write structured log/audit records and never run as
+    root.
 12. **MUST NOT** auto-upload telemetry/diagnostics, enable telemetry by default,
     make network access in explicit offline mode, or run/install unsandboxed
     `makepkg`, `makepkg --install`/`--syncdeps`, or execute an
     `install_after_build` action. Recognized `aur.build.backend`,
     `aur.build.network`, and `aur.build.install_after_build` keys default safely
     and their non-default effective values fail closed before build; configuration
-    cannot silently enable unsandboxed/network/automatic installation.
+    cannot silently enable unsandboxed/network/automatic installation. v0.4 adds
+    no telemetry, diagnostics bundle, crash upload, log export/streaming, build
+    log retention (`log_retained` is always `false`), or logging consent purpose,
+    and no logging disable switch (config/flag/env); local logs are default-on
+    best-effort for eligible real mutations only.
 
 ## 6. Security requirements
 
 ### 6.1 Privilege separation and elevation
 
 - **PRIV-01 — Unprivileged default and root rules.** Read-only queries, previews,
-  AUR metadata review, source fetching, builds, cache maintenance, and logging run
-  under the invoking user. Read-only paths never invoke elevation. The euid-0
-  precondition check for mutating/build/state-config-writing commands (including
-  `repair` and `source add/remove/enable/disable`) MUST run before reading/
-  loading any user config, source registry, state, logs, or performing network,
-  and MUST be side-effect-free. Those commands invoked with euid 0 MUST fail
-  closed (`policy.root_execution_denied`) with guidance to run unprivileged, and
-  root MUST NOT read or write user config, external registry, keyring, state,
-  cache, or logs. Root read-only operation is allowed only when every existing
-  path component (including `/`) is root-owned, not group/world-writable, and
-  not a symlink (missing descendants admitted only under already-admitted
-  ancestors); otherwise it refuses. No root orchestration/adoption of user state
-  is permitted.
+  AUR metadata review, source fetching, builds, cache maintenance, logging, and
+  `logs status|show|purge` run under the invoking user. Read-only paths never
+  invoke elevation. The euid-0 precondition check for mutating/build/
+  state-config-writing commands (including `repair` and `source add/remove/
+  enable/disable`) MUST run before reading/loading any user config, source
+  registry, state, logs, or performing network, and MUST be side-effect-free.
+  Those commands invoked with euid 0 MUST fail closed (`policy.root_execution_denied`)
+  with guidance to run unprivileged, and root MUST NOT read or write user config,
+  external registry, keyring, state, cache, or logs. v0.4 additionally refuses
+  EVERY executed `logs.*` command (`logs status`, `logs show`, `logs purge`,
+  including `logs purge --dry-run`) under euid 0 with
+  `policy.root_execution_denied` (exit `5`) before environment resolution,
+  `LookupEnv`, path stat/open/readdir, scanning, locking, prompting, or stdin
+  reads (details exactly `{"command":"logs.<verb>"}`); root read-only path
+  admission is NOT used for `logs`, help/version short-circuits stay exit `0`,
+  and no root-owned user-log path exists. Root read-only operation for other
+  commands is allowed only when every existing path component (including `/`) is
+  root-owned, not group/world-writable, and not a symlink (missing descendants
+  admitted only under already-admitted ancestors); otherwise it refuses. No root
+  orchestration/adoption of user state is permitted; root never constructs a
+  structured-logging session.
 - **PRIV-02 — Single fixed minimal privileged component.** The only privileged
   pscku executable is `/usr/lib/pscku/pscku-helper`, packaged root-owned mode
   `0755`, non-setuid/non-setgid, and not writable by non-root. It contains only
@@ -559,7 +652,10 @@ does one of these is a security defect, not a compatibility trade-off.
   The path is not caller-selected or configurable. If mandatory audit setup/write
   fails before launch, the helper fails closed without executing pacman. This root
   audit sink is distinct from the unprivileged user-local
-  `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`.
+  `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`; v0.4 leaves the helper audit sink
+  unchanged, the helper never reads/writes user logs, and the user audit stream
+  receives only `approval.changed` when a new durable `aur review` approval is
+  created (not tamper-proof, euid-0 `logs.*` refused).
 
 ### 6.2 AUR review and build isolation
 
@@ -1063,7 +1159,16 @@ does one of these is a security defect, not a compatibility trade-off.
   not rely on inherited fds. Never unlink an active lock, auto-break stale locks,
   or touch pacman `db.lck`. Use bounded/fail-fast waits (default 2 s) and typed
   `busy`/lock-unavailable errors; writable locks on NFS/SMB or filesystems
-  lacking required semantics are unsupported and fail closed.
+  lacking required semantics are unsupported and fail closed. v0.4 log locks are
+  leaf locks over the persistent `pscku.log.lock`/`pscku-audit.log.lock` sidecars:
+  logger acquires one stream sidecar flock per record under `MaxLockWait=500ms`
+  real-elapsed polling and never acquires state/cache/source/elevation/package
+  locks; real `logs purge` acquires operational then audit sidecars through the
+  validated `LogsDir` dirfd under one aggregate `LockWait=2000ms` deadline,
+  releases audit then operational on failure/cancel, creates missing sidecars
+  only after confirmation with `0600`/`O_EXCL`/`fchmod`/`fstat` validation and
+  never unlinks them; status/show/dry-run take no locks and sidecar validation
+  failures map `environment.permission` (`lock_unsafe`).
 - **STATE-07 — Pacman authority.** Never create, modify, `flock` as authority on,
   release, or delete pacman's `<DBPath>/db.lck`, sync/local databases, keyring, or
   cache files outside pacman's protocol. pscku's per-`DBPath` transaction gate is
@@ -1123,51 +1228,118 @@ does one of these is a security defect, not a compatibility trade-off.
   allowlisted events/fields with schema version, timestamp, component, result,
   error code, and bounded lengths. Never serialize arbitrary maps, whole structs,
   raw `argv`, raw environment, config contents, request/response bodies, or raw
-  child stdout/stderr by default.
+  child stdout/stderr by default. v0.4 fixes `schema_version="1"` and
+  `redaction_version="1"`, `MaxRecordBytes=16384`, `MaxFieldBytes=1024`,
+  `MaxAttributes=16`, `MaxArrayItems=16`, `MaxInputBytes=65536`; the integration
+  wrapper accepts only per-event typed parameters/projections, never arbitrary
+  `logging.Fields`, raw text, secrets, or maps. v0.4 integration emits only
+  `command.*`, `transaction.*`, `build.*`, and audit `approval.changed` after
+  existing gates for eligible real mutations (default-on best-effort, no logging
+  disable switch); it never supplies `target_names` (always nil), package names,
+  source IDs/locations, URLs/origins, paths, error text, or child output, and
+  supplies `package_base`/`commit` only on `build.*`/`approval.changed` and
+  `approval_id` only on audit `approval.changed`. The legacy `path` field is
+  reserved/unreachable; `log_retained` is always `false` (no build-log
+  retention). Diagnostics bundles, telemetry, crash upload, and streaming remain
+  absent; `logs.*` never emit structured records; fix caps operational
+  `1 MiB`/`5` files/`14 days` and audit `256 KiB`/`4` files/`90 days` are
+  compiled, nonconfigurable, with no daily rotation/compression.
 - **LOG-02 — Secret exclusion and redaction.** Passwords, askpass/PAM/polkit
   secrets, tokens, cookies, authorization/proxy headers, private keys, agent
   material, and URL userinfo/credential query/fragment values are never logged,
   stored in cache/state, rendered, or uploaded. Typed secret wrappers deny them at
   construction; sanitizer rules strip URL userinfo/query values, bearer/basic/JWT/
   key patterns, known personal paths, usernames, emails, and IP addresses from
-  free text on a best-effort fail-closed basis. Never log search query text.
+  free text on a best-effort fail-closed basis. Never log search query text. v0.4
+  applies write-time privacy by construction via the typed allowlist wrapper and
+  hardened sanitizer bounds; `logs show` validates on-disk records strictly and
+  never echoes rejected raw lines/decoded invalid values/paths, but it performs no
+  semantic redaction of schema-valid allowlisted values (displayed structurally;
+  sharing output is outside the contract). `logs status` emits only fixed
+  metadata/counts/booleans, and `logs.corrupt`/other `logs.*` error details carry
+  only fixed operation/stream/recognized canonical basename/line/reason/limit
+  fields, never raw content, values, paths, or causes.
 - **LOG-03 — Injection and terminal safety.** Untrusted strings (package metadata,
   Git/HTTP fields, errors, helper output, log lines) are sanitized: reject/NUL-
   strip invalid encodings, remove/escape C0/C1 controls, CR/LF, DEL, ANSI/terminal
   escapes, cap length, and JSON-encode. Fixed templates are used for messages.
   Logs loaded from disk are schema-validated and escaped before terminal display;
-  never evaluate/source log or metadata content.
-- **LOG-04 — Private sinks, fixed helper audit, and rotation.** User logs/audit/
-  diagnostics are private user-owned `0600` files under `0700` dirs including
-  `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`, opened/created without following
-  links (`O_NOFOLLOW`, `O_EXCL` on create), checked for regular type/owner/nlink/
-  mode. Root helper audit is written only to the fixed root-owned sink
-  `/var/log/pscku/helper-audit.jsonl` (directory `0700`, file `0600`, root-owned),
-  never a caller/config path, and setup/write failure before spawn fails closed.
-  Rotation is bounded by size/age/count and serialized to avoid torn writes.
+  never evaluate/source log or metadata content. v0.4 validates raw log lines as
+  untrusted input: UTF-8 with no BOM, raw C0 controls other than `\n`, DEL, C1,
+  U+2028/U+2029, and Unicode bidi/format controls (category `Cf`, including at
+  least U+061C, U+200E, U+200F, U+202A..U+202E, U+2066..U+2069) fail
+  `control_character`; forbidden decoded controls fail `invalid_value`; strict
+  compact JSON rejects whitespace/duplicate keys/unknown fields/trailing data;
+  the writer strips the same control class before emission. `logs show` fails
+  closed `logs.corrupt` on the first invalid record in deterministic order with
+  exact record/directory details and no partial output/rejected raw echo; human
+  output uses compact JSON rendering with control/bidi escaping (and no ANSI/
+  terminal control sequences). `logs show` corruption after the bounded stop
+  point (512 records/8 MiB) is undetected.
+- **LOG-04 — Private sinks, fixed helper audit, locks, and rotation.** User logs/
+  audit are private user-owned `0700` dirs and exact `0600` regular files under
+  `$XDG_STATE_HOME/pscku/logs/` (`pscku.log` operational; `pscku-audit.log`
+  audit; canonical rotations `pscku.log.<N>`/`pscku-audit.log.<N>` with
+  `N` matching `^[1-9][0-9]{0,17}$`, `.999` canonical; persistent lock sidecars
+  `pscku.log.lock`/`pscku-audit.log.lock`), opened dirfd-relative with
+  `O_NOFOLLOW|O_CLOEXEC` (`O_NONBLOCK` for content; `O_EXCL` on create), checked
+  for regular type/euid owner/exact `0600`/`nlink=1`/no special bits and directory
+  identity. Unknown/noncanonical entries are never opened/validated/renamed/
+  unlinked; lock sidecars are never unlinked. Root helper audit is written only
+  to the fixed root-owned sink `/var/log/pscku/helper-audit.jsonl` (directory
+  `0700`, file `0600`, root-owned), never a caller/config path, and setup/write
+  failure before spawn fails closed; it is separate from user logs and the helper
+  never reads user logs. Rotation is bounded by compiled fixed caps (operational
+  `1 MiB`/5 files/14 days; audit `256 KiB`/4 files/90 days; no daily rotation or
+  compression), serialized by per-stream flocks with nonblocking polling bounded
+  by `MaxLockWait=500ms` per record (real elapsed time; timeout drops only that
+  record), and validates trailing records/targets before mutation. Real
+  `logs purge` uses persistent sidecar locks operational then audit under one
+  aggregate `LockWait=2000ms` deadline, creates missing sidecars `0600` only after
+  confirmation, releases audit then operational, and never unlinks sidecars.
   Logging failures do not leak values or abort normal non-privileged operations;
-  mandatory helper audit failures fail closed before pacman spawn.
+  mandatory helper audit failures fail closed before pacman spawn. No logging
+  disable config/flag/env switch exists.
 - **LOG-05 — No raw system log adoption.** Unprivileged core pscku must not write
   private data into `/var/log/pacman.log`, syslog, or the system journal; treat
   pacman logs as administrator-owned and possibly world-readable. The root helper
   audit sink is separate from both pacman logs and user logs; the helper never
-  reads user logs. Any future administrator-configured logging service requires
-  separate review. Do not claim local logs are tamper-proof; same-user attackers
-  can alter user-owned logs. Stronger integrity requires external/admin-controlled
-  audit forwarding, not a local promise.
+  reads user logs. v0.4 `logs.*` commands never touch pacman logs, journald,
+  helper audit, cache, workspaces, or state/approvals/keyrings; `logs show`
+  validation is structural only (no authenticity/integrity claim) and `logs
+  purge` removes only recognized canonical active/rotated files (no secure erase;
+  backups/snapshots/open fds remain). Any future administrator-configured logging
+  service requires separate review. Do not claim local logs are tamper-proof;
+  same-user attackers can alter user-owned logs. Stronger integrity requires
+  external/admin-controlled audit forwarding, not a local promise; v0.4 provides
+  no hash chain/signature/forwarding.
 - **LOG-06 — Local-only privacy defaults.** Diagnostic bundles are generated only
   on request, masked by default, previewed before sharing, and never uploaded
-  automatically. Telemetry is off in v1 and absent in offline/CI/non-interactive
-  mode; any future telemetry requires explicit granular opt-in, exact payload
-  preview, revocation, data minimization, short retention, and a new security/
-  privacy review.
-- **LOG-07 — Desktop and cache privacy.** v1 CLI emits no desktop notifications;
-  the desktop notification contract is dormant/deferred/future. If later
-  explicitly enabled, notifications must contain no secrets or raw command output
-  and are treated as public to the session. Cache/state/logs may reveal installed
-  software, queries, and build activity; keep them local, private from other
-  local users, and support purge/clear actions that include rotations and pending
-  diagnostics without deleting separate approval/rollback state. v0.3 AUR cache
+  automatically; v0.4 does NOT implement diagnostics bundles, telemetry, crash
+  reports/upload, or log export/streaming. Telemetry is off/absent in v1/v0.4 and
+  absent in offline/CI/non-interactive mode; no telemetry endpoint, queue,
+  consent purpose (`local_logs`/`diagnostics`/`crash_reports`/`usage_telemetry`
+  are schema values only), or environment variable (for example
+  `PSCKU_NO_TELEMETRY`) exists in v0.4. Any future telemetry requires explicit
+  granular opt-in, exact payload preview, revocation, data minimization, short
+  retention, and a new security/privacy review. v0.4 structured logging is
+  local-only, default-on with no disable switch, bounded by fixed caps, and
+  retains no build logs/child output; `logs purge` does not delete state/
+  approvals/consents/keyrings/source state/cache and is the only log deletion
+  surface (interactive default-No TTY confirmation, no `--yes`, euid-0 refused).
+- **LOG-07 — Desktop and cache/log privacy.** v1/v0.4 CLI emits no desktop
+  notifications; the desktop notification contract is dormant/deferred/future.
+  If later explicitly enabled, notifications must contain no secrets or raw
+  command output and are treated as public to the session. Cache/state/logs may
+  reveal installed software, queries, and build activity; keep them local,
+  private from other local users, and support purge/clear actions that include
+  recognized log rotations without deleting separate approval/rollback state.
+  v0.4 logs status/show/purge access only `LogsDir` (never config/state/cache/
+  workspaces/helper audit); purge preserves unknown/noncanonical entries, lock
+  sidecars, and all durable state/approvals/consents/keyrings/source state;
+  `logs show` structural display of schema-valid values is not an export/
+  sanitization guarantee and output sharing is outside the contract; euid-0
+  `logs.*` refusal keeps root from inspecting/purging user logs. v0.3 AUR cache
   privacy: raw request terms, raw target lists, request URLs, query strings,
   headers, and raw upstream packets never appear in entry metadata, filenames,
   lock names, snapshot metadata/request fields, quarantine reasons, lifecycle
@@ -1187,8 +1359,23 @@ does one of these is a security defect, not a compatibility trade-off.
   Error messages contain stable codes plus sanitized bounded detail; never
   `err.Error()` raw if it may include paths/URLs/headers/secrets, and never dump
   environment/config to troubleshoot. Diagnostics use read-only probes and
-  user-selected explicit output paths. Where diagnostics are represented as JSON,
-  they use the shared canonical shape: lowercase fields `severity`
+  user-selected explicit output paths (diagnostic bundle generation is not
+  implemented in v0.4). v0.4 `logs.*` errors use exact bounded details:
+  `logs.corrupt` record-level
+  `{"operation":"logs.show","stream":"operational"|"audit","file":"<recognized
+  canonical basename>","line":<1-based>,"reason":"<closed record reason>"}` or
+  directory/budget-level
+  `{"operation":"logs.show"|"logs.purge","stream":null,"file":null,"line":0,
+  "reason":"scan_limit"|"revalidate_limit"}`;
+  `environment.permission` reason `logs_dir_unsafe`/`entry_unsafe`/`lock_unsafe`;
+  `environment.state_unavailable` reason `logs_unavailable`;
+  `environment.lock_busy` includes `wait_ms`; `io.error` details only
+  `{"operation":<op>}`; `consent.required`/`cancelled` include closed reasons;
+  `policy.root_execution_denied` includes only `{"command":"logs.<verb>"}`.
+  No raw content, decoded invalid values, absolute paths, causes, or secrets may
+  appear; `logs.status` never returns `logs.corrupt`. Where diagnostics are
+  represented as JSON, they use the shared canonical shape: lowercase fields
+  `severity`
   (`warning|error`), `code`, `stage`
   (`resolve|fetch|verify|build|elevate_install|record_state|all`), `message`,
   optional `subject`, `details` object, optional `hint`, and optional `retryable`
@@ -1319,9 +1506,12 @@ does one of these is a security defect, not a compatibility trade-off.
 ## 7. Module responsibility mapping
 
 The names below are logical modules from the planning architecture; the current
-v0.3.0 Go package layout under `internal/` and `cmd/` follows these module names
-for the narrowed implemented surface (including cacheentry/aurcache/
-cachemanage/cacherefs support for the v0.3 cache contract).
+v0.4.0 Go package layout under `internal/` and `cmd/` follows these module names
+for the narrowed implemented/target surface (including cacheentry/aurcache/
+cachemanage/cacherefs support for the v0.3 cache contract and
+`internal/logging` plus the new `internal/logmanage` lifecycle package,
+`internal/app/logs.go`/`logging_session.go` handlers/seams, and
+`internal/errs.CodeLogsCorrupt` for the v0.4 logging contract).
 
 | Module | Security responsibilities | Must not own / assume |
 | --- | --- | --- |
@@ -1329,7 +1519,8 @@ cachemanage/cacherefs support for the v0.3 cache contract).
 | `aurbuild` | AUR RPC/Git clients, disposable advisory normalized AUR metadata cache service (fixed TTL/caps, canonical keys/batches, transport-only stale fallback, read-only offline zero-write replay, euid-0 no-cache-write, no negative/error caching), bounded `.SRCINFO` pure parser, review/diff/approval state transitions (`pscku.aur.approval.v1` with `files[{path,mode,sha256}]` and mode `100644|100755`), safe tree materialization, build workspace lifecycle, fixed `bwrap` sandbox policy/preflight, recognized `aur.build.backend` (`bwrap|nspawn|podman` schema enum; default `bwrap`; recognized non-bwrap `nspawn`/`podman` unsupported in v1 -> `sandbox.unavailable` exit 3; invalid enum/type/unknown key -> config errors exit 3), `aur.build.network` (default false; effective true `policy.refused` exit 5), and `aur.build.install_after_build` (default false; effective true `policy.install_after_build_unsupported` exit 5), fixed admin-provisioned rootfs containing required build/check deps, unmet deps fail `build.failed`/details `planner.build.dependency_unmet` exit `1`, sanitized `makepkg` environment/argv, per-build `--allow-network` explicit interactive TTY approval/audit, artifact validation; future-install stays blocked `policy.verified_staging_unavailable`. | Root operations or installation, sourcing `PKGBUILD` for metadata, host `makepkg`/plain chroot/fakeroot/unsandboxed or backend-fallback, `makepkg --install`/`--syncdeps`/`install_after_build` execution, auto-installing AUR build deps, trusting AUR metadata/cache as approval or letting review/build/install use the metadata cache, storing build secrets, claiming advisory hook scanning is a security control. |
 | `archive` | Bounded archive/package/database parsing and unprivileged safe extraction; fd-relative no-follow containment; link/type/mode/xattr rejection; URL/origin/SSRF checks for artifact intake; checksum/digest/size and detached-manifest signature verification via fixed `/usr/bin/gpg` with private homedir/sanitized env/strict `--status-fd`; explicit `--key-file` public-key import into `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`; registry schema validation accepting only `kind=manifest` and rejecting `pacman-repo` `policy.source_unsupported`; quarantine of corrupt intake; fail closed when manifest lacks required dependency metadata. | Executing extracted code or package hooks/scriptlets, privileged extraction, trusting metadata after signature alone, using pathname checks as containment, weakening pacman verification, GPGME/cgo dependency, reading user gpg config/agent, inferring external dependencies from unverified bytes, hook-security claims, accepting `pacman-repo` in v1. |
 | `desktop` | Dormant/deferred/future only: no v1 CLI notification surface; future explicitly enabled sanitized session detection/allowlisted helper environments excluding elevation/askpass/credential vars and safe output escaping. | Any v1 CLI notification/hook surface, password/askpass/`zenity`/`kdialog`/`sudo -S`/elevation helpers, `PSCKU_ELEVATE`/`PSCKU_DESKTOP_OVERRIDE`, authorization or security-policy decisions, reading/writing secrets/logs, choosing helper/elevation binary from env/PATH, automatic backend fallback, browser/network logic. |
-| `state` | Strict config load/freeze and admission checks (system base + documented user/profile overrides), strict `$XDG_CONFIG_HOME/pscku/sources.json` registry (manifest-only, `pacman-repo` rejected) and keyring handling at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, private cache/state/workspace root ownership/modes, atomic durable writes (blob durable before entry; universal `tmp/pscku-tmp-<32hex>`), generation/source revision/approval/pin/consent storage (`$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` retained with operation evidence, no cache GC), lock hierarchy (shared/exclusive maintenance then at most one inner entry/blob/state lock, per-source refresh lock before exclusive maintenance, per-DBPath transaction gate, build gate, pins/leases; read-only existing-lock-only acquisition), unresolved-operation block and idempotent pscku-state repair, explicit `pscku repair --cache-maintenance` (quarantine/usage recompute/state-reference protection, never LRU evict) plus explicit `pscku cache status|verify|prune` lifecycle (zero-write read/verify/dry-run; interactive default-No confirmation, euid-0 refusal, closed allowlists, LRU eviction to fixed cap, preview-drift abort), structured allowlisted user logging/redaction/diagnostics/telemetry-off, config/cache/state path safety. | Storing secrets, editing pacman databases/locks/config/keyring, escalating privileges, trusting or reading user state/config/registry/logs from root/helper, weakening code-fixed security settings through config, treating cache as trust/approval, touching `db.lck`, automatic cache cleanup outside explicit `cache prune`/`repair --cache-maintenance`, cache-GC'ing consent records, quarantining on ordinary read/verify. |
+| `state` | Strict config load/freeze and admission checks (system base + documented user/profile overrides), strict `$XDG_CONFIG_HOME/pscku/sources.json` registry (manifest-only, `pacman-repo` rejected) and keyring handling at `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/`, private cache/state/workspace root ownership/modes, atomic durable writes (blob durable before entry; universal `tmp/pscku-tmp-<32hex>`), generation/source revision/approval/pin/consent storage (`$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` retained with operation evidence, no cache GC), lock hierarchy (shared/exclusive maintenance then at most one inner entry/blob/state lock, per-source refresh lock before exclusive maintenance, per-DBPath transaction gate, build gate, pins/leases, v0.4 logging stream sidecar locks operational-then-audit under one aggregate 2000 ms purge wait and bounded 500 ms per-record logger wait; read-only existing-lock-only acquisition), unresolved-operation block and idempotent pscku-state repair, explicit `pscku repair --cache-maintenance` (quarantine/usage recompute/state-reference protection, never LRU evict) plus explicit `pscku cache status|verify|prune` lifecycle (zero-write read/verify/dry-run; interactive default-No confirmation, euid-0 refusal, closed allowlists, LRU eviction to fixed cap, preview-drift abort), structured allowlisted default-on best-effort user logging/redaction/telemetry-off with fixed nonconfigurable caps/no disable switch/no build-log retention, config/cache/state path safety. | Storing secrets, editing pacman databases/locks/config/keyring, escalating privileges, trusting or reading user state/config/registry/logs from root/helper, weakening code-fixed security settings through config, treating cache as trust/approval, touching `db.lck`, automatic cache cleanup outside explicit `cache prune`/`repair --cache-maintenance`, cache-GC'ing consent records, quarantining on ordinary read/verify, logs reading/writing config/state/cache siblings, semantic redaction/export claims for `logs show`. |
+| `logging` / `logmanage` (v0.4 concrete packages) | `internal/logging` hardened writer: closed event/field allowlists (`schema_version`/`redaction_version="1"`), typed fields, strict validation/sanitize/emit conformance, canonical rotation grammar `^[1-9][0-9]{0,17}$` (`.999` canonical; unknown preserved), fixed nonconfigurable caps (`1 MiB`/5/14d operational, `256 KiB`/4/90d audit; `MaxRecordBytes=16384`, `MaxFieldBytes=1024`, `MaxAttributes=16`, `MaxArrayItems=16`, `MaxInputBytes=65536`, `MaxLockWait=500ms`, `MaxScanEntries=1024`), `0700`/`0600` dirfd-relative no-follow/euid/nlink/no-special-bit validation, persistent never-unlinked lock sidecars, bounded flock/rotation/retention/fsync, trailing-record validation, additive `error_code` allowlisting on `transaction.*`/`build.*`, non-fatal errors. `internal/logmanage` bounded lifecycle: `Status` metadata-only zero-write, `Show` deterministic strict-schema fail-closed `logs.corrupt` bounded 512 records/8 MiB, `PreviewPurge` zero-write SHA-256 within 64 MiB, `Purge` confirmed real execution with operational-then-audit dirfd locks under aggregate 2000 ms deadline, independent 64 MiB under-lock hash revalidation, unknown/lock/state preservation, unlink only canonical planned leaves via dirfd-relative `unlinkat`, fixed limits/typed bounded errors/opaque plan. `internal/app`/`internal/cliargs`/`internal/errs` own euid-0 refusal, no-config/state/sibling access, help/applicability, TTY default-No prompt, lazy typed logging session, and `logs.corrupt` runtime mapping. | Importing app/config/state/cache/errs into logmanage/logging in violation of package boundaries; reading config/state/approvals/consents/keyrings/source-state/cache/workspaces/helper audit/pacman/journald from `logs.*`; root access to user logs; writing/deleting log records from `logs.*`; unlinking lock sidecars/unknown entries/state; semantic redaction/export/tamper-evidence claims; configurable limits/disable switch/daily rotation/compression/build-log retention/telemetry/diagnostics bundle/crash upload. |
 
 ### Requirements-to-module matrix
 
@@ -1341,7 +1532,7 @@ cachemanage/cacherefs support for the v0.3 cache contract).
 | INT-01..12 | `archive` | `backend`, `aurbuild`, `state` | Manifest/artifact verification and manifest-only registry schema in `archive`; official pacman enforcement in `backend`; approval/source metadata/keyring state in `aurbuild`/`state`. |
 | FS-01..10 | `archive` | `aurbuild`, `state` | Safe extraction/containment primitives in `archive`; workspace use in `aurbuild`; cache/state path discipline in `state`. |
 | STATE-01..11 | `state` | `backend`, `aurbuild` | Persistence/locking/config/registry/cache-maintenance/consent/logging in `state`; execution revalidation/transaction gate in `backend`; approval/build state transitions in `aurbuild`. |
-| LOG-01..08 | `state` | `archive`, `backend` | User structured logging/redaction/diagnostic shape in `state`; fixed root helper audit in `backend`; dormant/future desktop handling only; untrusted field handling in `archive`. |
+| LOG-01..08 | `state`, `logging`/`logmanage` | `archive`, `backend` | User structured logging/redaction/diagnostic shape and v0.4 logs lifecycle in `state`/`logging`/`logmanage`; fixed root helper audit in `backend`; dormant/future desktop handling only; untrusted field handling in `archive`. |
 | NET-01..06 | `archive` | `aurbuild`, `state` | External artifact/network safety and source-kind rejection in `archive`; AUR client policy in `aurbuild`; offline/stale config/cache labeling in `state`. |
 | PKG-01..06 | `backend` | `archive`, `aurbuild` | Official installation boundary/choice surface in `backend`; payload/archive inspection in `archive`; AUR review/build outputs and future-install/hook enablement block in `aurbuild`. |
 
@@ -1352,7 +1543,7 @@ cachemanage/cacherefs support for the v0.3 cache contract).
 | T-01 | **Command / option / argument injection** through package names, constraints, search terms, config values, repo names, source registry, or helper operands. | Closed grammar and independent fixed-helper validation with exact action mappings (PRIV-03/04); explicit argv/no shell; `--` before pacman targets; reject caller `--noconfirm`, raw flags, extra operands, leading `-`/`.`/bare `-`, paths/URLs/`-U`/control/metachars; fixed executable paths; no raw pacman/config/root/dbpath/keyring/hook overrides (BUILD-03, AUTH-02, INT-01, STATE-02/03). | `backend`, `aurbuild`, `state` | ST-01, ST-02, ST-17 |
 | T-02 | **Environment/PATH/loader hijack** via `LD_PRELOAD`, `BASH_ENV`, `PATH`, `MAKEPKG_CONF`, `PACMAN_AUTH`, `SUDO_*`, `SUDO_ASKPASS`/`ASKPASS`, `PSCKU_ELEVATE`, `PSCKU_DESKTOP_OVERRIDE`, `HOME`/`TMPDIR`, or untrusted session variables in builds/helper. | Allowlisted env for every child; fixed absolute executable paths; no inherited secrets/tokens/agents/askpass/elevation vars; helper fixed cwd `/` and env; fixed bwrap sandbox sanitized env; no PATH helper selection; v1 has no desktop notification child (dormant/future) (PRIV-04, BUILD-05, AUTH-02/06, STATE-03). | `backend`, `aurbuild`, `state` | ST-02, ST-05, ST-09 |
 | T-03 | **Password capture, exposure, malicious askpass/GUI prompt, `sudo -S` pipe, or auth fallback.** | v1 has no pscku GUI password/askpass/`zenity`/`kdialog`/`sudo -S`/`sudo -A` handling; no inherited `SUDO_ASKPASS`/`ASKPASS`, arbitrary askpass config, `PATH` helper selection, or auth fallback. Authentication is only admin-configured fixed system elevator launching `/usr/lib/pscku/pscku-helper`; pscku handles no secrets; no secrets in logs/errors/notifications (AUTH-01..08, LOG-02, PRIV-05/06). | `backend`, `state` | ST-08, ST-09, ST-21 |
-| T-04 | **Over-broad policy / whole-program root / root reading user state**: setuid helper, `NOPASSWD`/polkit `yes`, generic sudoers/pkexec rules, direct `sudo pacman`, pscku run as root, root reading user config/registry/state/cache/logs. | Only fixed root-owned non-setuid `/usr/lib/pscku/pscku-helper` mode `0755`; admin-authenticated policy targets only helper; euid-0 precheck for mutating/build/state-config-writing commands (including `repair` and `source add/remove/enable/disable`) occurs before any user config/registry/state/logs/network and is side-effect-free; reject non-TTY mutations `policy.unattended_unsupported`; root read-only limited to root-owned paths or refusal; never read/write user paths as root; no policy auto-edit; fail-closed helper checks (PRIV-01..06, AUTH-08). | `backend`, `state` | ST-03, ST-26, ST-27 |
+| T-04 | **Over-broad policy / whole-program root / root reading user state**: setuid helper, `NOPASSWD`/polkit `yes`, generic sudoers/pkexec rules, direct `sudo pacman`, pscku run as root, root reading user config/registry/state/cache/logs or inspecting/purging user logs. | Only fixed root-owned non-setuid `/usr/lib/pscku/pscku-helper` mode `0755`; admin-authenticated policy targets only helper; euid-0 precheck for mutating/build/state-config-writing commands (including `repair` and `source add/remove/enable/disable`) occurs before any user config/registry/state/logs/network and is side-effect-free; reject non-TTY mutations `policy.unattended_unsupported`; root read-only limited to root-owned paths or refusal; never read/write user paths as root; no policy auto-edit; fail-closed helper checks. v0.4 adds: every executed `logs.*` command including `logs purge --dry-run` fails closed `policy.root_execution_denied` (exit 5) with details only `{"command":"logs.<verb>"}` before env/path/scan/lock/prompt/stdin, using no root read-only admission; help/version short-circuits stay exit 0; root never constructs a logger (PRIV-01..06, AUTH-08). | `backend`, `state`, `logging`/`logmanage` | ST-03, ST-26, ST-27, ST-31 |
 | T-05 | **Local package path/signature bypass/TOCTOU** (`pacman -U` of user-cache/AUR/external file, config/keyring/root override, mutable cache path). | Helper rejects paths/URLs/`-U` and overrides; v1 has no local/AUR/external artifact install; any such plan fails closed `policy.verified_staging_unavailable` before consent/elevation; future requires root-owned staging + root-side signature verification + root-owned hook-policy enforcement + separate privilege review; preserve `SigLevel`/`GPGDir`; root never trusts user path or prior unprivileged verdict (PRIV-03/07, INT-01/10/11, FS-10, PKG-06). | `backend`, `archive`, `state` | ST-02, ST-03, ST-10, ST-12, ST-15 |
 | T-06 | **Forged, unsigned, tampered, or downgraded metadata/artifact** from mirror/proxy/external source; signature-labeling confusion; unsigned/no-fingerprint source. | Verify exact bytes under effective policy/keyring; official delegate to pacman; external v1 manifest-only rejects unsigned/no-fingerprint and uses fixed `/usr/bin/gpg` with sanitized env and a fresh private `0700` OS-temporary verification homedir (`0600` `O_EXCL` files, removed after use) over an explicit fingerprint keyring copied from `$XDG_STATE_HOME/pscku/v1/keyrings/<id>/` with strict `--status-fd`; fail closed on missing/invalid/unknown/expired/revoked/disabled; official optional unsigned labeled unverified; no auto key fetch or policy weakening (INT-01..08). | `archive`, `backend`, `state` | ST-10, ST-11 |
 | T-07 | **Rollback, replay, equivocation, or cross-source mix-and-match** of validly signed external metadata; silent reset of memory. | Persist source-scoped revision/raw digest; reject lower revision/different bytes at same revision; strict `pscku.sources.v1` registry owner/mode/no-symlink manifest-only; snapshot source ordering/item fields; stale labels; invalidate on source/config/keyring change; `source remove` requires explicit destructive confirmation warning rollback/equivocation memory is lost, never silent reset (INT-05/06/12, STATE-02/08/09, NET-02). | `archive`, `state` | ST-11, ST-17, ST-20, ST-22 |
@@ -1366,26 +1557,34 @@ cachemanage/cacherefs support for the v0.3 cache contract).
 | T-15 | **Parser ambiguity/resource attack** in `.SRCINFO`, AUR JSON, config, `pscku.sources.v1` registry, manifests, `.db`/`.files`, or malformed/duplicate/unknown fields. | Schema/version/type/enum checks; bounded input/count/depth/line limits; duplicate/unknown rules per producer; pure parsers, no shell/eval; stream DB parsing; registry owner/mode/no-symlink/frozen admission; structured typed errors using canonical lowercase Diagnostic shape (BUILD-02, INT-05, STATE-02, FS-06, NET-04, LOG-08); skip/warning diagnostics remain non-failing unless a separate blocking diagnostic exists. | `aurbuild`, `archive`, `state` | ST-07, ST-11, ST-17 |
 | T-16 | **SSRF, DNS rebinding, redirect/TLS downgrade, credential URL, or hostile external package URL.** | HTTPS only; exact origin/path rules; reject redirects/userinfo/query; validate all resolved IPs and pin connection; block special ranges; no ambient proxy bypass; reject local escape; no credential-bearing URLs in registry/logs; unsupported pacman-repo rejected before network (NET-01..04, INT-05/06/12). | `archive`, `aurbuild` | ST-11, ST-24, ST-29 |
 | T-17 | **Desktop/session/notification/terminal injection**, untrusted helper paths, option injection, or spoofed UI messages; unauthorized GUI password/askpass helper. | v1 CLI emits no desktop notifications and spawns no notification/session/elevation helper; dormant/future desktop contract (if explicitly enabled later) requires fixed absolute path/argv, allowlisted env excluding credential/sudo/elevation vars, sanitized output, non-fatal failure. No `zenity`/`kdialog`/askpass/`PSCKU_DESKTOP_OVERRIDE`/`PSCKU_ELEVATE`/PATH helper selection; no auth fallback; terminal output escaping on stderr (AUTH-02/06/07, LOG-03). | `desktop`, `state` | ST-08, ST-09, ST-21 |
-| T-18 | **Secret leakage, log injection/forging, or private metadata exposure** through logs, errors, diagnostics, telemetry, notifications, or cache; confusion between helper audit and user logs. | Typed allowlisted logs; never log raw argv/env/body/child output/secrets; redaction/URL stripping; control-char escaping; canonical lowercase diagnostic shape; user `0600` sinks under `0700`; helper audit only at fixed root-owned `/var/log/pscku/helper-audit.jsonl` (`0700`/`0600`) fail-closed; diagnostics preview/masking; telemetry off (LOG-01..08, PRIV-08). | `state`, `archive`, `backend` | ST-04, ST-08, ST-21 |
+| T-18 | **Secret leakage, log injection/forging, or private metadata exposure** through logs, errors, diagnostics, telemetry, notifications, or cache; confusion between helper audit and user logs; untrusted log records/terminal escapes on display; over-broad or unexpected log fields. | Typed allowlisted logs via typed wrapper; never log raw argv/operands/env/body/child output/error text/secrets, search text, source IDs, URLs, paths, or package names on command/transaction/source/repair; `target_names` always nil, `package_base`/`commit` only `build.*`/`approval.changed`, `path` reserved/unreachable; redaction/URL stripping; control-char escaping; canonical lowercase diagnostic shape; user `0700`/`0600` sinks; helper audit only at fixed root-owned `/var/log/pscku/helper-audit.jsonl` (`0700`/`0600`) fail-closed and separate; v0.4 `logs show` strict schema validation fail-closed `logs.corrupt` on first invalid record with exact bounded details, no raw rejected-line echo, structural-only display (no semantic re-redaction) bounded to 512 records/8 MiB; `logs status` metadata-only; purge never parses records; `logs.corrupt` errors carry only fixed fields; diagnostics bundles/telemetry/crash upload/log streaming absent; `logs.*` never emit structured records (LOG-01..08, PRIV-08). | `state`, `archive`, `backend`, `logging`/`logmanage` | ST-04, ST-08, ST-21, ST-31, ST-32 |
 | T-19 | **Config tampering/cwd auto-load/permission weakness/security-disabling setting** (helper/elevation/desktop config keys, source registry tampering, bypass flags). | Strict closed schema/decoder; fixed system/user/explicit paths; system base + documented user/profile overrides; registry strict `pscku.sources.v1` `0600`/`0700` no-symlink manifest-only; ownership/mode checks; bounded includes/no expansion/cycles; frozen snapshot; recognized `aur.build.*` keys validate schema enum/type and enforce defaults/fail-closed semantic rejections before build (invalid enum/type/unknown key are config errors); no code-fixed security weakening/elevation/desktop/unsandboxed fields; root helper ignores user config/registry (STATE-02/03, NET-05). | `state`, `backend`, `aurbuild` | ST-17 |
-| T-20 | **State/cache corruption, torn writes, lost approval/revision/pin, silent reset, or unsafe repair** after crash/disk errors; unresolved operation ignored. | Temp+fsync+rename+dir fsync; blobs then metadata then state; fail on `EIO`/`ENOSPC`; corrupt cache quarantined, corrupt durable state fail closed; no silent reset; `source remove`/destructive reset explicit confirmation warning lost memory; unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` blocks new mutations until explicit recorded resolution; consent records retained under `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` with operation evidence, no cache GC; ordinary cache reads/offline replay/status/verify/dry-run never quarantine or write; explicit `pscku cache prune` (interactive default-No TTY, no `--yes`, euid-0 refused, preview-drift abort, closed allowlists, state-reference protection, LRU only for AUR entries) and `pscku repair --cache-maintenance` (quarantine/usage recompute, never LRU evict) under exclusive cache maintenance lock are the only bulk cache lifecycle paths; `pscku repair` state/journal is idempotent pscku-owned state only; neither touches pacman cache/DB/lock/package files; root helper never deletes `db.lck` (STATE-04/05/09/10/11, INT-09). | `state`, `archive`, `backend` | ST-18 |
-| T-21 | **Concurrent pscku/pacman races, lock bypass/self-deadlock, over-long lock hold, pin/GC race, or deleting `db.lck`.** | OS flock hierarchy: global/state/cache-resource/blob/budget locks short and never across prompt/network/build/pacman child; documented narrow exception per-source refresh lock `locks/source-<id>.lock` may be held across a single source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); per-canonical-`DBPath` transaction gate outer held from prelaunch pin/intent through pacman child exit and post-run reconciliation; build gate held across build; cache/state nest only in short boundary sections; durable pins/leases observed by GC; fail-fast busy; never unlink active locks; never touch `db.lck`; pacman lock/authority final; root never adopts user locks (STATE-06/07, PRIV-08). | `state`, `backend` | ST-19, ST-26 |
+| T-20 | **State/cache corruption, torn writes, lost approval/revision/pin, silent reset, or unsafe repair** after crash/disk errors; unresolved operation ignored. | Temp+fsync+rename+dir fsync; blobs then metadata then state; fail on `EIO`/`ENOSPC`; corrupt cache quarantined, corrupt durable state fail closed; no silent reset; `source remove`/destructive reset explicit confirmation warning lost memory; unresolved `PARTIAL`/`UNKNOWN_NEEDS_REVIEW` blocks new mutations until explicit recorded resolution; consent records retained under `$XDG_STATE_HOME/pscku/v1/consents/<consent-ref>.json` with operation evidence, no cache GC; ordinary cache reads/offline replay/status/verify/dry-run never quarantine or write; explicit `pscku cache prune` (interactive default-No TTY, no `--yes`, euid-0 refused, preview-drift abort, closed allowlists, state-reference protection, LRU only for AUR entries) and `pscku repair --cache-maintenance` (quarantine/usage recompute, never LRU evict) under exclusive cache maintenance lock are the only bulk cache lifecycle paths; `pscku repair` state/journal is idempotent pscku-owned state only; neither touches pacman cache/DB/lock/package files; root helper never deletes `db.lck`. v0.4 `logs purge` is the only log deletion path: zero-write dry-run/preview, real interactive default-No TTY confirmation, euid-0 refused, operational-then-audit locks under one aggregate 2000 ms deadline, plan identity/SHA-256 revalidation (64 MiB preview + 64 MiB under-lock; total <=128 MiB; leaf <=64 MiB), unlink only planned canonical active/rotation leaves, preserve unknown/noncanonical entries, persistent lock sidecars, and all state/approvals/consents/keyring/source state/cache/workspaces/helper audit/pacman/journald; partial progress after first unlink is never success/crash-atomic, retry idempotent (STATE-04/05/09/10/11, INT-09). | `state`, `archive`, `backend`, `logging`/`logmanage` | ST-18, ST-31 |
+| T-21 | **Concurrent pscku/pacman races, lock bypass/self-deadlock, over-long lock hold, pin/GC race, or deleting `db.lck`.** | OS flock hierarchy: global/state/cache-resource/blob/budget locks short and never across prompt/network/build/pacman child; documented narrow exception per-source refresh lock `locks/source-<id>.lock` may be held across a single source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); per-canonical-`DBPath` transaction gate outer held from prelaunch pin/intent through pacman child exit and post-run reconciliation; build gate held across build; cache/state nest only in short boundary sections; durable pins/leases observed by GC; fail-fast busy; never unlink active locks; never touch `db.lck`; pacman lock/authority final; root never adopts user locks. v0.4 logging locks are leaf locks: logger per-stream sidecar flock bounded to `MaxLockWait=500ms` per record (timeout drops record non-fatally; never hangs mutation; never acquires pscku state/cache/source/elevation/package locks); real `logs purge` acquires operational then audit sidecars dirfd-relative under one aggregate `LockWait=2000ms` deadline, releases audit then operational on failure/cancel, creates missing sidecars only after confirmation with `0600` and never unlinks them; status/show/dry-run take no locks; lock-fd validation fails fake/unsafe `lock_unsafe` (STATE-06/07, PRIV-08). | `state`, `backend`, `logging`/`logmanage` | ST-19, ST-26, ST-31 |
 | T-22 | **Preview-to-execution drift** in root/DB/cache/lock/hook identity, repository order, Usage/Architecture, catalog generation, keyring, config, installed set, or helper request; `--root` misuse. | Pin fingerprints/generation/source/verification policy plus full `RootIdentity` (`kind`, `root_path`, `db_path_canonical`, `cache_dir_canonical`, `db_lock_path_canonical`, effective `hook_dirs`, `allows_host_mutation`, and combined `root_fingerprint`) in `context_digest`; revalidate before mutation; any root/cache/DB/db.lck/hook drift or identity change invalidates plan (`planner.plan.stale`) and requires re-resolution; helper resolves root-side against live admin config; `--root` alternate-root preview `allows_host_mutation=false`, unprivileged, never forwarded, never authorizes host mutation; offline stale/missing blocks new plan; no cached verdict authorization (STATE-08/09, INT-04/10, PRIV-06, FS-07). | `backend`, `state`, `aurbuild` | ST-10, ST-20, ST-26 |
 | T-23 | **Package scriptlet/hook root effects, hidden PostTransaction hook, failed post-hook, false hook-security claim, or false success/rollback assumption.** | v1 official-repo installs only; preserve host pacman/admin hook configuration/policy; no `--dbonly`/`--noscriptlet` bypass; no advisory hook-scanner security claim; future local/AUR/external install blocked until root helper loads root-owned hook policy snapshot and independently enforces guarded/strict allow/deny/mask/validation, payload/admin-hook override protections (future only), and PostTransaction same-transaction hooks; completed ops carry `manual_effect_flags` for hooks/scriptlets/`.pacnew`/reboot; verified success only after read-only reconciliation; no automatic retry/rollback or killing active pacman (PKG-02..06, STATE-10). | `backend`, `archive`, `aurbuild` | ST-23, ST-18 |
 | T-24 | **Accidental network access in offline mode, silent stale authorization, or unapproved build/telemetry network.** | Offline disables DNS/socket by construction and is read-only for mutations (`offline.refused`); cached results labeled offline/stale with age/revision (AUR cached replay read-only zero-write, miss/corrupt fails `offline.metadata_unavailable`; online transport-only fallback is explicit `stale:true`); stale/missing blocks new plan; no silent override; cache commands reject `--offline` and never read config/offline env; build network disconnected by default with effective `aur.build.network=true` rejected `policy.refused` exit 5 before build; network only via `--allow-network` + explicit interactive TTY (stdin+stderr) confirmation/audit; telemetry off/no auto upload (NET-04/05, BUILD-05, LOG-06). | `archive`, `aurbuild`, `state` | ST-06, ST-24 |
-| T-25 | **Other local users read/tamper private files** (config, registry, keyring, cache, state, logs, temp, workspace) via loose mode/umask/symlink/hardlink/shared dir; root audit exposure. | Private `0700` roots/`0600` files created explicitly; owner/mode/type/no-symlink checks; O_NOFOLLOW/O_EXCL; private keyring/staging; no shared writable caches/temps; bounded cleanup; helper audit root-owned `0700`/`0600`; user logs not privileged (STATE-01/02, FS-01/08, LOG-04). | `state`, `archive`, `desktop` | ST-16, ST-19, ST-21 |
+| T-25 | **Other local users read/tamper private files** (config, registry, keyring, cache, state, logs, rotations/lock sidecars, temp, workspace) via loose mode/umask/symlink/hardlink/shared dir; root audit exposure; unsafe/raced log layout on inspect/purge. | Private `0700` roots/`0600` files created explicitly; owner/mode/exact-file-type/no-special-bits/nlink-1/O_NOFOLLOW/dirfd checks; O_NOFOLLOW/O_EXCL; private keyring/staging; no shared writable caches/temps; bounded cleanup; helper audit root-owned `0700`/`0600`; user logs not privileged. v0.4 logs use a single validated dirfd (`O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`, `fstat` identity), reject symlinked/non-dir ancestors and non-sticky group/world-writable ancestors, require `<state>/pscku` and `LogsDir` euid-owned exact `0700` no special bits, recognized files/locks regular euid-owned exact `0600` `nlink=1` no special bits (`entry_unsafe`/`lock_unsafe`), and detect directory/leaf swaps (`plan_changed` or `environment.permission`) without following links or repairing (STATE-01/02, FS-01/08, LOG-04). | `state`, `archive`, `desktop`, `logging`/`logmanage` | ST-16, ST-19, ST-21, ST-31 |
 | T-26 | **Helper audit evasion/tampering/log injection** or accept/deny request without fixed audit, or reading user audit/log/config in root. | Fixed root-owned audit sink `/var/log/pscku/helper-audit.jsonl` (dir `0700`/file `0600`), bounded structured encoding, reject control chars, accepted/denied logged with safe fields, fail closed pre-launch if mandatory audit setup/write fails; no secrets/raw env; rate/size bounds; distinguish user `$XDG_STATE_HOME/pscku/logs/pscku-audit.log`; root helper never reads user config/registry/state/logs (PRIV-08, LOG-01..05). | `backend`, `state` | ST-03, ST-04, ST-21 |
 | T-27 | **Unattended/non-TTY mutation, stdio/stdout contamination, `--yes` misuse, unsupported choice overrides, or HoldPkg misuse.** | Mutation requires stdin and stderr TTYs and preserves pacman prompts; the CLI unattended/non-TTY/`--no-input` mutation gate runs before config/planner resolution and always fails `policy.unattended_unsupported` (exit 5) before storage/network/elevation, including held removals; pacman stdout redirected to pscku stderr (never stdout); unrelated fds closed; `--json` stdout carries one final envelope only; `--yes` only skips pscku confirmation on interactive TTY and never pre-answers pacman HoldPkg prompts. Only PROVIDER interactive selection exists; explicit ignored targets, pre-known conflicts, and origin changes fail `policy.refused` with no opt-in/override records. HoldPkg is removal-only and never participates in install/upgrade/dependency resolution; interactive TTY held removal emits warning `planner.hold.target` and proceeds to pacman's preserved HoldPkg prompt (default No) as final; planner/API-level noninteractive held-removal evaluation outside the CLI unattended gate fails closed `policy.holdpkg`/`planner.hold.refused` (exit 5). euid-0 precheck for mutating/build/state-config-writing commands occurs before user config/registry/state/logs/network (PRIV-01/03/04/06, AUTH-04). | `backend`, `state` | ST-03, ST-08, ST-26, ST-27 |
 | T-28 | **External manifest v1 lacking dependency/provides/conflict metadata causes guessed resolution or unverified artifact inference.** | Manifest v1 is identity/artifact-verification only; do not infer dependencies from unverified bytes or mirrors; any resolution/install requiring dependency metadata fails closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); external artifact install remains unavailable `policy.verified_staging_unavailable`; v1 has no metadata-bearing pacman-repo adapter (INT-05/11, PRIV-07). | `archive`, `aurbuild`, `backend` | ST-11, ST-28 |
 | T-29 | **Unsupported `pacman-repo` source accepted, loaded, or fetched in v1.** | v1 source kinds are signed manifest only; any `pacman-repo` source at `source add` or registry load fails closed `policy.source_unsupported` (exit 5) before resolution/network/elevation; future verified adapter requires separate design/tests (INT-05/12, STATE-02, NET-02). | `archive`, `state`, `backend` | ST-11, ST-17, ST-29 |
 | T-30 | **Missing AUR build/check dependency or unauthorized auto-install during build.** | Fixed administrator-provisioned bwrap rootfs must contain build/check deps; unmet deps fail closed planner `planner.build.dependency_unmet` -> CLI `build.failed` (exit 1) with details; v1 never auto-installs AUR build deps or uses `makepkg --syncdeps`/host install; no unsandboxed fallback (BUILD-04/06/07/09). | `aurbuild`, `state` | ST-05, ST-06, ST-30 |
+| T-31 | **Unsafe or abusive log lifecycle operations**: root inspecting/purging user logs; `logs.*` reading config/state/cache siblings; log content/terminal injection or forged records on `logs show`; symlink/hardlink/swap/unsafe metadata on logs; scan/show/purge hash or lock resource exhaustion; purge deleting unknown/lock/state/backup files or reporting partial progress as success; untrusted on-disk records treated as trusted config/commands. | Single `LogsDir` access only, no config/state/sibling reads; all executed `logs.*` (including dry-run) refuse euid 0 before env/path/scan/lock/prompt/stdin (`policy.root_execution_denied` exit 5); `logs status` metadata-only zero-write (never `logs.corrupt`, no content open); `logs show` zero-write strict closed-schema validation, first-invalid-record `logs.corrupt` (exit 1) exact bounded details, no rejected raw echo, structural-only display with controls escaped, bounded 512 records/8 MiB and 1024-entry scan; `logs purge --dry-run` zero-write/no-prompt/no-lock, never parses JSONL; real purge interactive default-No TTY, euid refused, canonical allowlist/unknown/lock/state preservation, plan identity+SHA-256 revalidation (64 MiB preview + 64 MiB under-lock; leaf <=64 MiB), operational-then-audit locks with 2000 ms aggregate deadline, dirfd-relative `unlinkat` only, fsync errors fail closed, partial progress never success; logs never evaluate/source content; fixed nonconfigurable limits; local logs not integrity/authenticity or secure-erase guarantees; backup/snapshot/open-fd copies outside control. | `logging`/`logmanage`, `state`, `backend` | ST-21, ST-26, ST-31 |
+| T-32 | **Structured-logging integration side effects or privacy leakage**: eligible mutations leaking raw operands/paths/URLs/errors/child/secrets/package names into logs; logging changing exit/status/stdout/stderr/JSON/prompts/locks/mutation results; logging recursion/fallback/retry or unbounded wait; writes/state-root creation on ineligible/refused/euid-0 paths; unexpected extra records (for example approval.changed on idempotent or failed review); config/flag/env disabling or altering logging. | Lazy per-invocation typed session only at first eligible event after existing gates; only `command.*`, `transaction.*`, `build.*` operational and `approval.changed` audit on new durable `aur review` approval (`SaveWithStatus.Created`), no command.* for review, no records on excluded/refused/dry-run/cache.*/logs.*/help/version/euid-0; typed allowlist wrapper only, `target_names` nil, `package_base`/`commit` only `build.*`/approval, no raw text/child/error/paths/URLs/source IDs; `log_retained=false`; errors ignored non-fatally with no retry/recursion/warning/fallback/stdout-stderr change and bounded `MaxLockWait=500ms` per record; fixed compiled rotation caps and no disable switch/config/env; default-on test fixtures account for temp-root logs only; audit/operational strict routing; euid-0 never constructs logger. | `state`, `logging`/`logmanage`, `backend` | ST-21, ST-31, ST-32 |
 
 ## 9. Required security tests
 
 All tests below are requirements for the security inventory; this planning-era
-section is a checklist, not a report of executed verification results, and the
-v0.3 cache/AUR/offline deterministic matrix is specified in
-`cache-cli-test-v0.3.md` (amended by `cache-audit-resolutions.md`). The default
+section is a checklist, not a report of executed verification results. The v0.3
+cache/AUR/offline deterministic matrix is specified in
+`cache-cli-test-v0.3.md` (amended by `cache-audit-resolutions.md`), and the v0.4
+deterministic logging lifecycle/integration matrix (including euid-0 `logs.*`
+refusal, zero-write/refusal ordering, strict `logs.corrupt` schema/reason/details
+matrix, fixed limits, lock/fsync/rotation/retention hardening, privacy canaries,
+non-fatal app integration, release metadata, and exact verification commands) is
+specified in [`logging-test-v0.4.md`](logging-test-v0.4.md); this document does
+not claim those tests were executed or passed. The default
 security suite MUST be deterministic,
 non-root, offline, and free of real pacman/makepkg/sudo/pkexec/dbus/X11/Wayland
 operations or host mutation. Use `t.TempDir`, injected clocks/transports/runners,
@@ -1422,23 +1621,66 @@ silently) when the required job expects them.
 | ST-23 | PKG-02..06, BUILD-01/07, T-23 | Synthetic package archive containing `.install`, `.hook` payload under hook dirs, systemd units, and changed hook content; fake hook scanner; simulated post-hook failure; attempt to enable future local/AUR/external install or hook bypass flags; completed-operation output. | v1 official-only installs preserve host pacman/admin hook config and make no advisory hook-security claim; advisory hook scanner is never treated as security control/install authorization; payload/admin-hook override protection is future enablement prerequisite only; future local/AUR/external install is blocked `policy.verified_staging_unavailable` until root helper enforces root-owned hook-policy snapshot (guarded/strict allow/deny/mask/validation + PostTransaction same-transaction hooks); mode/content/file/hook change invalidates approval (`review.required` exit 5 for missing required approval; `review.not_found` exit 4 for explicitly queried missing record; `verification.failed` exit 5 with `planner.review.invalid_approval` for existing mismatch); `--dbonly`/`--noscriptlet` not accepted; `manual_effect_flags` include hooks/scriptlets/`.pacnew`/reboot; success only after reconciliation; no rollback claimed. |
 | ST-24 | NET-05/06, BUILD-05, T-24 | Injected transport that fails test on any DNS/socket attempt; run offline queries/cache refresh/telemetry paths, offline mutation attempts, stale/missing cache plans, network-enabled/unavailable build fixture, effective `aur.build.network=true`. | Offline mode performs zero DNS/socket calls; offline mutations fail `offline.refused` (exit 3); cached results labeled offline/stale with age/revision; stale/missing blocks new plan with no silent override; default build network disconnected and effective `aur.build.network=true` rejected `policy.refused` exit 5 before build; per-build network only via `--allow-network` + explicit per-invocation interactive TTY (stdin+stderr) confirmation/audit; telemetry disabled/absent; failed transfer commits no cache/state. |
 | ST-25 | PRIV/BUILD/LOG/INT static guardrails, T-01/02/03/06/29 | Architecture/import/build guard scanning implementation for `sh -c`/shell execution, `syscall.Setuid`/setuid bits, forbidden helper imports, user-config/registry reads in helper, raw pacman flag/`--noconfirm` exposure, askpass/zenity/kdialog/sudo -S/PSCKU_ELEVATE/PSCKU_DESKTOP_OVERRIDE handling, cgo/GPGME/external-keyring paths, notification surface absence, `pacman-repo` acceptance, and logging of secret-named attrs; fuzz all parsers with bounded corpus. | Build fails on forbidden patterns/setuid artifact/helper importing untrusted modules/user-config reads; helper dependency surface is minimal; external verification uses only fixed `/usr/bin/gpg` sanitized path contract; no v1 desktop notification/pacman-repo acceptance paths; fuzz targets show no panic/unbounded allocation/hang on bounded inputs. |
-| ST-26 | PRIV-01/02/05/08, T-04/21/22/27 | Run CLI with euid 0 simulated/in guarded harness for mutating/build/state-config-writing/read-only commands with root-owned vs user-owned paths; verify read-only unprivileged paths; inspect packaged helper mode/path/audit sink and policy examples in disposable test only; attempt helper path/elevation/desktop overrides. | euid-0 mutating/build/state/config-writing commands (including `repair` and `source add/remove/enable/disable`) fail `policy.root_execution_denied` before reading/loading user config/registry/state/logs or network with zero side effects; root read-only allowed only for root-owned paths or refused and never reads/writes user config/registry/state/cache/logs; read-only works unprivileged without helper; helper binary `/usr/lib/pscku/pscku-helper` non-setuid root-owned `0755`; audit sink `/var/log/pscku/helper-audit.jsonl` root-owned `0700`/`0600`; policy examples avoid wildcard/`NOPASSWD`/`yes`/`keepenv`/direct pacman and are not auto-installed; no override accepted. |
+| ST-26 | PRIV-01/02/05/08, T-04/21/22/27 | Run CLI with euid 0 simulated/in guarded harness for mutating/build/state-config-writing/read-only commands with root-owned vs user-owned paths; v0.4 euid-0 `logs status`/`show`/`purge` including `--dry-run`, operands, `--no-input`, with panic/counting `LookupEnv`/`Lstat`/`ReadDir`/FSOps/stdin instrumentation; verify read-only unprivileged paths; inspect packaged helper mode/path/audit sink and policy examples in disposable test only; attempt helper path/elevation/desktop overrides. | euid-0 mutating/build/state/config-writing commands (including `repair` and `source add/remove/enable/disable`) fail `policy.root_execution_denied` before reading/loading user config/registry/state/logs or network with zero side effects; v0.4 EVERY executed `logs.*` command including `logs purge --dry-run` fails `policy.root_execution_denied` (exit 5, details exactly `{"command":"logs.<verb>"}`) before environment/path/scan/lock/prompt/stdin, never uses root read-only admission, and help/version short-circuits stay exit 0 with no state/config access; root read-only allowed only for root-owned paths or refused and never reads/writes user config/registry/state/cache/logs; read-only works unprivileged without helper; helper binary `/usr/lib/pscku/pscku-helper` non-setuid root-owned `0755`; audit sink `/var/log/pscku/helper-audit.jsonl` root-owned `0700`/`0600`; policy examples avoid wildcard/`NOPASSWD`/`yes`/`keepenv`/direct pacman and are not auto-installed; no override accepted. |
 | ST-27 | PRIV-03/04/06, AUTH-04, T-27 | Fake TTY/non-TTY stdio combinations (stdin/stdout/stderr independent) with/without `--yes`/`--no-input`/`--json` for mutations and dry-runs; fake system elevator; provider ambiguity vs ignored-explicit/conflict/origin fixtures; HoldPkg install/upgrade/dependency vs interactive TTY removal vs CLI non-TTY held removal vs planner-level noninteractive held-removal evaluation; check exit/status, fds, spawns, warnings/flags, and override-record absence. | Dry-run/read-only work non-interactively without elevation; mutations require stdin+stderr TTYs and preserve pacman prompts; pacman stdout is on pscku stderr, never stdout; `--json` stdout has only final envelope; unrelated fds closed; CLI non-TTY/unattended/`--no-input` gate runs before config/planner resolution and fails `policy.unattended_unsupported` (exit 5) before storage/network/elevation even with `--yes`, including held removals (not `policy.holdpkg`); `--yes` only skips pscku confirmation on interactive TTY; only PROVIDER interactive selection exists; explicit ignored targets/pre-known conflicts/origin changes fail `policy.refused` without override records; HoldPkg never affects install/upgrade/dependency resolution; interactive TTY held removal emits warning `planner.hold.target` and proceeds to pacman's preserved HoldPkg prompt (default No, final; `--yes` cannot pre-answer); planner/API-level noninteractive held-removal evaluation outside the CLI unattended gate fails `policy.holdpkg`/`planner.hold.refused` (exit 5) before elevation; no sleeps/stdin reads/fallback. |
 | ST-28 | INT-05/11, T-28 | External manifest fixtures with valid signature but no dependency/provides/conflicts metadata; resolution requiring dependency closure; attempt external install; attempt to use a metadata-bearing source in v1. | Dependency-requiring external manifest resolution fails closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5) with no inferred dependencies; only future verified adapter/new schema metadata may satisfy and no `pacman-repo` adapter exists in v1; external artifact install fails `policy.verified_staging_unavailable` before consent/elevation; no unverified artifact/mirror inference. |
 | ST-29 | INT-05/12, STATE-02, NET-02, T-29 | Registry/add fixtures with `kind=pacman-repo` remote/local; source list/load/search/info/dry-run/install attempts; instrumented transport/DNS to detect any network attempt. | `pacman-repo` rejected `policy.source_unsupported` (exit 5) at `source add` and registry load before resolution, network, or elevation; no fetch/DNS/socket attempt; message identifies unsupported source kind without echoing secrets; manifest sources still work. |
 | ST-30 | BUILD-04/06/09, T-30 | Fixed bwrap rootfs fixture missing a declared build_depends or check_depends; fake makepkg/package-install probe; attempt auto-install/syncdeps/host dependency installation; verify-plan mapping fixture. | Unmet AUR build/check dependency fails closed `build.failed` exit 1 with details `planner.build.dependency_unmet`; no auto-install/`--syncdeps`/host package mutation; fixed rootfs with dependencies succeeds; no unsandboxed fallback; planner error mapping matches canonical `build.failed` 1. |
+| ST-31 | LOG-01..08, PRIV-01, STATE-01/05/06, T-18/20/21/25/31 | v0.4 deterministic log lifecycle matrix per `logging-test-v0.4.md` §§4.2–4.4 using temp dirs, injected `FSOps`/`Euid`/TTY/clock/limits, panic-counting env/stat/readdir/stdin seams, synthetic JSONL/corrupt/unknown/symlink/hardlink/FIFO fixtures, and fault-injected fsync/lock/read/hash paths. | `logs status` metadata-only zero-write (never `logs.corrupt`, no content open/lock/write, exact absent/present/truncated shapes), `logs show` zero-write strict schema/control validation failing closed `logs.corrupt` (exit 1, `data:null`, exact record/directory details, no partial/rejected raw echo) and bounded 512/8 MiB truncation, `logs purge --dry-run` zero-write/no-prompt/no-lock preview without JSONL parsing, real `logs purge` interactive stdin+stderr default-No confirmation only (no `--yes`, euid-0 refused), plan identity/preview+under-lock SHA-256 budgets (64+64 MiB total <=128 MiB, leaf <=64 MiB), operational-then-audit sidecar locks under aggregate 2000 ms deadline with created sidecars `0600` persistent/never unlinked/released reverse, dirfd-relative canonical-only `unlinkat`, unknown/noncanonical/lock/state/approvals/cache/helper-audit preservation, drift/plan_changed/partial-progress/io.error/fsync failure never success, fixed nonconfigurable limits/canonical rotation grammar shared with writer, no config/state/sibling/network/elevation/pacman/journald access, and no structured log emission by `logs.*`. |
+| ST-32 | LOG-01..08, PRIV-01/08, T-18/32 | v0.4 deterministic app logging integration matrix per `logging-test-v0.4.md` §§4.5–4.6 using `Deps.NewLogger` in-memory/failing/short/disabled writers, fixed/stepped clock, fixed/empty invocation IDs, injected euid/repair/aurreview seams, and canaries in operands/source IDs/locations/URLs/paths/env/child output/errors/PKGBUILD/SRCINFO/approval prompt. | Default-on best-effort logging only for eligible real mutations after gates: exact start/finish event ordering/fields/levels/schema/seq/invocation ID/duration/exit/error_code (additive `error_code` on transaction.*/build.*; absent on start/success; `log_retained=false`; no `target_names`/package names/paths/URLs/source IDs/child/error text; `package_base`/`commit` only build.*/approval.changed); audit `approval.changed` only on new durable `aur review` approval (`SaveWithStatus.Created`, action approve, kind aur_review); zero records/factory calls/logs/state-root creation on help/version/read-only/dry-run/offline/root/refused/declined/pre-boundary/cache.*/logs.*/euid-0 paths; sink/factory/lock-timeout/fsync/rotation failures non-fatal with unchanged exit/stdout/stderr/JSON/warnings/prompts/mutation and no retry/recursion/fallback; fixed caps and no logging disable config/flag/env switch; canaries absent from generated logs/rotations/audit/errors/output; no telemetry/diagnostics bundle/crash upload/build-log retention. |
 
 ## 10. Open decisions and limitations
 
-- **Narrowed v0.3 implementation and verification.** v0.3.0 implements the
+- **v0.4 logging target and limitations.** v0.4.0 adds the `logs status|show|
+  purge [--dry-run]` lifecycle and default-on best-effort structured logging for
+  eligible real mutations. Fixed decisions (not open, not configurable): no
+  logging disable config/flag/env switch; compiled caps operational `1 MiB`/5
+  files/14 days and audit `256 KiB`/4 files/90 days (no daily rotation,
+  compression, or user tuning); no build-log retention (`log_retained` always
+  `false`); narrower package fields (`target_names` never emitted, package names/
+  source IDs/URLs/paths/child output/error text omitted; `package_base`/`commit`
+  only on `build.*`/`approval.changed`; audit `approval.changed` only for a new
+  durable `aur review` approval, action `approve` only—reject/revoke not
+  implemented); every executed `logs.*` including `--dry-run` refuses euid 0
+  before env/path/scan/lock/prompt/stdin; `logs status` is metadata-only and
+  never returns `logs.corrupt`; `logs show`/`logs purge` return additive
+  `logs.corrupt` (exit 1) with exact bounded details; `logs purge` is the only
+  log deletion path and preserves unknown entries/lock sidecars/state/approvals/
+  consents/keyring/source state/cache/workspaces/helper audit/pacman/journald;
+  diagnostics bundles, telemetry, crash upload, log export/streaming, and
+  logging consent purposes remain absent. Honest limitations: local logs are
+  opportunistic/non-tamper-proof and can be altered by same-UID processes; no
+  hash chain/signature/forwarding; `logs show` is bounded-prefix structural
+  validation/display only (512 records/8 MiB, 1024-entry scan) and does not
+  detect corruption after the stop point or semantically re-redact schema-valid
+  values—sharing output is outside the contract; `logs status`/`show` take no
+  locks, so concurrent writer rotation may cause `logs.corrupt`/`io.error`/
+  permission/plan-change outcomes; purge is not crash-atomic, only guarantees
+  zero unlink before the first successful unlink, may leave honest partial
+  progress after a mid-execution drift/I/O/fsync failure (never reported as
+  success; retry idempotent), does not securely erase data, and cannot affect
+  backups/snapshots/copies/open fds; created lock sidecars persist even on
+  failure; logger/ purge lock contention or sink/rotation/fsync/short-write
+  failures may silently drop records (bounded 500 ms per-record logger wait;
+  2000 ms aggregate purge wait); a corrupt trailing record makes subsequent
+  logger appends fail closed until external repair/removal; no log compression,
+  diagnostics, upload, or configuration surface exists. This document makes no
+  claim that v0.4 tests were executed; see
+  [`logging-test-v0.4.md`](logging-test-v0.4.md) for the deterministic test
+  matrix and release evidence requirements.
+- **Narrowed v0.3 implementation and verification.** v0.3.0 implemented the
   fixed helper path `/usr/lib/pscku/pscku-helper`, closed action grammar, audit
   sink `/var/log/pscku/helper-audit.jsonl`, the narrowed surface described in
   `README.md`/`docs/usage.md`, and the disposable advisory AUR metadata cache
   plus explicit `cache status|verify|prune` lifecycle described in the v0.3
   contracts (`cache-offline-v0.3.md`, `cache-cli-test-v0.3.md`,
-  `cache-audit-resolutions.md`). The broader v1 requirements remain a checklist;
-  no live root/sudo policy, package transaction, live AUR/TLS network, native
-  arm64 runtime, or cross-distro compatibility verification is claimed, and
+  `cache-audit-resolutions.md`). v0.4.0 is the current implementation target
+  adding the v0.4 logging contract set (`logs-cli-v0.4.md`,
+  `logging-integration-v0.4.md`, `logging-architecture-v0.4.md`,
+  `logging-audit-resolutions-v0.4.md`, `logging-test-v0.4.md`). The broader v1
+  requirements remain a checklist; no live root/sudo policy, package
+  transaction, live AUR/TLS network, native arm64 runtime, or cross-distro
+  compatibility verification is claimed, and
   exact helper wire encoding/administrator policy examples remain bounded
   implementation choices. Residual keyring/seccomp temp artifacts (L1/L2) use
   fresh private OS-temporary `0700`/`0600` `O_EXCL` paths removed after use and
@@ -1596,6 +1838,9 @@ and subsystem detail, but the following older proposals are not authorized:
 | Earlier security-model blanket rule "never hold transaction locks across an entire pacman child". | Corrected to the researched model: global/state/cache-resource/blob/budget locks are short and never held across prompts/network/builds/pacman child; the documented narrow exception `locks/source-<id>.lock` may be held across one source refresh fetch/verify/commit (never prompts/builds/pacman/transaction gates); the per-canonical-`DBPath` pscku transaction gate is the outer mutation gate held from pre-launch pin/intent through pacman child exit and short post-run reconciliation; the build gate is held across a build; cache/state locks may nest only in short boundary sections; durable pins/leases protect referenced artifacts and GC observes them; never unlink active locks or touch pacman's `db.lck`. |
 | `external-sources.md`/`transaction-planner` gap around external artifact installation without dependency metadata and earlier `pacman-repo` adapter availability assumptions. | Manifest v1 lacks dependency metadata; v1 performs no unverified inference. Resolution/installs requiring it fail closed (`planner.external.metadata_unavailable` / CLI `policy.metadata_unavailable`, exit 5); v1 has no `pacman-repo` adapter and rejects that kind `policy.source_unsupported` at add/load; artifact installation still fails `policy.verified_staging_unavailable` pending root-side staging/verification/hook-policy/review. Future adapter/new schema requires separate design/tests. v0.2.0/v0.3.0 additionally share the per-source lock path `<state>/pscku/v1/locks/source-<id>.lock` for source lifecycle actions and online external commits, coordinate commits with `repair --cache-maintenance`/`cache prune`/online AUR cache commits through `<cache>/pscku/v1/.lock`, validate the optional legacy/known `<state>/pscku/v1/sources/locks/` directory safely, mirror loader location grammar, and share the manifest/build artifact extension allowlist including `.pkg.tar.lz4`/`.pkg.tar.lz`. v0.3 adds the advisory AUR metadata cache/lifecycle and privacy rules per `cache-audit-resolutions.md`. |
 | Earlier security-model repair/cache-maintenance wording allowing on-open cleanup/recompute/quarantine and treating repair as a single monolithic action (v0.2-era text). | v0.3 corrected: ordinary cache reads, offline replay, `cache status`, `cache verify`, and `cache prune --dry-run` never quarantine or write; `cache status`/`verify` never read state, while `cache prune` (real and `--dry-run`) reads state references only via a bounded snapshot/shared existing state lock released before cache scanning and never modifies state; content corruption with valid layout is an online miss/refetch or offline `offline.metadata_unavailable`, unsafe layout maps `environment.permission`. Verify validates top-level metadata of `workspaces/`/`git/`/`tmp/`/`quarantine/` without descending/counting contents. Explicit cache lifecycle is `pscku cache prune` (interactive stdin+stderr TTY, default-No prompt, no `--yes`, euid-0 refusal including `--dry-run`, preview-drift `plan_changed` abort with per-leaf revalidation and actual summary, closed allowlists including production 8-hex and legacy 4-hex cache quarantine IDs, state-reference protection, no-write/no-prompt `--dry-run`, LRU eviction only of valid AUR entries to the 256 MiB cap, never quota/state/pacman changes outside allowlists) and `pscku repair --cache-maintenance` under exclusive cache maintenance lock + TTY confirmation (accept legacy+new AUR entries with strict new aur-rpc metadata/bounds and legacy v0.2 tolerance, fail closed on unsafe existing locks with new-lock-only chmod, protect valid AUR-entry/source-state blobs, quarantine corrupt cache entries/blobs, recompute usage, never evict to cap). `pscku repair` state/journal work remains idempotent pscku-owned state only; neither touches pacman cache/DB/locks/package files or durable state/approvals/consents/keyrings/workspaces/git/`usage.json`. See `cache-audit-resolutions.md` R1-R7 for authoritative details. |
+
+| `logging-privacy.md` research proposals: user-configurable disable switch / `PSCKU_NO_TELEMETRY`, daily rotation and optional persistent debug file, build-log retention (`log_retained:true`/build logs kept 7 days), logging local package names/target lists (`target_names`) and raw paths, hash-chain/head-digest tamper evidence, pending diagnostics/debug/telemetry queues, automatic diagnostic/crash flows, consent purposes for diagnostics/crash/usage telemetry, and illustrative CLI names "pending CLI design". | v0.4 logging contracts supersede these for the implemented surface: default-on best-effort local logging with no disable switch (no logging config/flag/env var; `--quiet`/`--verbose`/`--json`/`--no-color`/`--offline`/`--no-config` do not change persistent format/location); fixed compiled nonconfigurable caps operational `1 MiB`/5 files/14 days and audit `256 KiB`/4 files/90 days; no daily rotation, compression, user tuning, or build-log retention (`log_retained` always `false`, raw child output/build logs never retained); only typed allowlisted fields (integration never supplies `target_names`, package names on command/transaction/source/repair, source IDs, URLs, paths, raw errors, or child output; `package_base`/`commit` only `build.*`/`approval.changed`; `path` reserved/unreachable); no hash chain/signature/forwarding (local logs not tamper-proof; `logs show` structural validation only); `logs status`, `logs show`, and `logs purge [--dry-run]` are implemented with `logs.corrupt` (exit 1), strict on-disk validation fail-closed on first invalid record, metadata-only status, zero-write read-only/dry-run, interactive default-No real purge, fixed nonconfigurable limits, persistent never-unlinked lock sidecars, and euid-0 refusal for all executed `logs.*` including `--dry-run` before env/path/scan/lock/prompt/stdin; diagnostics bundles, telemetry, crash upload, log export/streaming remain absent (no `PSCKU_NO_TELEMETRY`, no telemetry/ diagnostics/crash/usage consent purpose or queue); audit `approval.changed` is emitted only when a new durable `aur review` approval is created (`action="approve"`, `approval_kind="aur_review"`, 64-hex `approval_id`; reject/revoke not implemented); only additive schema change is `error_code` on `transaction.*`/`build.*`. See `logs-cli-v0.4.md`, `logging-integration-v0.4.md`, `logging-architecture-v0.4.md`, `logging-audit-resolutions-v0.4.md`, and `logging-test-v0.4.md`. |
+| `cli-ux.md` research proposals treating `logs`/diagnostics/telemetry controls and package-name logging as future/illustrative UX. | v0.4 provides only the bounded `logs status|show|purge [--dry-run]` group with common presentation flags plus `--dry-run` on purge, help topics under `logs`, no `--yes`/unattended purge, no tail/follow/streaming/filter/file/path/root operands, no config/profile/offline loading, no logs prune/clear alias, and no telemetry/diagnostics/crash upload controls; see `cli-contract.md` and `logs-cli-v0.4.md`. |
 
 Historical earlier drafts/proposals of `cli-contract.md` that predated the current
 canonical contract accepted non-TTY mutations with `--yes`, referenced the old
