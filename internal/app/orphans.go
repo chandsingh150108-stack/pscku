@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"pscku/internal/errs"
 	"pscku/internal/jsonout"
@@ -118,9 +120,23 @@ func validateOrphanOperandsAndKeep(inv *invocation, operands []string) (plannerb
 		}
 	}
 
-	// Validate every raw occurrence's package-name grammar first. Duplicates
-	// are not deduplicated until each occurrence has validated.
+	// Validate every raw occurrence first: empty, control/format-containing,
+	// or invalid UTF-8 values are invalid arguments; remaining package-name
+	// grammar failures are invalid targets. Duplicates are not deduplicated
+	// until each occurrence has validated.
 	for _, occ := range occurrences {
+		if occ.value == "" || keepValueHasControlOrFormat(occ.value) {
+			return plannerbridge.SelectionSpec{}, newFailure(
+				errs.CodeUsageInvalidArgument,
+				"invalid orphan keep selection",
+				"supply valid exact package names within --keep limits",
+				map[string]any{
+					"option":      "--keep",
+					"value_index": occ.valueIndex,
+				},
+				errs.ExitUsage,
+			)
+		}
 		if !validOrphanKeepName(occ.value) {
 			return plannerbridge.SelectionSpec{}, newFailure(
 				errs.CodeUsageInvalidTarget,
@@ -164,6 +180,21 @@ func invalidOrphanKeepLimitFailure(reason string) *appFailure {
 		map[string]any{"option": "--keep", "reason": reason},
 		errs.ExitUsage,
 	)
+}
+
+// keepValueHasControlOrFormat reports whether value is invalid UTF-8 or
+// contains a Unicode control (Cc) or format (Cf) rune, matching the pure
+// orphan policy's classification of control-containing keep values.
+func keepValueHasControlOrFormat(value string) bool {
+	if !utf8.ValidString(value) {
+		return true
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // validOrphanKeepName checks the exact installed package-name grammar
