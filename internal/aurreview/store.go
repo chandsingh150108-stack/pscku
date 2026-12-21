@@ -432,38 +432,53 @@ func copyApproval(a *Approval) *Approval {
 	return &out
 }
 
+// SaveResult reports whether SaveWithStatus created a new durable record.
+type SaveResult struct {
+	Created bool
+}
+
 // Save durably stores a validated approval record exactly once per
 // (pkgbase, commit) key. If a valid identical record already exists (ignoring
 // created_at), the existing record is returned unchanged. If an existing record
 // differs or is corrupt/unsafe, Save fails closed and never overwrites it.
 func (s *Store) Save(ctx context.Context, a *Approval) (*Approval, error) {
+	stored, _, err := s.SaveWithStatus(ctx, a)
+	return stored, err
+}
+
+// SaveWithStatus behaves exactly like Save and additionally reports whether
+// this call created and durably persisted a new approval record. Created is
+// true only after a new record write (rename and directory fsync) succeeds; an
+// identical existing record returns Created=false with a nil error. On any
+// error the returned approval is nil and the result is zero.
+func (s *Store) SaveWithStatus(ctx context.Context, a *Approval) (*Approval, SaveResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if a == nil {
-		return nil, storeInvalidApproval("nil approval", nil)
+		return nil, SaveResult{}, storeInvalidApproval("nil approval", nil)
 	}
 	stored := copyApproval(a)
 	if stored.CreatedAt == "" {
 		stored.CreatedAt = s.clock().UTC().Format(time.RFC3339Nano)
 	}
 	if err := ValidateApproval(stored); err != nil {
-		return nil, storeInvalidApproval("invalid approval: "+err.Error(), err)
+		return nil, SaveResult{}, storeInvalidApproval("invalid approval: "+err.Error(), err)
 	}
 	data, err := MarshalApproval(stored)
 	if err != nil {
-		return nil, storeInvalidApproval("marshal approval: "+err.Error(), err)
+		return nil, SaveResult{}, storeInvalidApproval("marshal approval: "+err.Error(), err)
 	}
 	dir, serr := s.approvalsDir()
 	if serr != nil {
-		return nil, serr
+		return nil, SaveResult{}, serr
 	}
 	if err := paths.EnsurePrivateDir(dir); err != nil {
-		return nil, storeStateUnavailable("ensure private approvals directory: "+err.Error(), err)
+		return nil, SaveResult{}, storeStateUnavailable("ensure private approvals directory: "+err.Error(), err)
 	}
 	dirFile, err := openApprovalsDirFd(dir)
 	if err != nil {
-		return nil, storeStateUnavailable("open approvals directory: "+err.Error(), err)
+		return nil, SaveResult{}, storeStateUnavailable("open approvals directory: "+err.Error(), err)
 	}
 	defer dirFile.Close()
 	dirfd := int(dirFile.Fd())
@@ -472,32 +487,32 @@ func (s *Store) Save(ctx context.Context, a *Approval) (*Approval, error) {
 	lockName := key + ".json.lock"
 	lockFile, serr := acquireRecordLock(ctx, dirfd, lockName)
 	if serr != nil {
-		return nil, serr
+		return nil, SaveResult{}, serr
 	}
 	defer releaseRecordLock(lockFile)
 
 	if err := ctx.Err(); err != nil {
-		return nil, storeContextIOError(ctx)
+		return nil, SaveResult{}, storeContextIOError(ctx)
 	}
 	existing, found, serr := loadRecordAt(dirfd, key, stored.Pkgbase, stored.Commit)
 	if serr != nil {
-		return nil, serr
+		return nil, SaveResult{}, serr
 	}
 	if found {
 		if existing.Pkgbase != stored.Pkgbase || existing.Commit != stored.Commit ||
 			!sameApprovalFiles(existing, stored) {
-			return nil, storeInvalidApproval(
+			return nil, SaveResult{}, storeInvalidApproval(
 				"existing approval record differs from requested approval; refusing to overwrite", nil)
 		}
-		return existing, nil
+		return existing, SaveResult{Created: false}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, storeContextIOError(ctx)
+		return nil, SaveResult{}, storeContextIOError(ctx)
 	}
 	if serr := writeNewRecord(dirfd, key+".json", key, data); serr != nil {
-		return nil, serr
+		return nil, SaveResult{}, serr
 	}
-	return stored, nil
+	return stored, SaveResult{Created: true}, nil
 }
 
 // acquireRecordLock acquires an exclusive advisory flock on the persistent
