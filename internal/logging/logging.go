@@ -16,7 +16,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -25,8 +24,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -45,6 +44,21 @@ const (
 	// MaxArrayItems bounds array values such as target_names.
 	MaxArrayItems = 16
 
+	// MaxLockWait bounds how long one record waits to acquire its stream lock.
+	MaxLockWait = 500 * time.Millisecond
+	// MaxScanEntries bounds directory entries examined by one retention scan.
+	MaxScanEntries = 1024
+	// MaxInputBytes bounds raw string input processed by sanitizer regexes.
+	MaxInputBytes = 65536
+
+	// Fixed operational and audit rotation caps/defaults.
+	MaxOperationalBytes int64 = 1048576          // 1 MiB
+	MaxOperationalFiles       = 5                // active + rotated
+	MaxOperationalAge         = 336 * time.Hour  // 14 days
+	MaxAuditBytes       int64 = 262144           // 256 KiB
+	MaxAuditFiles             = 4                // active + rotated
+	MaxAuditAge               = 2160 * time.Hour // 90 days
+
 	// FileName is the operational log file name below the logs directory.
 	FileName = "pscku.log"
 	// AuditFileName is the security/audit log file name below the logs directory.
@@ -52,14 +66,6 @@ const (
 
 	dirMode  = os.FileMode(0o700)
 	fileMode = os.FileMode(0o600)
-
-	// Default operational and audit retention/rotation limits.
-	defaultOpMaxBytes    int64 = 1 << 20 // 1 MiB
-	defaultOpMaxFiles          = 5
-	defaultOpMaxAge            = 14 * 24 * time.Hour
-	defaultAuditMaxBytes int64 = 256 << 10 // 256 KiB
-	defaultAuditMaxFiles       = 4
-	defaultAuditMaxAge         = 90 * 24 * time.Hour
 
 	maxDetailsBytes = 8 * 1024
 	maxDetailDepth  = 4
@@ -224,10 +230,10 @@ var eventSpecs = map[Event]fieldSet{
 	EventSourceVerify:               fields(fieldSourceKind, fieldResult, fieldErrorCode, fieldDurationMS, fieldURLOrigin, fieldSourceID),
 	EventPackageResolve:             fields(fieldRequested, fieldResolved, fieldSkipped, fieldSourceKind, fieldResult, fieldErrorCode),
 	EventPackagePlan:                fields(fieldRequested, fieldResolved, fieldSkipped, fieldSourceKind, fieldResult, fieldErrorCode),
-	EventTransactionStart:           fields(fieldOperation, fieldBackend, fieldResult, fieldExitCode, fieldTargetCount, fieldDurationMS, fieldTargetNames),
-	EventTransactionFinish:          fields(fieldOperation, fieldBackend, fieldResult, fieldExitCode, fieldTargetCount, fieldDurationMS, fieldTargetNames),
-	EventBuildStart:                 fields(fieldSandbox, fieldResult, fieldExitCode, fieldDurationMS, fieldArtifactCount, fieldLogRetained, fieldPackageBase, fieldCommit),
-	EventBuildFinish:                fields(fieldSandbox, fieldResult, fieldExitCode, fieldDurationMS, fieldArtifactCount, fieldLogRetained, fieldPackageBase, fieldCommit),
+	EventTransactionStart:           fields(fieldOperation, fieldBackend, fieldResult, fieldErrorCode, fieldExitCode, fieldTargetCount, fieldDurationMS, fieldTargetNames),
+	EventTransactionFinish:          fields(fieldOperation, fieldBackend, fieldResult, fieldErrorCode, fieldExitCode, fieldTargetCount, fieldDurationMS, fieldTargetNames),
+	EventBuildStart:                 fields(fieldSandbox, fieldResult, fieldErrorCode, fieldExitCode, fieldDurationMS, fieldArtifactCount, fieldLogRetained, fieldPackageBase, fieldCommit),
+	EventBuildFinish:                fields(fieldSandbox, fieldResult, fieldErrorCode, fieldExitCode, fieldDurationMS, fieldArtifactCount, fieldLogRetained, fieldPackageBase, fieldCommit),
 	EventSecurityVerificationFailed: fields(fieldErrorCode, fieldSourceKind, fieldOperation, fieldArtifactSHA256, fieldTargetNames),
 	EventSecurityOverrideUsed:       fields(fieldErrorCode, fieldSourceKind, fieldOperation, fieldOverrideKind, fieldTargetNames),
 	EventApprovalChanged:            fields(fieldAction, fieldApprovalKind, fieldApprovalID, fieldPackageBase, fieldCommit),
@@ -278,6 +284,17 @@ type Config struct {
 	Level        Level
 	Disabled     bool
 	Quiet        bool
+
+	// Euid optionally returns the expected owner UID for directory/file
+	// checks. Nil uses os.Geteuid. Used consistently by New, rotation,
+	// retention, lock open, and all opened-fd validation. Test seam only.
+	Euid func() int
+
+	// LockWait optionally shortens the bounded wait for acquiring a stream
+	// lock. Zero uses MaxLockWait. Positive values are clamped to MaxLockWait.
+	// Negative values fail New. Test seam only; production always leaves it
+	// zero.
+	LockWait time.Duration
 }
 
 // Fields carries typed, allowlisted event-specific attributes. Pointer fields
@@ -416,28 +433,40 @@ func New(cfg Config) (*Logger, error) {
 		l.now = time.Now
 	}
 
+	euid := cfg.Euid
+	if euid == nil {
+		euid = os.Geteuid
+	}
+	lockWait := cfg.LockWait
+	if lockWait < 0 {
+		return nil, errors.New("logging: invalid lock wait")
+	}
+	if lockWait == 0 || lockWait > MaxLockWait {
+		lockWait = MaxLockWait
+	}
+
 	opRot, err := normalizeRotation(cfg.Operational, Rotation{
-		MaxBytes: defaultOpMaxBytes,
-		MaxFiles: defaultOpMaxFiles,
-		MaxAge:   defaultOpMaxAge,
+		MaxBytes: MaxOperationalBytes,
+		MaxFiles: MaxOperationalFiles,
+		MaxAge:   MaxOperationalAge,
 	})
 	if err != nil {
 		return nil, err
 	}
 	auditRot, err := normalizeRotation(cfg.Audit, Rotation{
-		MaxBytes: defaultAuditMaxBytes,
-		MaxFiles: defaultAuditMaxFiles,
-		MaxAge:   defaultAuditMaxAge,
+		MaxBytes: MaxAuditBytes,
+		MaxFiles: MaxAuditFiles,
+		MaxAge:   MaxAuditAge,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	if cfg.Writer != nil {
-		l.op = &streamSink{writer: cfg.Writer, rotation: opRot}
+		l.op = &streamSink{writer: cfg.Writer, rotation: opRot, euid: euid, lockWait: lockWait}
 		switch {
 		case cfg.AuditWriter != nil:
-			l.audit = &streamSink{writer: cfg.AuditWriter, rotation: auditRot}
+			l.audit = &streamSink{writer: cfg.AuditWriter, rotation: auditRot, euid: euid, lockWait: lockWait}
 		default:
 			// Share the same sink so operational and audit writes serialize on
 			// the same mutex/sequence when a single test writer is injected.
@@ -446,32 +475,30 @@ func New(cfg Config) (*Logger, error) {
 		return l, nil
 	}
 
-	if cfg.Dir == "" {
-		return nil, errors.New("logging: empty log directory")
-	}
-	if !filepath.IsAbs(cfg.Dir) {
-		return nil, errors.New("logging: log directory must be absolute")
-	}
-	if err := ensurePrivateDir(cfg.Dir); err != nil {
+	cleanDir, err := cleanLogDir(cfg.Dir)
+	if err != nil {
 		return nil, err
 	}
-	l.op = &streamSink{dir: cfg.Dir, name: FileName, rotation: opRot}
-	l.audit = &streamSink{dir: cfg.Dir, name: AuditFileName, rotation: auditRot}
+	if err := ensureLogsDir(cleanDir, euid()); err != nil {
+		return nil, err
+	}
+	l.op = &streamSink{dir: cleanDir, name: FileName, rotation: opRot, euid: euid, lockWait: lockWait}
+	l.audit = &streamSink{dir: cleanDir, name: AuditFileName, rotation: auditRot, euid: euid, lockWait: lockWait}
 	return l, nil
 }
 
-func normalizeRotation(r, def Rotation) (Rotation, error) {
+func normalizeRotation(r, cap Rotation) (Rotation, error) {
 	if r.MaxBytes < 0 || r.MaxFiles < 0 || r.MaxAge < 0 {
 		return Rotation{}, errors.New("logging: invalid rotation policy")
 	}
-	if r.MaxBytes == 0 {
-		r.MaxBytes = def.MaxBytes
+	if r.MaxBytes == 0 || r.MaxBytes > cap.MaxBytes {
+		r.MaxBytes = cap.MaxBytes
 	}
-	if r.MaxFiles == 0 {
-		r.MaxFiles = def.MaxFiles
+	if r.MaxFiles == 0 || r.MaxFiles > cap.MaxFiles {
+		r.MaxFiles = cap.MaxFiles
 	}
-	if r.MaxAge == 0 {
-		r.MaxAge = def.MaxAge
+	if r.MaxAge == 0 || r.MaxAge > cap.MaxAge {
+		r.MaxAge = cap.MaxAge
 	}
 	return r, nil
 }
@@ -740,31 +767,21 @@ func (l *Logger) buildRecord(level Level, event Event, f Fields, seq uint64, now
 		return nil, errors.New("logging: encode record failed")
 	}
 	if len(data)+1 > MaxRecordBytes {
-		limit := 256
-		for attempt := 0; attempt < 5 && len(data)+1 > MaxRecordBytes; attempt++ {
-			shrunk := rec
-			shrunk.truncateStrings(limit)
-			shrunk.TargetNames = clipNames(shrunk.TargetNames, limit)
-			data, err = marshalNoEscape(shrunk)
-			if err != nil {
-				return nil, errors.New("logging: encode record failed")
-			}
-			limit /= 2
-			if limit < 32 {
-				limit = 32
-			}
+		shrunk := rec
+		clearEventFields(&shrunk)
+		data, err = marshalNoEscape(shrunk)
+		if err != nil {
+			return nil, errors.New("logging: encode record failed")
 		}
-		if len(data)+1 > MaxRecordBytes {
-			shrunk := rec
-			clearEventFields(&shrunk)
-			data, err = marshalNoEscape(shrunk)
-			if err != nil {
-				return nil, errors.New("logging: encode record failed")
-			}
-		}
-		if len(data)+1 > MaxRecordBytes {
-			return nil, errors.New("logging: record exceeds size limit")
-		}
+	}
+	if len(data)+1 > MaxRecordBytes {
+		return nil, errors.New("logging: record exceeds size limit")
+	}
+	line := make([]byte, len(data)+1)
+	copy(line, data)
+	line[len(data)] = '\n'
+	if _, err := validateStrictRecord(line); err != nil {
+		return nil, errors.New("logging: record conformance failed")
 	}
 	return data, nil
 }
@@ -912,14 +929,11 @@ func sanitizeInt64Ptr(p *int64) *int64 {
 }
 
 func sanitizeNames(names []string) []string {
-	if len(names) == 0 {
+	if len(names) == 0 || len(names) > MaxArrayItems {
 		return nil
 	}
-	out := make([]string, 0, min(len(names), MaxArrayItems))
+	out := make([]string, 0, len(names))
 	for _, n := range names {
-		if len(out) >= MaxArrayItems {
-			break
-		}
 		v := tokenAfterSanitize(n, packageNameRe)
 		if v == "" {
 			continue
@@ -947,6 +961,7 @@ var (
 	hexRe            = regexp.MustCompile(`^[0-9a-f]+$`)
 	symbolicPathRe   = regexp.MustCompile(`^<[A-Z][A-Z0-9_]*>(?:/[A-Za-z0-9._-]+)*$`)
 	hostRe           = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]_]+$`)
+	originRe         = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://[A-Za-z0-9.\-:\[\]_]+$`)
 )
 
 var operations = setOf(
@@ -972,7 +987,7 @@ func enumValue(v string, allowed map[string]struct{}) string {
 }
 
 func tokenAfterSanitize(v string, re *regexp.Regexp) string {
-	if v == "" {
+	if v == "" || len(v) > MaxInputBytes {
 		return ""
 	}
 	s := sanitizeString(v, MaxFieldBytes)
@@ -1007,6 +1022,8 @@ type streamSink struct {
 	dir      string
 	name     string
 	rotation Rotation
+	euid     func() int
+	lockWait time.Duration
 }
 
 func (s *streamSink) append(l *Logger, level Level, event Event, f Fields) error {
@@ -1033,426 +1050,7 @@ func (s *streamSink) append(l *Logger, level Level, event Event, f Fields) error
 		return nil
 	}
 
-	return s.withFlock(func() error {
-		now := l.now()
-		if err := s.cleanupRetention(now); err != nil {
-			return err
-		}
-		current := filepath.Join(s.dir, s.name)
-		info, exists, err := inspectLogFile(current)
-		if err != nil {
-			return err
-		}
-		var seq uint64 = 1
-		if exists {
-			seq, err = nextSeq(current)
-			if err != nil {
-				return err
-			}
-		}
-		line, err := l.buildRecord(level, event, f, seq, now)
-		if err != nil {
-			return err
-		}
-		lineLen := int64(len(line) + 1)
-		if lineLen > s.rotation.MaxBytes {
-			return errors.New("logging: record exceeds rotation limit")
-		}
-		if exists && info.Size() > 0 && info.Size()+lineLen > s.rotation.MaxBytes {
-			if err := s.rotate(); err != nil {
-				return err
-			}
-			seq = 1
-			line, err = l.buildRecord(level, event, f, seq, now)
-			if err != nil {
-				return err
-			}
-			lineLen = int64(len(line) + 1)
-			if lineLen > s.rotation.MaxBytes {
-				return errors.New("logging: record exceeds rotation limit")
-			}
-		}
-		payload := make([]byte, 0, len(line)+1)
-		payload = append(payload, line...)
-		payload = append(payload, '\n')
-		return s.writeLine(current, payload)
-	})
-}
-
-func (s *streamSink) lockPath() string {
-	return filepath.Join(s.dir, s.name+".lock")
-}
-
-func (s *streamSink) withFlock(fn func() error) error {
-	path := s.lockPath()
-	f, created, err := openPrivateFile(path, true)
-	if err != nil {
-		return err
-	}
-	if created {
-		if err := f.Chmod(fileMode); err != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return errors.New("logging: chmod lock file failed")
-		}
-	}
-	if err := verifyOpenFile(f, created); err != nil {
-		_ = f.Close()
-		return err
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if err == nil {
-			break
-		}
-		if err == syscall.EINTR {
-			continue
-		}
-		_ = f.Close()
-		return errors.New("logging: lock failed")
-	}
-	defer func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}()
-	return fn()
-}
-
-func (s *streamSink) writeLine(path string, payload []byte) error {
-	f, created, err := openPrivateFile(path, false)
-	if err != nil {
-		return err
-	}
-	if created {
-		if err := f.Chmod(fileMode); err != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-			return errors.New("logging: chmod log file failed")
-		}
-	}
-	if err := verifyOpenFile(f, created); err != nil {
-		_ = f.Close()
-		return err
-	}
-	n, err := f.Write(payload)
-	closeErr := f.Close()
-	if err != nil || n != len(payload) {
-		return errors.New("logging: write failure")
-	}
-	if closeErr != nil {
-		return errors.New("logging: close failure")
-	}
-	if created {
-		_ = syncDir(s.dir)
-	}
-	return nil
-}
-
-// openPrivateFile creates (when createExclusive) or opens a private file
-// without following symlinks. For log files, createExclusive is false and a
-// missing file is created exclusively before falling back to append.
-func openPrivateFile(path string, createExclusive bool) (*os.File, bool, error) {
-	if createExclusive {
-		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, fileMode)
-		if err == nil {
-			return f, true, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, false, errors.New("logging: create private file failed")
-		}
-		f, err = os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if err != nil {
-			return nil, false, errors.New("logging: open private file failed")
-		}
-		return f, false, nil
-	}
-
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, fileMode)
-	if err == nil {
-		return f, true, nil
-	}
-	if !errors.Is(err, os.ErrExist) {
-		return nil, false, errors.New("logging: create log file failed")
-	}
-	f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, false, errors.New("logging: open log file failed")
-	}
-	return f, false, nil
-}
-
-func verifyOpenFile(f *os.File, created bool) error {
-	info, err := f.Stat()
-	if err != nil {
-		return errors.New("logging: stat private file failed")
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("logging: private path is not a regular file")
-	}
-	if info.Mode().Perm() != fileMode {
-		return errors.New("logging: insecure file permissions")
-	}
-	if err := checkOwner(info); err != nil {
-		return err
-	}
-	if err := checkSingleLink(info); err != nil {
-		return err
-	}
-	return nil
-}
-
-func checkOwner(info os.FileInfo) error {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return errors.New("logging: unsupported file info")
-	}
-	if int(st.Uid) != os.Geteuid() {
-		return errors.New("logging: path is not owned by current user")
-	}
-	return nil
-}
-
-func checkSingleLink(info os.FileInfo) error {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return errors.New("logging: unsupported file info")
-	}
-	if st.Nlink != 1 {
-		return errors.New("logging: path has multiple links")
-	}
-	return nil
-}
-
-func ensurePrivateDir(dir string) error {
-	info, err := os.Lstat(dir)
-	switch {
-	case err == nil:
-		return checkPrivateDirInfo(info)
-	case errors.Is(err, os.ErrNotExist):
-		if mkErr := os.MkdirAll(dir, dirMode); mkErr != nil {
-			return errors.New("logging: create log directory failed")
-		}
-		if chErr := os.Chmod(dir, dirMode); chErr != nil {
-			return errors.New("logging: chmod log directory failed")
-		}
-		info, err = os.Lstat(dir)
-		if err != nil {
-			return errors.New("logging: stat log directory failed")
-		}
-		return checkPrivateDirInfo(info)
-	default:
-		return errors.New("logging: stat log directory failed")
-	}
-}
-
-func checkPrivateDirInfo(info os.FileInfo) error {
-	if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("logging: log directory is a symlink")
-	}
-	if !info.IsDir() {
-		return errors.New("logging: log path is not a directory")
-	}
-	if info.Mode().Perm() != dirMode {
-		return errors.New("logging: insecure log directory permissions")
-	}
-	return checkOwner(info)
-}
-
-func inspectLogFile(path string) (os.FileInfo, bool, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, errors.New("logging: stat log file failed")
-	}
-	if err := checkLogFileInfo(info); err != nil {
-		return nil, false, err
-	}
-	return info, true, nil
-}
-
-func checkLogFileInfo(info os.FileInfo) error {
-	if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("logging: log file is a symlink")
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("logging: log path is not a regular file")
-	}
-	if info.Mode().Perm() != fileMode {
-		return errors.New("logging: insecure log file permissions")
-	}
-	if err := checkOwner(info); err != nil {
-		return err
-	}
-	if err := checkSingleLink(info); err != nil {
-		return err
-	}
-	return nil
-}
-
-func nextSeq(path string) (uint64, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return 0, errors.New("logging: open log tail failed")
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return 0, errors.New("logging: stat log tail failed")
-	}
-	if err := checkLogFileInfo(info); err != nil {
-		return 0, err
-	}
-	size := info.Size()
-	if size == 0 {
-		return 1, nil
-	}
-	tail := int64(MaxRecordBytes + 2)
-	if size < tail {
-		tail = size
-	}
-	buf := make([]byte, tail)
-	n, err := f.ReadAt(buf, size-tail)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return 0, errors.New("logging: read log tail failed")
-	}
-	buf = buf[:n]
-	buf = bytes.TrimRight(buf, "\n")
-	idx := bytes.LastIndexByte(buf, '\n')
-	if idx >= 0 {
-		buf = buf[idx+1:]
-	}
-	if len(buf) == 0 {
-		return 0, errors.New("logging: invalid trailing log record")
-	}
-	var last struct {
-		Seq uint64 `json:"seq"`
-	}
-	if err := json.Unmarshal(buf, &last); err != nil || last.Seq == 0 {
-		return 0, errors.New("logging: invalid trailing log record")
-	}
-	if last.Seq == ^uint64(0) {
-		return 0, errors.New("logging: sequence overflow")
-	}
-	return last.Seq + 1, nil
-}
-
-func (s *streamSink) cleanupRetention(now time.Time) error {
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return errors.New("logging: read log directory failed")
-	}
-	prefix := s.name + "."
-	for _, ent := range entries {
-		name := ent.Name()
-		if !strings.HasPrefix(name, prefix) {
-			continue
-		}
-		suffix := strings.TrimPrefix(name, prefix)
-		if suffix == "lock" || suffix == "" {
-			continue
-		}
-		idx, parseErr := parsePositiveInt(suffix)
-		if parseErr != nil {
-			continue
-		}
-		path := filepath.Join(s.dir, name)
-		info, err := os.Lstat(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return errors.New("logging: stat rotated log failed")
-		}
-		if err := checkLogFileInfo(info); err != nil {
-			return err
-		}
-		expired := s.rotation.MaxAge > 0 && now.Sub(info.ModTime()) > s.rotation.MaxAge
-		excess := idx >= s.rotation.MaxFiles
-		if expired || excess {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return errors.New("logging: remove old rotated log failed")
-			}
-		}
-	}
-	return nil
-}
-
-func parsePositiveInt(s string) (int, error) {
-	if s == "" {
-		return 0, errors.New("empty")
-	}
-	n := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0, errors.New("not numeric")
-		}
-		if n > (math.MaxInt-9)/10 {
-			return 0, errors.New("overflow")
-		}
-		n = n*10 + int(c-'0')
-	}
-	if n <= 0 {
-		return 0, errors.New("not positive")
-	}
-	return n, nil
-}
-
-func (s *streamSink) rotate() error {
-	current := filepath.Join(s.dir, s.name)
-	if s.rotation.MaxFiles <= 1 {
-		if err := os.Remove(current); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errors.New("logging: rotate log failed")
-		}
-		_ = syncDir(s.dir)
-		return nil
-	}
-	// Validate all targets before making changes so an insecure/symlinked
-	// rotation target fails closed without modifying the current file.
-	for i := 1; i < s.rotation.MaxFiles; i++ {
-		target := fmt.Sprintf("%s.%d", current, i)
-		if _, _, err := inspectLogFile(target); err != nil {
-			return err
-		}
-	}
-	oldest := fmt.Sprintf("%s.%d", current, s.rotation.MaxFiles-1)
-	if err := os.Remove(oldest); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errors.New("logging: remove oldest rotation failed")
-	}
-	for i := s.rotation.MaxFiles - 2; i >= 1; i-- {
-		src := fmt.Sprintf("%s.%d", current, i)
-		dst := fmt.Sprintf("%s.%d", current, i+1)
-		if _, err := os.Lstat(src); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return errors.New("logging: inspect rotation source failed")
-		}
-		if err := os.Rename(src, dst); err != nil {
-			return errors.New("logging: rename rotation failed")
-		}
-	}
-	if _, exists, err := inspectLogFile(current); err != nil {
-		return err
-	} else if exists {
-		if err := os.Rename(current, current+".1"); err != nil {
-			return errors.New("logging: rotate current log failed")
-		}
-	}
-	_ = syncDir(s.dir)
-	return nil
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	_ = d.Close()
-	return err
+	return s.appendFile(l, level, event, f)
 }
 
 // Diagnostic is the shared canonical diagnostic shape. JSON output contains
@@ -1476,7 +1074,7 @@ func SanitizeDiagnostic(d Diagnostic) (Diagnostic, error) {
 	if d.Severity != "warning" && d.Severity != "error" {
 		return Diagnostic{}, errors.New("logging: invalid diagnostic severity")
 	}
-	if !diagnosticCodeRe.MatchString(d.Code) {
+	if len(d.Code) > MaxInputBytes || !diagnosticCodeRe.MatchString(d.Code) {
 		return Diagnostic{}, errors.New("logging: invalid diagnostic code")
 	}
 	switch d.Stage {
@@ -1550,7 +1148,7 @@ func sanitizeDetails(details map[string]any) (map[string]any, error) {
 	ds := &detailSanitizer{}
 	out := make(map[string]any, len(details))
 	for k, v := range details {
-		if !detailKeyRe.MatchString(k) {
+		if len(k) > MaxInputBytes || !detailKeyRe.MatchString(k) {
 			return nil, errors.New("logging: invalid diagnostic detail key")
 		}
 		ds.bytes += len(k)
@@ -1637,7 +1235,7 @@ func (ds *detailSanitizer) value(v any, depth int) (any, error) {
 		}
 		m := make(map[string]any, len(t))
 		for k, item := range t {
-			if !detailKeyRe.MatchString(k) {
+			if len(k) > MaxInputBytes || !detailKeyRe.MatchString(k) {
 				return nil, errors.New("logging: invalid diagnostic detail key")
 			}
 			ds.bytes += len(k)
@@ -1732,12 +1330,16 @@ func sanitizeString(s string, max int) string {
 	if max <= 0 {
 		max = MaxFieldBytes
 	}
+	if len(s) > MaxInputBytes {
+		s = s[:MaxInputBytes]
+	}
 	if !utf8.ValidString(s) {
 		s = strings.ToValidUTF8(s, MarkerInvalid)
 	}
 	s = ansiCSIRe.ReplaceAllString(s, "")
 	s = ansiOSCRe.ReplaceAllString(s, "")
 	s = ansi2Re.ReplaceAllString(s, "")
+	s = stripInlineControls(s)
 
 	s = pemBlockRe.ReplaceAllString(s, MarkerPrivateKey)
 	s = pemOpenRe.ReplaceAllString(s, MarkerPrivateKey)
@@ -1796,7 +1398,13 @@ func sanitizeOrigin(s string) string {
 	if s == "" {
 		return ""
 	}
+	if len(s) > MaxInputBytes {
+		return MarkerURL
+	}
 	s = strings.TrimSpace(s)
+	if len(s) > MaxInputBytes {
+		return MarkerURL
+	}
 	if s == MarkerURL || s == "<custom-source>" {
 		return MarkerURL
 	}
@@ -1808,14 +1416,24 @@ func sanitizeOrigin(s string) string {
 		// Require an exact URL origin input; anything else fails closed.
 		return MarkerURL
 	}
-	return sanitizeURLInText(m)
+	out := sanitizeURLInText(m)
+	if len(out) > MaxFieldBytes || !originRe.MatchString(out) {
+		return MarkerURL
+	}
+	return out
 }
 
 func sanitizePathField(s string) string {
 	if s == "" {
 		return ""
 	}
+	if len(s) > MaxInputBytes {
+		return MarkerPath
+	}
 	s = strings.TrimSpace(s)
+	if len(s) > MaxFieldBytes {
+		return MarkerPath
+	}
 	if symbolicPathRe.MatchString(s) {
 		return s
 	}
@@ -1825,6 +1443,24 @@ func sanitizePathField(s string) string {
 	default:
 		return MarkerPath
 	}
+}
+
+func stripInlineControls(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+		case r >= 0x80 && r <= 0x9f:
+		case r == 0x2028 || r == 0x2029:
+		case unicode.Is(unicode.Cf, r):
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func stripControls(s string) string {
@@ -1840,10 +1476,8 @@ func stripControls(s string) string {
 			// drop C1 controls
 		case r == 0x2028 || r == 0x2029:
 			// drop Unicode line/paragraph separators
-		case r >= 0x202a && r <= 0x202e:
-			// drop bidi embedding/override controls
-		case r >= 0x2066 && r <= 0x2069:
-			// drop bidi isolate controls
+		case unicode.Is(unicode.Cf, r):
+			// drop bidi/format controls in general category Cf
 		default:
 			b.WriteRune(r)
 		}
