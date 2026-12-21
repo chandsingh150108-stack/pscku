@@ -148,10 +148,11 @@ func (LimitedExecRunner) Run(ctx context.Context, name string, args ...string) (
 	runErr := cmd.Run()
 	timer.Stop()
 
-	// Best-effort cleanup of any process-group member left behind.
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	// cmd.Run has waited for and reaped the child. Do not signal the process
+	// group here: once the child is reaped, its PID/PGID may be reused by an
+	// unrelated process. Cancellation, timeout, and overflow cleanup is
+	// performed by cmd.Cancel (via the process group) while the child is still
+	// being waited on.
 
 	stdoutBytes, stdoutExceeded := stdout.snapshot()
 	stderrBytes, stderrExceeded := stderr.snapshot()
