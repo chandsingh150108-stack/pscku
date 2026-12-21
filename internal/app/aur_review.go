@@ -293,9 +293,18 @@ func (a *App) cmdAURReview(ctx context.Context, inv *invocation, operands []stri
 	if err != nil {
 		return failWarn(mapError(err))
 	}
-	stored, err := store.Save(ctx, approval)
+	stored, saveResult, err := store.SaveWithStatus(ctx, approval)
 	if err != nil {
 		return failWarn(mapError(err))
+	}
+	if saveResult.Created && stored != nil {
+		inv.logSession().approvalChanged(
+			"approve",
+			"aur_review",
+			aurreview.ApprovalKey(stored.Pkgbase, stored.Commit),
+			stored.Pkgbase,
+			stored.Commit,
+		)
 	}
 	data := AURReviewData{Approval: stored}
 	return outcome{
