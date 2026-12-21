@@ -53,6 +53,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"pscku/internal/cacheentry"
 	"pscku/internal/externalsource"
 )
 
@@ -3147,6 +3148,9 @@ func runCacheMaintenance(ctx context.Context, root *fsDir, refs *cacheRefs, cfg 
 			return nil, nil, err
 		}
 	}
+	if err := cr.checkOptionalAURRPCEDir(); err != nil {
+		return nil, nil, err
+	}
 
 	// 1. tmp/ leftovers: remove owned temp files/dirs; quarantine symlinks and
 	// unexpected types without following them.
@@ -3240,6 +3244,68 @@ func (cr *cacheRun) checkOptionalDir(name string) error {
 		return errEnvironmentPermission(fmt.Sprintf("cache directory %q has group/world write permissions (%04o)", name, m.perm), nil)
 	}
 	return nil
+}
+
+func checkPrivateAURRPCEDirMeta(rel string, m fileMeta) error {
+	if m.symlink() {
+		return errEnvironmentPermission(fmt.Sprintf("directory %q is a symlink", rel), nil)
+	}
+	if !m.dir() {
+		return errEnvironmentPermission(fmt.Sprintf("path %q is not a directory", rel), nil)
+	}
+	if m.uid != uint32(os.Geteuid()) {
+		return errEnvironmentPermission(fmt.Sprintf("directory %q is owned by uid %d, want %d", rel, m.uid, os.Geteuid()), nil)
+	}
+	if m.perm != 0o700 || m.mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errEnvironmentPermission(fmt.Sprintf("directory %q has mode %04o, want exactly 0700", rel, m.perm), nil)
+	}
+	return nil
+}
+
+// checkOptionalAURRPCEDir validates an existing entries/aur-rpc directory as a
+// real private 0700 euid-owned directory with no symlink or special bits
+// before any cache mutation occurs. A missing directory is allowed; it is
+// never created by repair.
+func (cr *cacheRun) checkOptionalAURRPCEDir() error {
+	meta, err := lstatEntry(cr.root, "entries")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errIO("inspect entries directory", err)
+	}
+	if meta.symlink() || !meta.dir() {
+		return errEnvironmentPermission("entries path is not a private directory", nil)
+	}
+	entriesDir, err := cr.root.openChildDir("entries", false)
+	if err != nil {
+		return err
+	}
+	defer entriesDir.close()
+	m, err := lstatEntry(entriesDir, "aur-rpc")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errIO("inspect entries/aur-rpc directory", err)
+	}
+	if err := checkPrivateAURRPCEDirMeta("entries/aur-rpc", m); err != nil {
+		return err
+	}
+	sub, err := entriesDir.openChildDir("aur-rpc", false)
+	if err != nil {
+		return err
+	}
+	defer sub.close()
+	info, err := sub.file.Stat()
+	if err != nil {
+		return errIO("stat entries/aur-rpc directory", err)
+	}
+	om, err := makeMeta(info)
+	if err != nil {
+		return errEnvironmentPermission("inspect entries/aur-rpc directory", err)
+	}
+	return checkPrivateAURRPCEDirMeta("entries/aur-rpc", om)
 }
 
 func checkCacheKnownEntryMode(rel string, m fileMeta) error {
@@ -3792,6 +3858,35 @@ func (cr *cacheRun) walkEntries(dir *fsDir, relPrefix string, depth int, blobs m
 		if protectedBasename(name) {
 			continue
 		}
+		if relPrefix == "entries" && name == cacheentry.KindAURRPC {
+			if err := checkPrivateAURRPCEDirMeta(rel, m); err != nil {
+				return err
+			}
+			sub, err := dir.openChildDir(name, false)
+			if err != nil {
+				return err
+			}
+			info, serr := sub.file.Stat()
+			if serr != nil {
+				sub.close()
+				return errIO("stat entries/aur-rpc directory", serr)
+			}
+			om, merr := makeMeta(info)
+			if merr != nil {
+				sub.close()
+				return errEnvironmentPermission("inspect entries/aur-rpc directory", merr)
+			}
+			if cerr := checkPrivateAURRPCEDirMeta(rel, om); cerr != nil {
+				sub.close()
+				return cerr
+			}
+			err = cr.walkAURRPCEntries(sub, rel, blobs, corruptDigests, referenced)
+			sub.close()
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if m.symlink() {
 			if err := cr.quarantineCacheItem(dir, name, rel, "symlink", "symlink in entry metadata store", 0, ""); err != nil {
 				return err
@@ -3870,6 +3965,146 @@ func (cr *cacheRun) walkEntries(dir *fsDir, relPrefix string, depth int, blobs m
 		referenced[ent.Digest] = true
 	}
 	return nil
+}
+
+func (cr *cacheRun) walkAURRPCEntries(dir *fsDir, relPrefix string, blobs map[string]blobInfo, corruptDigests map[string]bool, referenced map[string]bool) error {
+	names, err := dir.listNamesSorted()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := cr.lim.add(cr.ctx); err != nil {
+			return err
+		}
+		rel := relPrefix + "/" + name
+		m, err := lstatEntry(dir, name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return errIO("inspect aur-rpc entry "+rel, err)
+		}
+		if err := checkCacheKnownEntryMode(rel, m); err != nil {
+			return err
+		}
+		if protectedBasename(name) {
+			continue
+		}
+		if m.symlink() {
+			if err := cr.quarantineCacheItem(dir, name, rel, "symlink", "symlink in aur-rpc entry store", 0, ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if m.dir() {
+			if err := cr.quarantineCacheItem(dir, name, rel, "unexpected_type", "unexpected directory in aur-rpc entry store", 0, ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if !m.regular() {
+			if err := cr.quarantineCacheItem(dir, name, rel, "unexpected_type", "non-regular entry in aur-rpc entry store", m.size, ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if !strings.HasSuffix(name, ".json") {
+			sha := hashFileStream(cr.ctx, dir, name, m.size)
+			if err := cr.quarantineCacheItem(dir, name, rel, "invalid_name", "aur-rpc entry metadata filename must end in .json", m.size, sha); err != nil {
+				return err
+			}
+			continue
+		}
+		key := strings.TrimSuffix(name, ".json")
+		if !validLowerHex(key, 64) {
+			sha := hashFileStream(cr.ctx, dir, name, m.size)
+			if err := cr.quarantineCacheItem(dir, name, rel, "invalid_name", "aur-rpc entry metadata filename must be 64 lowercase hex characters", m.size, sha); err != nil {
+				return err
+			}
+			continue
+		}
+		expected, perr := cacheentry.EntryRelPath(cacheentry.KindAURRPC, key)
+		if perr != nil || expected != rel {
+			sha := hashFileStream(cr.ctx, dir, name, m.size)
+			if err := cr.quarantineCacheItem(dir, name, rel, "invalid_name", "aur-rpc entry metadata path binding is invalid", m.size, sha); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := checkFileMeta(filepath.Join(dir.path, name), m); err != nil {
+			return err
+		}
+		data, fm, rerr := readRegularBounded(dir, name, cr.oc.MaxRecordBytes)
+		if errors.Is(rerr, errOversized) {
+			if err := cr.quarantineCacheItem(dir, name, rel, "oversized", sanitizeDetail(rerr.Error()), fm.size, ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if rerr != nil {
+			return rerr
+		}
+		ent, perr := cacheentry.ParseNewEntry(data, cacheentry.KindAURRPC, key)
+		if perr != nil {
+			sum := sha256.Sum256(data)
+			reason := cacheEntryQuarantineReason(perr)
+			if err := cr.quarantineCacheItem(dir, name, rel, reason, sanitizeDetail(perr.Error()), int64(len(data)), hex.EncodeToString(sum[:])); err != nil {
+				return err
+			}
+			continue
+		}
+		if corruptDigests[ent.Digest] {
+			if err := cr.quarantineCacheItem(dir, name, rel, "referenced_blob_corrupt", "entry references a corrupt blob that was quarantined", int64(len(data)), ""); err != nil {
+				return err
+			}
+			continue
+		}
+		blob, ok := blobs[ent.Digest]
+		if !ok {
+			if err := cr.quarantineCacheItem(dir, name, rel, "missing_blob", "entry references a missing blob", int64(len(data)), ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if ent.Size != blob.Size {
+			if err := cr.quarantineCacheItem(dir, name, rel, "size_mismatch", fmt.Sprintf("entry size %d does not match blob size %d", ent.Size, blob.Size), int64(len(data)), ""); err != nil {
+				return err
+			}
+			continue
+		}
+		referenced[ent.Digest] = true
+	}
+	return nil
+}
+
+func cacheEntryQuarantineReason(err error) string {
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "exceeds 16384"), strings.Contains(s, "entry record exceeds"), strings.Contains(s, "per-entry byte cap"):
+		return "oversized"
+	case strings.Contains(s, "unknown field"):
+		return "unknown_field"
+	case strings.Contains(s, "duplicate field"), strings.Contains(s, "duplicate_key"):
+		return "duplicate_key"
+	case strings.Contains(s, "must not be null"):
+		return "null_not_allowed"
+	case strings.Contains(s, "trailing data"):
+		return "trailing_data"
+	case strings.Contains(s, "byte-order mark"), strings.Contains(s, "BOM"):
+		return "bom_not_allowed"
+	case strings.Contains(s, "not valid UTF-8"):
+		return "invalid_utf8"
+	case strings.Contains(s, "empty entry record"):
+		return "empty_record"
+	case strings.Contains(s, "unsupported entry schema"):
+		return "schema_mismatch"
+	case strings.Contains(s, "malformed"), strings.Contains(s, "must be a JSON object"), strings.Contains(s, "wrong type"), strings.Contains(s, "must be a string"), strings.Contains(s, "must be an integer"), strings.Contains(s, "must be a 64-bit integer"), strings.Contains(s, "object key"):
+		return "invalid_json"
+	case strings.Contains(s, "created_at"), strings.Contains(s, "fetched_at"), strings.Contains(s, "last_used_at"), strings.Contains(s, "UTC"), strings.Contains(s, "calendar"), strings.Contains(s, "fractional"):
+		return "invalid_timestamp"
+	default:
+		return "invalid_field"
+	}
 }
 
 func (cr *cacheRun) computeUsage() (*CacheUsage, error) {
