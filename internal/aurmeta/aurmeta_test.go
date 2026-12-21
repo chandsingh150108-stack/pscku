@@ -1215,3 +1215,213 @@ func TestConvenienceWrappers(t *testing.T) {
 		t.Fatalf("ResolvePkgbase wrapper = %q, %v; want foo-base", pkgbase, err)
 	}
 }
+
+func TestMapClientErrorTransportAndRawTextSanitized(t *testing.T) {
+	const (
+		sentinel = "SECRET-CAUSE-https://aur.example.invalid/rpc/v5/search/secretquerytoken?arg%5B%5D=secrettargettoken"
+		secret   = "secretquerytoken"
+		target   = "secrettargettoken"
+		header   = "SECRET-HEADER"
+	)
+	cause := errors.New(sentinel + " " + header)
+
+	assertNoLeak := func(t *testing.T, ae *Error) {
+		t.Helper()
+		raw, err := json.Marshal(struct {
+			Message string         `json:"message"`
+			Details map[string]any `json:"details"`
+		}{Message: ae.Message, Details: ae.Details})
+		if err != nil {
+			t.Fatalf("marshal mapped error: %v", err)
+		}
+		text := string(raw)
+		for _, leak := range []string{"SECRET", sentinel, secret, target, header, "aur.example.invalid", "arg%5B%5D"} {
+			if strings.Contains(text, leak) {
+				t.Fatalf("mapped error leaked %q: %s", leak, text)
+			}
+		}
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		code string
+		exit int
+	}{
+		{
+			name: "transport error",
+			err:  &aur.TransportError{Op: "search", Phase: "connect", Err: cause},
+			code: "upstream.failed", exit: 1,
+		},
+		{
+			name: "wrapped transport error",
+			err:  fmt.Errorf("outer: %w", &aur.TransportError{Op: "info", Phase: "timeout", Timeout: true, Err: cause}),
+			code: "upstream.failed", exit: 1,
+		},
+		{
+			name: "generic error with raw url and query",
+			err:  errors.New("request failed for https://aur.example.invalid/rpc/v5/search/" + secret + "?arg%5B%5D=" + target + " " + header),
+			code: "upstream.failed", exit: 1,
+		},
+		{
+			name: "unknown api message with body sentinel",
+			err:  &aur.APIError{StatusCode: 404, Message: "missing " + target + " at https://aur.example.invalid/" + secret},
+			code: "upstream.failed", exit: 1,
+		},
+		{
+			name: "malformed response sentinel",
+			err:  &aur.MalformedResponseError{Err: errors.New("bad json " + sentinel)},
+			code: "upstream.failed", exit: 1,
+		},
+		{
+			name: "oversized response sentinel cause",
+			err:  fmt.Errorf("SECRET %s: %w", secret, aur.ErrResponseTooLarge),
+			code: "upstream.failed", exit: 1,
+		},
+		{
+			name: "result limit preserved",
+			err:  &aur.ResultLimitError{Limit: MaxSearchResults, Count: MaxSearchResults + 1},
+			code: "usage.invalid_argument", exit: 2,
+		},
+		{
+			name: "known api mapping preserved",
+			err:  &aur.APIError{StatusCode: 200, Type: "error", Message: "Too many package results."},
+			code: "usage.invalid_argument", exit: 2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ae := mapClientError(tc.err, "search")
+			requireCodedError(t, ae, tc.code, tc.exit)
+			assertNoLeak(t, ae)
+			if ae.Unwrap() == nil {
+				t.Error("cause was not preserved")
+			}
+		})
+	}
+
+	t.Run("unknown api mapping keeps status code", func(t *testing.T) {
+		ae := mapClientError(&aur.APIError{StatusCode: 404, Message: "missing " + target}, "search")
+		requireCodedError(t, ae, "upstream.failed", 1)
+		if ae.Details["status_code"] != 404 {
+			t.Errorf("status_code = %v, want 404", ae.Details["status_code"])
+		}
+		if _, ok := ae.Details["upstream_message"]; ok {
+			t.Errorf("raw upstream_message detail must not be emitted")
+		}
+		if ae.Details["operation"] != "search" {
+			t.Errorf("operation = %v, want search", ae.Details["operation"])
+		}
+	})
+
+	t.Run("malformed mapping preserves operation", func(t *testing.T) {
+		ae := mapClientError(&aur.MalformedResponseError{Err: errors.New("malformed " + secret)}, "info")
+		requireCodedError(t, ae, "upstream.failed", 1)
+		if ae.Details["operation"] != "info" {
+			t.Errorf("operation = %v, want info", ae.Details["operation"])
+		}
+		if ae.Details["reason"] == nil {
+			t.Errorf("malformed mapping missing bounded reason detail")
+		}
+	})
+
+	t.Run("service integration does not leak", func(t *testing.T) {
+		f := &fakeClient{
+			searchFn: func(ctx context.Context, query string) ([]aur.Package, error) {
+				return nil, &aur.TransportError{Op: "search", Phase: "body_read", Err: cause}
+			},
+		}
+		_, err := newFakeService(f).Search(context.Background(), []string{"foo"})
+		ae := requireCodedError(t, err, "upstream.failed", 1)
+		assertNoLeak(t, ae)
+		if !errors.Is(ae, cause) {
+			t.Errorf("mapped error lost transport cause chain")
+		}
+	})
+}
+
+func TestMapClientErrorCancellation(t *testing.T) {
+	const secret = "SECRET-CANCEL-CAUSE"
+	canceled := []struct {
+		name string
+		err  error
+	}{
+		{name: "context canceled", err: context.Canceled},
+		{name: "context deadline", err: context.DeadlineExceeded},
+		{name: "wrapped canceled", err: fmt.Errorf("outer %s: %w", secret, context.Canceled)},
+		{name: "wrapped deadline", err: fmt.Errorf("outer %s: %w", secret, context.DeadlineExceeded)},
+		{name: "joined canceled", err: errors.Join(context.Canceled, errors.New(secret))},
+	}
+	for _, tc := range canceled {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeClient{
+				searchFn: func(ctx context.Context, query string) ([]aur.Package, error) {
+					return nil, tc.err
+				},
+			}
+			_, err := newFakeService(f).Search(context.Background(), []string{"foo"})
+			ae := requireCodedError(t, err, "cancelled", 5)
+			raw, marshalErr := json.Marshal(struct {
+				Message string         `json:"message"`
+				Details map[string]any `json:"details"`
+			}{Message: ae.Message, Details: ae.Details})
+			if marshalErr != nil {
+				t.Fatalf("marshal mapped error: %v", marshalErr)
+			}
+			if strings.Contains(string(raw), secret) {
+				t.Fatalf("cancelled mapping leaked raw cause text: %s", raw)
+			}
+			if ae.Details["operation"] != "search" {
+				t.Errorf("operation = %v, want search", ae.Details["operation"])
+			}
+			if !errors.Is(ae, context.Canceled) && !errors.Is(ae, context.DeadlineExceeded) {
+				t.Errorf("cancelled mapping lost context cause chain: %v", err)
+			}
+		})
+	}
+
+	t.Run("info cancellation operation", func(t *testing.T) {
+		f := &fakeClient{
+			infoFn: func(ctx context.Context, requested ...string) ([]aur.Package, error) {
+				return nil, context.Canceled
+			},
+		}
+		_, err := newFakeService(f).Info(context.Background(), []string{"foo"})
+		ae := requireCodedError(t, err, "cancelled", 5)
+		if ae.Details["operation"] != "info" {
+			t.Errorf("operation = %v, want info", ae.Details["operation"])
+		}
+	})
+
+	t.Run("client internal timeout with nil ctx error is transport not cancelled", func(t *testing.T) {
+		f := &fakeClient{
+			searchFn: func(ctx context.Context, query string) ([]aur.Package, error) {
+				return nil, &aur.TransportError{
+					Op:      "search",
+					Phase:   "timeout",
+					Timeout: true,
+					Err:     context.DeadlineExceeded,
+				}
+			},
+		}
+		_, err := newFakeService(f).Search(context.Background(), []string{"foo"})
+		ae := requireCodedError(t, err, "upstream.failed", 1)
+		if ae.Details["operation"] != "search" {
+			t.Errorf("operation = %v, want search", ae.Details["operation"])
+		}
+	})
+
+	t.Run("api error takes precedence over embedded text", func(t *testing.T) {
+		f := &fakeClient{
+			searchFn: func(ctx context.Context, query string) ([]aur.Package, error) {
+				return nil, &aur.APIError{StatusCode: 503, Type: "error", Message: "upstream unavailable"}
+			},
+		}
+		_, err := newFakeService(f).Search(context.Background(), []string{"foo"})
+		ae := requireCodedError(t, err, "upstream.failed", 1)
+		if ae.Details["status_code"] != 503 {
+			t.Errorf("status_code = %v, want 503", ae.Details["status_code"])
+		}
+	})
+}

@@ -470,10 +470,27 @@ func (c *Client) doOnce(ctx context.Context, endpoint, expectedType string) (*rp
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
+		if transportErr := newTransportError(expectedType, err); transportErr != nil {
+			return nil, false, transportErr
+		}
 		return nil, false, fmt.Errorf("aur: request failed: %w", err)
 	}
 	body, readErr := readResponseBody(resp.Body)
 	_ = resp.Body.Close()
+
+	statusOK := resp.StatusCode >= 200 && resp.StatusCode <= 299
+	if !statusOK {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		// A non-2xx HTTP status always takes precedence over any body-read
+		// failure and is never classified as a transport-only error.
+		if readErr != nil {
+			return nil, isRetryableStatus(resp.StatusCode), apiErrorFromResponse(resp.StatusCode, nil)
+		}
+		apiErr := apiErrorFromResponse(resp.StatusCode, body)
+		return nil, isRetryableStatus(resp.StatusCode), apiErr
+	}
 	if readErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
@@ -481,12 +498,15 @@ func (c *Client) doOnce(ctx context.Context, endpoint, expectedType string) (*rp
 		if errors.Is(readErr, ErrResponseTooLarge) {
 			return nil, false, readErr
 		}
-		return nil, false, fmt.Errorf("aur: read response: %w", readErr)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		apiErr := apiErrorFromResponse(resp.StatusCode, body)
-		return nil, isRetryableStatus(resp.StatusCode), apiErr
+		if isTLSError(readErr) {
+			return nil, false, fmt.Errorf("aur: read response: %w", readErr)
+		}
+		return nil, false, &TransportError{
+			Op:      expectedType,
+			Phase:   "body_read",
+			Timeout: isTimeoutError(readErr),
+			Err:     readErr,
+		}
 	}
 
 	env, err := decodeEnvelope(body)

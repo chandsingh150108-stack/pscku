@@ -1229,6 +1229,30 @@ func mapClientError(err error, operation string) *Error {
 	if errors.As(err, &coded) {
 		return coded
 	}
+	var transportErr *aur.TransportError
+	if errors.As(err, &transportErr) && transportErr != nil {
+		// TransportError.Error() is already sanitized; never include the
+		// underlying cause text, URL, query, or targets in mapped output.
+		return newError(
+			"upstream.failed",
+			1,
+			"AUR upstream "+operation+" failed",
+			map[string]any{"operation": operation},
+			err,
+		)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return newError(
+			"cancelled",
+			5,
+			"AUR "+operation+" was cancelled",
+			map[string]any{
+				"operation": operation,
+				"reason":    "context_cancelled",
+			},
+			err,
+		)
+	}
 	var verr *aur.ValidationError
 	if errors.As(err, &verr) {
 		details := map[string]any{
@@ -1300,14 +1324,7 @@ func mapClientError(err error, operation string) *Error {
 			if apiErr.StatusCode > 0 {
 				details["status_code"] = apiErr.StatusCode
 			}
-			if msg != "" {
-				details["upstream_message"] = truncateText(msg, 256)
-			}
-			message := "AUR upstream request failed"
-			if msg != "" {
-				message += ": " + truncateText(msg, 256)
-			}
-			return newError("upstream.failed", 1, message, details, err)
+			return newError("upstream.failed", 1, "AUR upstream request failed", details, err)
 		}
 	}
 	var malformed *aur.MalformedResponseError
@@ -1318,7 +1335,7 @@ func mapClientError(err error, operation string) *Error {
 			"AUR upstream response was malformed",
 			map[string]any{
 				"operation": operation,
-				"reason":    truncateText(err.Error(), 256),
+				"reason":    "malformed_response",
 			},
 			err,
 		)
@@ -1332,10 +1349,13 @@ func mapClientError(err error, operation string) *Error {
 			err,
 		)
 	}
+	// Generic fallback: never interpolate raw error text (which may include
+	// URLs, query strings, targets, or transport details) into the message or
+	// details.
 	return newError(
 		"upstream.failed",
 		1,
-		"AUR upstream "+operation+" failed: "+truncateText(err.Error(), 256),
+		"AUR upstream "+operation+" failed",
 		map[string]any{"operation": operation},
 		err,
 	)
