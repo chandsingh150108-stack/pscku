@@ -1015,16 +1015,118 @@ func TestAURMetadataAndFailClosedGates(t *testing.T) {
 		t.Fatalf("aur info missing details = %v", details)
 	}
 
-	// Offline AUR metadata fails closed with no client calls.
+	// v0.3 offline AUR metadata replays valid cached entries read-only with
+	// zero cache/state writes and no client calls.
 	e.resetCalls()
 	beforeSearch := e.aur.searchCallCount()
 	beforeInfo := e.aur.infoCallCount()
+	offlineBefore := snapshotTree(t, e.root)
+
 	code, out, errOut = e.run("--json", "--offline", "aur", "search", "foo")
-	requireErrorEnvelope(t, code, out, errOut, 3, "offline.metadata_unavailable", "aur.search")
+	_, data = requireSuccessEnvelope(t, code, out, errOut, "aur.search")
+	if errOut != "" {
+		t.Fatalf("offline aur search stderr = %q", errOut)
+	}
+	items = data["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("offline aur search items = %v", items)
+	}
+	osAlpha := items[0].(map[string]any)
+	osZeta := items[1].(map[string]any)
+	if osAlpha["name"] != "alpha" || osAlpha["version"] != "1-1" || osAlpha["arch"] != "unknown" || osAlpha["description"] != nil {
+		t.Fatalf("offline aur search alpha = %v", osAlpha)
+	}
+	if osZeta["name"] != "zeta" || osZeta["version"] != "2-1" || osZeta["arch"] != "unknown" || osZeta["description"] != "z desc" {
+		t.Fatalf("offline aur search zeta = %v", osZeta)
+	}
+	fresh = data["freshness"].([]any)
+	if len(fresh) != 1 {
+		t.Fatalf("offline aur search freshness = %v", fresh)
+	}
+	osFresh := fresh[0].(map[string]any)
+	if osFresh["offline"] != true || osFresh["stale"] != true || osFresh["revision"] != nil ||
+		osFresh["fetched_at"] != "2026-12-20T10:00:00Z" || osFresh["age_seconds"] != float64(0) {
+		t.Fatalf("offline aur search freshness = %v", osFresh)
+	}
+	if src := osFresh["source"].(map[string]any); src["kind"] != "aur" || src["id"] != "aur" {
+		t.Fatalf("offline aur search freshness source = %v", src)
+	}
+
 	code, out, errOut = e.run("--json", "--offline", "aur", "info", "alpha")
-	requireErrorEnvelope(t, code, out, errOut, 3, "offline.metadata_unavailable", "aur.info")
+	_, data = requireSuccessEnvelope(t, code, out, errOut, "aur.info")
+	if errOut != "" {
+		t.Fatalf("offline aur info stderr = %q", errOut)
+	}
+	items = data["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("offline aur info items = %v", items)
+	}
+	oiInfo := items[0].(map[string]any)
+	if oiInfo["name"] != "alpha" || oiInfo["version"] != "1-1" || oiInfo["arch"] != "unknown" ||
+		oiInfo["description"] != "desc" || oiInfo["installed"] != false || oiInfo["installed_version"] != nil {
+		t.Fatalf("offline aur info item = %v", oiInfo)
+	}
+	fresh = data["freshness"].([]any)
+	if len(fresh) != 1 {
+		t.Fatalf("offline aur info freshness = %v", fresh)
+	}
+	osInfoFresh := fresh[0].(map[string]any)
+	if osInfoFresh["offline"] != true || osInfoFresh["stale"] != true || osInfoFresh["revision"] != nil ||
+		osInfoFresh["fetched_at"] != "2026-12-20T10:00:00Z" || osInfoFresh["age_seconds"] != float64(0) {
+		t.Fatalf("offline aur info freshness = %v", osInfoFresh)
+	}
+
+	// Explicit global --source aur reuses the same canonical cache entries.
+	code, out, errOut = e.run("--json", "--offline", "--source", "aur", "search", "foo")
+	_, data = requireSuccessEnvelope(t, code, out, errOut, "search")
+	if got := data["items"].([]any); len(got) != 2 || got[0].(map[string]any)["name"] != "alpha" || got[1].(map[string]any)["name"] != "zeta" {
+		t.Fatalf("offline global aur search items = %v", got)
+	}
+	code, out, errOut = e.run("--json", "--offline", "--source", "aur", "info", "alpha")
+	_, data = requireSuccessEnvelope(t, code, out, errOut, "info")
+	if got := data["items"].([]any); len(got) != 1 || got[0].(map[string]any)["name"] != "alpha" {
+		t.Fatalf("offline global aur info items = %v", got)
+	}
+
+	// Human replay renders the table/note on stdout only.
+	code, out, errOut = e.run("--offline", "aur", "search", "foo")
+	if code != 0 || errOut != "" || !strings.Contains(out, "alpha") || !strings.Contains(out, "zeta") ||
+		!strings.Contains(out, "AUR freshness: offline=true stale=true fetched_at=2026-12-20T10:00:00Z revision=null age_seconds=0") {
+		t.Fatalf("human offline aur search exit=%d out=%q stderr=%q", code, out, errOut)
+	}
+
 	if e.aur.searchCallCount() != beforeSearch || e.aur.infoCallCount() != beforeInfo {
-		t.Fatalf("offline AUR query invoked client")
+		t.Fatalf("offline AUR replay invoked client")
+	}
+	if after := snapshotTree(t, e.root); !equalStrings(offlineBefore, after) {
+		t.Fatalf("offline AUR replay modified filesystem:\nbefore=%v\nafter=%v", offlineBefore, after)
+	}
+
+	// Empty isolated cache still fails closed offline with bounded details and
+	// no echoed query terms or targets.
+	miss := newTestEnv(t)
+	missBefore := snapshotTree(t, miss.root)
+	code, out, errOut = miss.run("--json", "--offline", "aur", "search", "secretturm")
+	_, missDetails := requireErrorEnvelope(t, code, out, errOut, 3, "offline.metadata_unavailable", "aur.search")
+	if len(missDetails) != 2 || missDetails["operation"] != "aur.search" || missDetails["offline"] != true {
+		t.Fatalf("offline empty search details = %v", missDetails)
+	}
+	if strings.Contains(out+errOut, "secretturm") {
+		t.Fatalf("offline empty search leaked term: stdout=%q stderr=%q", out, errOut)
+	}
+	code, out, errOut = miss.run("--json", "--offline", "aur", "info", "secretpkg")
+	_, missDetails = requireErrorEnvelope(t, code, out, errOut, 3, "offline.metadata_unavailable", "aur.info")
+	if len(missDetails) != 2 || missDetails["operation"] != "aur.info" || missDetails["offline"] != true {
+		t.Fatalf("offline empty info details = %v", missDetails)
+	}
+	if strings.Contains(out+errOut, "secretpkg") {
+		t.Fatalf("offline empty info leaked target: stdout=%q stderr=%q", out, errOut)
+	}
+	if miss.aur.searchCallCount() != 0 || miss.aur.infoCallCount() != 0 {
+		t.Fatalf("offline empty cache invoked AUR client")
+	}
+	if after := snapshotTree(t, miss.root); !equalStrings(missBefore, after) {
+		t.Fatalf("offline empty cache modified filesystem:\nbefore=%v\nafter=%v", missBefore, after)
 	}
 
 	// Non-TTY review, offline build, and install fail closed without client,

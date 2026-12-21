@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -622,7 +624,38 @@ func snapshotTree(t *testing.T, root string) []string {
 		if rel == "." {
 			return nil
 		}
-		entries = append(entries, fmt.Sprintf("%s|%s|%d|%d", rel, info.Mode().String(), info.Size(), info.ModTime().UnixNano()))
+		var uid, gid, nlink uint64
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			uid = uint64(st.Uid)
+			gid = uint64(st.Gid)
+			nlink = uint64(st.Nlink)
+		}
+		detail := ""
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, lerr := os.Readlink(path)
+			if lerr != nil {
+				return lerr
+			}
+			detail = "link=" + target
+		case info.Mode().IsRegular():
+			f, oerr := os.Open(path)
+			if oerr != nil {
+				return oerr
+			}
+			h := sha256.New()
+			_, cerr := io.Copy(h, f)
+			closeErr := f.Close()
+			if cerr != nil {
+				return cerr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			detail = fmt.Sprintf("sha256=%x", h.Sum(nil))
+		}
+		entries = append(entries, fmt.Sprintf("%s|%s|%d|%d|uid=%d|gid=%d|nlink=%d|%s",
+			rel, info.Mode().String(), info.Size(), info.ModTime().UnixNano(), uid, gid, nlink, detail))
 		return nil
 	})
 	if err != nil {
