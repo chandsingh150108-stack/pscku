@@ -59,7 +59,36 @@ func (a *App) ensureSourceTrust(ctx context.Context, inv *invocation, id string,
 	return err
 }
 
-func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []string) (out outcome) {
+// sourceLifecycleLock is the subset of externalsource.SourceLock used by
+// source mutations. Tests inject release failures through
+// acquireSourceLifecycleLock; production always uses AcquireSourceLock.
+type sourceLifecycleLock interface {
+	Release() error
+}
+
+// acquireSourceLifecycleLock is a test seam for deterministic release-error
+// coverage. Production behavior is the real per-source lifecycle lock.
+var acquireSourceLifecycleLock = func(ctx context.Context, locksDir, sourceID string, wait time.Duration) (sourceLifecycleLock, error) {
+	return externalsource.AcquireSourceLock(ctx, locksDir, sourceID, wait)
+}
+
+// sourceFinishOutcome maps a final source-mutation failure to the closed
+// command.finish result/error_code projection without exposing error text.
+func sourceFinishOutcome(fail *appFailure) (string, string) {
+	if fail == nil {
+		return "success", ""
+	}
+	code := fail.err.Code
+	if !validLogErrorCode(code) {
+		code = errs.CodeRuntimeError
+	}
+	if code == errs.CodeCancelled {
+		return "cancelled", code
+	}
+	return "failure", code
+}
+
+func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []string) outcome {
 	if len(operands) < 2 {
 		return outcome{fail: newFailure(errs.CodeUsageMissingArgument, "source add requires <id> and <location>", "run 'pscku source add <id> <https-location|dir> --fingerprint <hex>'", map[string]any{"command": "source.add"}, errs.ExitUsage)}
 	}
@@ -98,44 +127,71 @@ func (a *App) cmdSourceAdd(ctx context.Context, inv *invocation, operands []stri
 		return outcome{fail: mapError(kdErr)}
 	}
 
-	lock, lockErr := externalsource.AcquireSourceLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
+	lock, lockErr := acquireSourceLifecycleLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
 	if lockErr != nil {
 		return outcome{fail: mapError(lockErr)}
 	}
-	defer func() {
-		if relErr := lock.Release(); relErr != nil && out.fail == nil {
-			out = outcome{fail: mapError(relErr)}
+
+	var started bool
+	var startedAt time.Time
+	var added sourceregistry.Source
+	fail := func() (fail *appFailure) {
+		// Lock release is the final step of the inner closure so the outer
+		// command.finish record observes the finalized outcome (including a
+		// release error) only after the lock is no longer held.
+		defer func() {
+			if relErr := lock.Release(); relErr != nil && fail == nil {
+				fail = mapError(relErr)
+			}
+		}()
+
+		// Re-read the registry and keyring existence under the per-source
+		// lifecycle lock so concurrent adds serialize and never clean up another
+		// invocation's managed keyring.
+		sources, err := store.List()
+		if err != nil {
+			return mapError(err)
 		}
+		for _, existing := range sources {
+			if existing.ID == id {
+				return sourceExists()
+			}
+		}
+		_, keyStatErr := os.Lstat(keyDir)
+		keyDirExisted := keyStatErr == nil || !os.IsNotExist(keyStatErr)
+		cleanupCreatedKeyring := func() {
+			if !keyDirExisted {
+				_ = removeOwnedPath(keyDir)
+			}
+		}
+
+		if err := a.ensureSourceTrust(ctx, inv, id, src.Fingerprints); err != nil {
+			cleanupCreatedKeyring()
+			return mapError(err)
+		}
+
+		// Start boundary: trust/import and all pre-checks have succeeded and
+		// the per-source lock is held immediately before store.Add.
+		sess := inv.logSession()
+		sess.commandStart("source.add", 1)
+		started = true
+		startedAt = a.now()
+
+		res, err := store.Add(src)
+		if err != nil {
+			cleanupCreatedKeyring()
+			return mapError(err)
+		}
+		added = res
+		return nil
 	}()
-
-	// Re-read the registry and keyring existence under the per-source
-	// lifecycle lock so concurrent adds serialize and never clean up another
-	// invocation's managed keyring.
-	sources, err = store.List()
-	if err != nil {
-		return outcome{fail: mapError(err)}
+	if started {
+		end := a.now()
+		result, errorCode := sourceFinishOutcome(fail)
+		inv.logSession().commandFinish("source.add", 1, result, errorCode, elapsedMS(startedAt, end))
 	}
-	for _, existing := range sources {
-		if existing.ID == id {
-			return outcome{fail: sourceExists()}
-		}
-	}
-	_, keyStatErr := os.Lstat(keyDir)
-	keyDirExisted := keyStatErr == nil || !os.IsNotExist(keyStatErr)
-	cleanupCreatedKeyring := func() {
-		if !keyDirExisted {
-			_ = removeOwnedPath(keyDir)
-		}
-	}
-
-	if err := a.ensureSourceTrust(ctx, inv, id, src.Fingerprints); err != nil {
-		cleanupCreatedKeyring()
-		return outcome{fail: mapError(err)}
-	}
-	added, err := store.Add(src)
-	if err != nil {
-		cleanupCreatedKeyring()
-		return outcome{fail: mapError(err)}
+	if fail != nil {
+		return outcome{fail: fail}
 	}
 	data := sourceData{Source: added}
 	return outcome{
@@ -181,7 +237,7 @@ func (a *App) cmdSourceList(ctx context.Context, inv *invocation, operands []str
 	}
 }
 
-func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, operands []string, enable bool) (out outcome) {
+func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, operands []string, enable bool) outcome {
 	name := "source disable"
 	if enable {
 		name = "source enable"
@@ -200,26 +256,71 @@ func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, opera
 	if storeFail != nil {
 		return outcome{fail: storeFail}
 	}
+	var lock sourceLifecycleLock
 	if inv.p.StateAvailable && inv.p.StateLocksDir != "" {
-		lock, lockErr := externalsource.AcquireSourceLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
+		acquired, lockErr := acquireSourceLifecycleLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
 		if lockErr != nil {
 			return outcome{fail: mapError(lockErr)}
 		}
-		defer func() {
-			if relErr := lock.Release(); relErr != nil && out.fail == nil {
-				out = outcome{fail: mapError(relErr)}
-			}
-		}()
+		lock = acquired
 	}
-	var updated sourceregistry.Source
-	var err error
+	operation := "source.disable"
 	if enable {
-		updated, err = store.Enable(id)
-	} else {
-		updated, err = store.Disable(id)
+		operation = "source.enable"
 	}
-	if err != nil {
-		return outcome{fail: mapError(err)}
+	notFound := func() *appFailure {
+		return newFailure(errs.CodeSourceNotFound, registryMessage(errs.CodeSourceNotFound), registryHint(errs.CodeSourceNotFound), nil, errs.ExitNotFound)
+	}
+	var started bool
+	var startedAt time.Time
+	var updated sourceregistry.Source
+	fail := func() (fail *appFailure) {
+		if lock != nil {
+			defer func() {
+				if relErr := lock.Release(); relErr != nil && fail == nil {
+					fail = mapError(relErr)
+				}
+			}()
+		}
+		sources, err := store.List()
+		if err != nil {
+			return mapError(err)
+		}
+		found := false
+		for _, existing := range sources {
+			if existing.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return notFound()
+		}
+
+		// Start boundary: immediately before store.Enable/store.Disable after
+		// operand/existence validation and optional lifecycle lock acquisition.
+		sess := inv.logSession()
+		sess.commandStart(operation, 1)
+		started = true
+		startedAt = a.now()
+
+		if enable {
+			updated, err = store.Enable(id)
+		} else {
+			updated, err = store.Disable(id)
+		}
+		if err != nil {
+			return mapError(err)
+		}
+		return nil
+	}()
+	if started {
+		end := a.now()
+		result, errorCode := sourceFinishOutcome(fail)
+		inv.logSession().commandFinish(operation, 1, result, errorCode, elapsedMS(startedAt, end))
+	}
+	if fail != nil {
+		return outcome{fail: fail}
 	}
 	data := sourceData{Source: updated}
 	return outcome{
@@ -234,7 +335,7 @@ func (a *App) cmdSourceEnableDisable(ctx context.Context, inv *invocation, opera
 	}
 }
 
-func (a *App) cmdSourceRemove(ctx context.Context, inv *invocation, operands []string) (out outcome) {
+func (a *App) cmdSourceRemove(ctx context.Context, inv *invocation, operands []string) outcome {
 	if len(operands) == 0 {
 		return outcome{fail: newFailure(errs.CodeUsageMissingArgument, "source remove requires a source id", "run 'pscku source list' to see configured source ids", map[string]any{"command": "source.remove"}, errs.ExitUsage)}
 	}
@@ -283,29 +384,52 @@ func (a *App) cmdSourceRemove(ctx context.Context, inv *invocation, operands []s
 	if !ok {
 		return outcome{fail: newFailure(errs.CodeCancelled, "source removal was cancelled", "", map[string]any{"id": id}, errs.ExitPolicy)}
 	}
-	lock, lockErr := externalsource.AcquireSourceLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
+	lock, lockErr := acquireSourceLifecycleLock(ctx, inv.p.StateLocksDir, id, 2*time.Second)
 	if lockErr != nil {
 		return outcome{fail: mapError(lockErr)}
 	}
-	defer func() {
-		if relErr := lock.Release(); relErr != nil && out.fail == nil {
-			out = outcome{fail: mapError(relErr)}
+	var started bool
+	var startedAt time.Time
+	fail := func() (fail *appFailure) {
+		// Lock release finalizes the outcome after registry removal, owned state
+		// cleanup, and consent recording, before command.finish is emitted.
+		defer func() {
+			if relErr := lock.Release(); relErr != nil && fail == nil {
+				fail = mapError(relErr)
+			}
+		}()
+		if err := a.recordSourceRemoveConsent(inv, id); err != nil {
+			return mapError(err)
 		}
+
+		// Start boundary: immediately before store.Remove after validation,
+		// confirmation, lifecycle-lock acquisition, and consent persistence.
+		sess := inv.logSession()
+		sess.commandStart("source.remove", 1)
+		started = true
+		startedAt = a.now()
+
+		// Commit the registry removal before deleting rollback/keyring state so a
+		// failed registry write never leaves the source configured without its
+		// recovery memory.
+		if err := store.Remove(id); err != nil {
+			return mapError(err)
+		}
+		if err := removeOwnedPath(statePath); err != nil {
+			return newFailure(errs.CodeIOError, "failed to remove pscku-owned source state", "inspect the pscku state directory before retrying", map[string]any{"id": id}, errs.ExitRuntime)
+		}
+		if err := removeOwnedPath(keyDir); err != nil {
+			return newFailure(errs.CodeIOError, "failed to remove managed source keyring", "inspect the pscku state directory before retrying", map[string]any{"id": id}, errs.ExitRuntime)
+		}
+		return nil
 	}()
-	if err := a.recordSourceRemoveConsent(inv, id); err != nil {
-		return outcome{fail: mapError(err)}
+	if started {
+		end := a.now()
+		result, errorCode := sourceFinishOutcome(fail)
+		inv.logSession().commandFinish("source.remove", 1, result, errorCode, elapsedMS(startedAt, end))
 	}
-	// Commit the registry removal before deleting rollback/keyring state so a
-	// failed registry write never leaves the source configured without its
-	// recovery memory.
-	if err := store.Remove(id); err != nil {
-		return outcome{fail: mapError(err)}
-	}
-	if err := removeOwnedPath(statePath); err != nil {
-		return outcome{fail: newFailure(errs.CodeIOError, "failed to remove pscku-owned source state", "inspect the pscku state directory before retrying", map[string]any{"id": id}, errs.ExitRuntime)}
-	}
-	if err := removeOwnedPath(keyDir); err != nil {
-		return outcome{fail: newFailure(errs.CodeIOError, "failed to remove managed source keyring", "inspect the pscku state directory before retrying", map[string]any{"id": id}, errs.ExitRuntime)}
+	if fail != nil {
+		return outcome{fail: fail}
 	}
 	data := sourceRemovedData{}
 	data.Removed.ID = id
