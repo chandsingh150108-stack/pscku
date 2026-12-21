@@ -19,16 +19,16 @@ families, stream rules, interaction rules), [`security-model.md`](security-model
 `internal/cliargs`, `internal/app`, `internal/e2e`, `internal/repair`, and
 `internal/aurmeta`.
 
-## 0. Contract reconciliation note
+## 0. Contract alignment note
 
-This document follows the assigned v0.3 CLI requirement that **all `cache`
-subcommands reject `--offline`** with `usage.unsupported_flag` (exit `2`), just
-as `source` subcommands reject it. Section 8.1 of
-`cache-offline-v0.3.md` listed `--offline` as an accepted no-op. Because cache
-commands never perform network I/O, the rejected-flag form is stricter,
-unambiguous, and matches the task contract; implementation MUST follow this
-document and update the architecture wording if the two are merged. No other
-CLI difference from `cache-offline-v0.3.md` section 8 is intended.
+This document and `cache-offline-v0.3.md` are aligned: **all `cache`
+subcommands (`status`, `verify`, and `prune`) reject `--offline`** with
+`usage.unsupported_flag` (exit `2`), just as `source` subcommands reject it.
+Because cache commands never perform network I/O and never read config or
+offline environment values, `--offline` is rejected as unsupported rather than
+accepted. Section 8.1 of `cache-offline-v0.3.md` and the applicability
+matrix in Section 3.2 of this document state the same contract. The two
+documents specify the same CLI contract.
 
 ## 1. Scope and invariants
 
@@ -538,7 +538,7 @@ Success (exit `0`) for both dry-run and confirmed real execution:
 - Absent cache: success `exists:false` with all summary integers `0` and
   `remaining_aur_over_cap:false` (dry-run requires no TTY; real prune still
   follows consent/prompt gates and performs no creation).
-- `summary` has exactly the 16 fields shown, all integers except
+- `summary` has exactly the 15 fields shown, all integers except
   `remaining_aur_over_cap` boolean. Field semantics follow
   `cache-offline-v0.3.md` section 8.4; `protected_blobs` counts blobs skipped
   from deletion by state/entry reference protection, and `remaining_*` is live
@@ -555,7 +555,7 @@ Success (exit `0`) for both dry-run and confirmed real execution:
 | Code | Exit | Commands/triggers | Notes |
 | --- | --- | --- | --- |
 | `cache.corrupt` | `1` | `cache verify` findings/incomplete scan; `cache prune` bounded cache scan/re-plan cannot complete safely (`incomplete_scan:true`). | Additive v0.3 runtime code; details shapes in 5.4/5.5. Never used by `cache status` for findings. |
-| `cache.limit` | `1` | Online AUR refresh commit rejects per-entry record >16 KiB / combined >=8 MiB, or class cap 256 MiB still cannot be satisfied after LRU eviction. | Additive v0.3 runtime code; details bounded (`operation`, `limit`, `cap_bytes`, `required_bytes`), no terms/targets. Never returns a stale/partial success. |
+| `cache.limit` | `1` | Online AUR refresh commit rejects per-entry record >16 KiB / combined >8 MiB, or class cap 256 MiB still cannot be satisfied after LRU eviction. | Additive v0.3 runtime code; details bounded (`operation`, `limit`, `cap_bytes`, `required_bytes`), no terms/targets. Never returns a stale/partial success. |
 | `io.error` | `1` | Cache read/write/fsync/rename/delete/lock I/O failure during online commit, verify read failure, prune deletion/re-plan failure. | Partial idempotent prune progress allowed, but never success on failure. |
 | `state.corrupt` | `1` | `cache prune` read-only state/source-state reference snapshot finds corrupt state or source state; `repair --cache-maintenance` failures preserve existing `state.corrupt` mapping. | Never repairs/rewrites state; no cache changes on failure. |
 | `upstream.failed` | `1` | Live AUR search/info failure without fallback: transport-only failure with no valid stale entry, non-2xx/API/RPC error, malformed JSON/schema, TLS verification/protocol error, result/response size limit beyond search cap. | Never falls back on non-transport failures; never caches errors. |
@@ -957,8 +957,9 @@ Implementation/release MUST update, at minimum:
 - `docs/design/cli-contract.md`: status/v0.3 notes or additive command/error
   contract entries for `cache.status|verify|prune`, cache error codes, and
   `aur search/info` offline replay exceptions to v0.2 limitations.
-- `docs/design/cache-offline-v0.3.md`: reconcile section 8.1 `--offline`
-  treatment (rejected, per this doc) and status/link to this companion.
+- `docs/design/cache-offline-v0.3.md`: status/link to this companion; section
+  8.1 is aligned with this document and requires all `cache` subcommands to
+  reject `--offline` as `usage.unsupported_flag` (exit `2`).
 - `docs/design/security-model.md` and `docs/research/cache-offline.md` /
   `docs/research/test-strategy.md`: update only if status/privacy/test-strategy
   statements still claim AUR metadata is uncached or cache has no lifecycle

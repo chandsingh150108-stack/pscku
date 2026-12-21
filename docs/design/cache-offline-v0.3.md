@@ -619,15 +619,20 @@ pscku cache prune [--dry-run] [options]
 - Command paths are canonical `"cache.status"`, `"cache.verify"`,
   `"cache.prune"`; no aliases/abbreviations; operands are rejected
   (`usage.invalid_argument`, exit 2); missing subcommand is
-  `usage.unknown_command`/`usage.missing_argument` per CLI grammar (exit 2).
+  `usage.missing_argument` and an unknown subcommand is
+  `usage.unknown_command` (exit 2).
 - Accepted common options: `--json`, color options/`NO_COLOR`, `--quiet`,
-  `--verbose`, `--no-input`, `--offline` (accepted as a no-op because these
-  commands never use the network), `-h`/`--help`, `--version`.
-- Rejected options for all cache subcommands: `--config`, `--no-config`,
-  `--profile`, `--root`, `--source`, `--yes`, `--plan-digest`
-  (`usage.unsupported_flag`/`usage.unknown_flag`, exit 2). No config is loaded
-  by cache commands. `--dry-run` is accepted only by `cache prune`; on
-  status/verify it is an unsupported flag (exit 2).
+  `--verbose`, `--no-input`, `-h`/`--help`, `--version`.
+- Rejected known options for all cache subcommands include `--offline`,
+  `--config`, `--no-config`, `--profile`, `--root`, `--source`, `--yes`,
+  `--plan-digest`, and any other operation option not accepted above (the
+  complete applicability matrix is in `cache-cli-test-v0.3.md` section 3.2).
+  Each is `usage.unsupported_flag` (exit 2); unknown options are
+  `usage.unknown_flag` (exit 2). All cache subcommands reject `--offline`
+  because they never use the network and never read config/profile/registry
+  files or `PSCKU_CONFIG`, `PSCKU_PROFILE`, or `PSCKU_OFFLINE`. No config is
+  loaded by cache commands. `--dry-run` is accepted only by `cache prune`; on
+  status/verify it is an unsupported flag (`usage.unsupported_flag`, exit 2).
 - No network access, no elevation, no pacman/db.lck access, no state
   modification, no approvals/consents/keyrings/source-state writes.
 - `cache status` and `cache verify` are read-only: euid-0 follows the existing
@@ -793,7 +798,11 @@ file content.
 `pscku cache prune` removes disposable pscku cache garbage and evicts oldest
 AUR entries to the fixed cap. It never creates or modifies pacman files,
 durable state, approvals, consents, keyrings, source state, source-protected
-blobs, workspaces, git, locks, `.lock`, `usage.json`, or unknown cache kinds.
+blobs, workspaces, git, `usage.json`, or unknown cache kinds, and it never
+modifies or removes existing lock files. The only lock exception is that real
+(non-dry-run) prune may create or open the persistent cache `.lock` inside an
+existing private cache root as specified below; `--dry-run` never creates
+locks.
 
 CLI/consent rules:
 
@@ -823,10 +832,10 @@ CLI/consent rules:
      `repair --cache-maintenance` (corrupt state/source state ->
      `state.corrupt` exit 1; unsafe permissions -> `environment.permission`
      exit 3), compute protected digests/workspaces, release state lock before
-     scanning cache. Never write state, locks, or approvals. If state lock is
-     absent, the snapshot is a bounded read-only scan of atomically replaced
-     state records; prune holds the exclusive cache lock, which also excludes
-     external-source commits.
+     scanning cache. Never write state, state lock files, or approvals. If
+     state lock is absent, the snapshot is a bounded read-only scan of
+     atomically replaced state records; prune holds the exclusive cache lock,
+     which also excludes external-source commits.
   3. Recompute the plan under the lock using the fresh state references; if
      the bounded scan cannot complete (limit/depth exceeded) fail
      `cache.corrupt` exit 1 before any deletion. Perform only these action
@@ -1082,7 +1091,8 @@ A v0.3 implementation is accepted only when automated tests cover at least:
   locks; real prune exclusive lock + state reference snapshot; removes only
   temp/quarantine/orphan/corrupt metadata and LRU AUR entries to cap; preserves
   pacman/db.lck, state/approvals/consents/keyrings/ops/pins/source state,
-  source blobs, workspaces/git/locks/`.lock`/`usage.json`/unknown entries;
+  source blobs, workspaces/git/existing locks and
+  `.lock`/`usage.json`/unknown entries;
   symlinks never followed; corrupt state/source state fails closed with no
   cache changes; idempotent retry; state tree byte-identical after prune.
 - `cache status|verify` JSON data fields/exit codes match section 8; `cache
