@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -75,6 +76,11 @@ type Deps struct {
 	LookupEnv func(string) (string, bool)
 	Euid      func() int
 	Now       func() time.Time
+
+	// Lstat and ReadDir are optional test seams for root read-only admission.
+	// Nil selects os.Lstat and a bounded O_NOFOLLOW directory read.
+	Lstat   func(string) (os.FileInfo, error)
+	ReadDir func(string) ([]os.DirEntry, error)
 
 	Runner        pacman.Runner
 	AURClient     aurmeta.Client
@@ -593,23 +599,76 @@ func (a *App) rootReadOnlyAdmission(command string, opts cliargs.Options) *appFa
 		return nil
 	}
 	p, _ := paths.Resolve(a.deps.LookupEnv)
-	for _, path := range a.rootReadOnlyPaths(p, command, opts) {
-		if !rootAdmitsPath(path) {
-			return newFailure(
-				errs.CodePolicyRootExecutionDenied,
-				"refusing to read non-root-owned or group/world-writable paths as root",
-				"run pscku as an unprivileged user; root read-only access requires root-owned, non-writable config/registry/state/cache/root paths",
-				map[string]any{"command": command}, -1)
+	base, addAURCache := a.rootReadOnlyBasePaths(p, command, opts)
+	// Validate every known path (including the locks directory itself and
+	// every existing ancestor) before opening or enumerating any directory.
+	for _, path := range base {
+		if !a.rootAdmitsPath(path) {
+			return denyRootReadOnly(command)
+		}
+	}
+	// Only after locks/ and all of its ancestors are admitted may the directory
+	// be opened and read, with a fixed small entry bound and no symlink
+	// following. Enumeration failures and excessive lock counts fail closed.
+	if addAURCache && p.CacheAvailable && p.CacheDir != "" && p.CacheLocksDir != "" {
+		names, err := a.readAdmittedCacheLockNames(p.CacheLocksDir)
+		if err != nil {
+			return denyRootReadOnly(command)
+		}
+		for _, name := range names {
+			if !a.rootAdmitsPath(filepath.Join(p.CacheLocksDir, name)) {
+				return denyRootReadOnly(command)
+			}
 		}
 	}
 	return nil
 }
 
+func denyRootReadOnly(command string) *appFailure {
+	return newFailure(
+		errs.CodePolicyRootExecutionDenied,
+		"refusing to read non-root-owned or group/world-writable paths as root",
+		"run pscku as an unprivileged user; root read-only access requires root-owned, non-writable config/registry/state/cache/root paths",
+		map[string]any{"command": command}, -1)
+}
+
 // rootReadOnlyPaths returns the exact path set checked by root read-only
 // admission for command. cache status/verify inspect only existing cache paths
 // and never config or state paths; AUR metadata reads add the cache path set
-// plus config paths only when config is loaded.
+// plus config paths only when config is loaded. On euid 0, existing lock paths
+// are enumerated only after the locks directory and its ancestors are
+// admitted; bounded safety is also enforced by rootReadOnlyAdmission.
 func (a *App) rootReadOnlyPaths(p paths.Paths, command string, opts cliargs.Options) []string {
+	checked, addAURCache := a.rootReadOnlyBasePaths(p, command, opts)
+	if !addAURCache || !p.CacheAvailable || p.CacheDir == "" {
+		return checked
+	}
+	add := func(path string) {
+		if path != "" {
+			checked = append(checked, path)
+		}
+	}
+	if a.deps.Euid() == 0 {
+		if p.CacheLocksDir == "" || !a.rootAdmitsPath(p.CacheLocksDir) {
+			return checked
+		}
+		names, err := a.readAdmittedCacheLockNames(p.CacheLocksDir)
+		if err != nil {
+			return checked
+		}
+		for _, name := range names {
+			add(filepath.Join(p.CacheLocksDir, name))
+		}
+		return checked
+	}
+	addExistingCacheLockPaths(add, p.CacheLocksDir)
+	return checked
+}
+
+// rootReadOnlyBasePaths returns the exact known path set excluding existing
+// lock entries that require directory enumeration. The second result reports
+// whether AUR cache read paths apply to the command.
+func (a *App) rootReadOnlyBasePaths(p paths.Paths, command string, opts cliargs.Options) ([]string, bool) {
 	var checked []string
 	add := func(path string) {
 		if path != "" {
@@ -678,18 +737,26 @@ func (a *App) rootReadOnlyPaths(p paths.Paths, command string, opts cliargs.Opti
 		add(p.CacheBlobsDir)
 	}
 	if addAURCache {
-		addAURCacheReadPaths(add, p)
+		addAURCacheKnownReadPaths(add, p)
 	}
 	if opts.RootSet && opts.Root != "" {
 		add(opts.Root)
 	}
-	return checked
+	return checked, addAURCache
 }
 
 // addAURCacheReadPaths appends the exact existing cache path set consulted by
 // cache status/verify and cache-backed AUR metadata reads. It never adds
 // config or state paths and never creates anything.
 func addAURCacheReadPaths(add func(string), p paths.Paths) {
+	if !p.CacheAvailable || p.CacheDir == "" {
+		return
+	}
+	addAURCacheKnownReadPaths(add, p)
+	addExistingCacheLockPaths(add, p.CacheLocksDir)
+}
+
+func addAURCacheKnownReadPaths(add func(string), p paths.Paths) {
 	if !p.CacheAvailable || p.CacheDir == "" {
 		return
 	}
@@ -707,30 +774,98 @@ func addAURCacheReadPaths(add func(string), p paths.Paths) {
 	add(filepath.Join(p.CacheDir, ".lock"))
 	add(p.WorkspaceRoot)
 	add(p.CacheGitDir)
-	addExistingCacheLockPaths(add, p.CacheLocksDir)
 }
 
+const maxAdmittedCacheLockEntries = 64
+
+var errTooManyCacheLocks = errors.New("cache locks directory exceeds the fixed admission bound")
+
 // addExistingCacheLockPaths appends existing lock entries under the cache
-// locks directory without following symlinks or creating anything.
+// locks directory without following symlinks or creating anything. The
+// directory read is bounded to a fixed small lock count.
 func addExistingCacheLockPaths(add func(string), locksDir string) {
 	if locksDir == "" {
 		return
 	}
-	info, err := os.Lstat(locksDir)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return
-	}
-	entries, err := os.ReadDir(locksDir)
+	names, err := readCacheLockNamesBounded(locksDir, maxAdmittedCacheLockEntries)
 	if err != nil {
 		return
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == "" || name == "." || name == ".." {
+	for _, name := range names {
+		if !validCacheLockEntryName(name) {
 			continue
 		}
 		add(filepath.Join(locksDir, name))
 	}
+}
+
+func validCacheLockEntryName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.IndexByte(name, 0) >= 0 || strings.ContainsRune(name, filepath.Separator) {
+		return false
+	}
+	return true
+}
+
+func readCacheLockNamesBounded(locksDir string, max int) ([]string, error) {
+	if locksDir == "" {
+		return nil, nil
+	}
+	if max <= 0 {
+		return nil, errTooManyCacheLocks
+	}
+	fd, err := syscall.Open(locksDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), locksDir)
+	defer f.Close()
+	names, err := f.Readdirnames(max + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(names) > max {
+		return nil, errTooManyCacheLocks
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (a *App) readAdmittedCacheLockNames(locksDir string) ([]string, error) {
+	if locksDir == "" {
+		return nil, nil
+	}
+	if a.deps.ReadDir == nil {
+		return readCacheLockNamesBounded(locksDir, maxAdmittedCacheLockEntries)
+	}
+	entries, err := a.deps.ReadDir(locksDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(entries) > maxAdmittedCacheLockEntries {
+		return nil, errTooManyCacheLocks
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry == nil {
+			return nil, errors.New("nil cache lock directory entry")
+		}
+		name := entry.Name()
+		if !validCacheLockEntryName(name) {
+			return nil, errors.New("invalid cache lock entry name")
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func admissionAbsPath(path string) string {
@@ -747,6 +882,20 @@ func admissionAbsPath(path string) string {
 }
 
 func rootAdmitsPath(path string) bool {
+	return rootAdmitsPathWith(os.Lstat, path)
+}
+
+func (a *App) rootAdmitsPath(path string) bool {
+	if a != nil && a.deps.Lstat != nil {
+		return rootAdmitsPathWith(a.deps.Lstat, path)
+	}
+	return rootAdmitsPathWith(os.Lstat, path)
+}
+
+func rootAdmitsPathWith(lstat func(string) (os.FileInfo, error), path string) bool {
+	if lstat == nil {
+		lstat = os.Lstat
+	}
 	clean := filepath.Clean(path)
 	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
 		return false
@@ -757,7 +906,7 @@ func rootAdmitsPath(path string) bool {
 
 	// The root component itself must be present, root-owned, and
 	// non-writable; an unexpected failure there is never admitted.
-	info, err := os.Lstat(cur)
+	info, err := lstat(cur)
 	if err != nil || !rootOwnedNonWritable(info) {
 		return false
 	}
@@ -769,7 +918,7 @@ func rootAdmitsPath(path string) bool {
 			continue
 		}
 		cur = filepath.Join(cur, component)
-		info, err := os.Lstat(cur)
+		info, err := lstat(cur)
 		if err == nil {
 			if !rootOwnedNonWritable(info) {
 				return false

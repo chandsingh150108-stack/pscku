@@ -736,11 +736,11 @@ func checkDirMeta(path string, m fileMeta) error {
 	if !m.dir() {
 		return errEnvironmentPermission(fmt.Sprintf("path %q is not a directory", path), nil)
 	}
-	if m.perm&0o022 != 0 {
-		return errEnvironmentPermission(fmt.Sprintf("directory %q has group/world write permissions (%04o)", path, m.perm), nil)
-	}
 	if m.uid != uint32(os.Geteuid()) {
 		return errEnvironmentPermission(fmt.Sprintf("directory %q is owned by uid %d, want %d", path, m.uid, os.Geteuid()), nil)
+	}
+	if m.perm != 0o700 || m.mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errEnvironmentPermission(fmt.Sprintf("directory %q has mode %04o, want exactly 0700", path, m.perm), nil)
 	}
 	return nil
 }
@@ -842,15 +842,25 @@ func (d *fsDir) openChildDir(name string, create bool) (*fsDir, error) {
 		f.Close()
 		return nil, errEnvironmentPermission(fmt.Sprintf("inspect directory %q: %v", childPath, metaErr), metaErr)
 	}
-	if err := checkDirMeta(childPath, m); err != nil {
-		f.Close()
-		return nil, err
-	}
 	if created {
 		if chErr := f.Chmod(0o700); chErr != nil {
 			f.Close()
 			return nil, errIO(fmt.Sprintf("chmod directory %q", childPath), chErr)
 		}
+		info, statErr = f.Stat()
+		if statErr != nil {
+			f.Close()
+			return nil, errIO(fmt.Sprintf("stat directory %q", childPath), statErr)
+		}
+		m, metaErr = makeMeta(info)
+		if metaErr != nil {
+			f.Close()
+			return nil, errEnvironmentPermission(fmt.Sprintf("inspect directory %q: %v", childPath, metaErr), metaErr)
+		}
+	}
+	if err := checkDirMeta(childPath, m); err != nil {
+		f.Close()
+		return nil, err
 	}
 	return &fsDir{file: f, path: childPath}, nil
 }
@@ -1066,6 +1076,14 @@ func openRelativeDir(root *fsDir, rel string, createFinal bool) (*fsDir, error) 
 // ---------------------------------------------------------------------------
 
 func acquireRootLock(ctx context.Context, root *fsDir, subdir, name string, timeout time.Duration) (func(), error) {
+	// The configured root and lock parent directory must be strict private
+	// directories: real directory, euid-owned, exact 0700, no special bits and
+	// no symlink. openPrivateRoot/openChildDir enforce this; revalidate the
+	// opened descriptors here so the create-capable lock helper never acts on
+	// an unvalidated directory handle.
+	if err := checkOpenPrivateDir(root, root.path); err != nil {
+		return nil, err
+	}
 	var lockDir *fsDir
 	var err error
 	closeLockDir := false
@@ -1077,6 +1095,10 @@ func acquireRootLock(ctx context.Context, root *fsDir, subdir, name string, time
 			return nil, err
 		}
 		closeLockDir = true
+		if err := checkOpenPrivateDir(lockDir, lockDir.path); err != nil {
+			lockDir.close()
+			return nil, err
+		}
 	}
 	if err := validateName(name); err != nil {
 		if closeLockDir {
@@ -1084,54 +1106,81 @@ func acquireRootLock(ctx context.Context, root *fsDir, subdir, name string, time
 		}
 		return nil, errEnvironmentPermission("invalid lock name", err)
 	}
-	fd, err := syscall.Openat(lockDir.fd(), name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
-	if err != nil {
+	lockPath := filepath.Join(lockDir.path, name)
+	closeParent := func() {
 		if closeLockDir {
 			lockDir.close()
+			closeLockDir = false
 		}
-		return nil, errEnvironmentPermission(fmt.Sprintf("open lock %q: %v", filepath.Join(lockDir.path, name), err), err)
 	}
-	f := os.NewFile(uintptr(fd), filepath.Join(lockDir.path, name))
+
+	// Pre-validate an existing lock entry through an O_PATH no-follow handle so
+	// a symlink, hardlink, special-bit mode, wrong owner, wrong mode or
+	// non-regular file fails closed before any read/write open or chmod.
+	if m, lerr := lstatEntry(lockDir, name); lerr == nil {
+		if err := checkLockFileMeta(lockPath, m); err != nil {
+			closeParent()
+			return nil, err
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		closeParent()
+		return nil, errEnvironmentPermission(fmt.Sprintf("inspect lock %q: %v", lockPath, lerr), lerr)
+	}
+
+	// Open an existing lock without O_CREAT, or create it exactly once with
+	// O_CREAT|O_EXCL. Existing lock inodes are never recreated or chmodded.
+	var f *os.File
+	created := false
+	for attempt := 0; attempt < 8; attempt++ {
+		fd, oerr := syscall.Openat(lockDir.fd(), name, syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if oerr == nil {
+			f = os.NewFile(uintptr(fd), lockPath)
+			break
+		}
+		if !errors.Is(oerr, syscall.ENOENT) {
+			closeParent()
+			return nil, errEnvironmentPermission(fmt.Sprintf("open lock %q: %v", lockPath, oerr), oerr)
+		}
+		cfd, cerr := syscall.Openat(lockDir.fd(), name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+		if cerr == nil {
+			f = os.NewFile(uintptr(cfd), lockPath)
+			created = true
+			break
+		}
+		if errors.Is(cerr, syscall.EEXIST) {
+			continue
+		}
+		closeParent()
+		return nil, errEnvironmentPermission(fmt.Sprintf("create lock %q: %v", lockPath, cerr), cerr)
+	}
+	if f == nil {
+		closeParent()
+		return nil, errEnvironmentPermission(fmt.Sprintf("lock %q changed concurrently while opening", lockPath), nil)
+	}
+	fail := func(err error) (func(), error) {
+		_ = f.Close()
+		closeParent()
+		return nil, err
+	}
+	if created {
+		// Only the descriptor for a newly created inode may establish the
+		// exact 0600 mode (openat creation mode is subject to umask).
+		if err := syscall.Fchmod(int(f.Fd()), 0o600); err != nil {
+			return fail(errIO(fmt.Sprintf("chmod new lock %q", lockPath), err))
+		}
+	}
 	info, statErr := f.Stat()
 	if statErr != nil {
-		f.Close()
-		if closeLockDir {
-			lockDir.close()
-		}
-		return nil, errIO("stat lock", statErr)
+		return fail(errIO("stat lock", statErr))
 	}
 	m, metaErr := makeMeta(info)
 	if metaErr != nil {
-		f.Close()
-		if closeLockDir {
-			lockDir.close()
-		}
-		return nil, errEnvironmentPermission("inspect lock", metaErr)
+		return fail(errEnvironmentPermission("inspect lock", metaErr))
 	}
-	if m.symlink() || !m.regular() || m.uid != uint32(os.Geteuid()) {
-		f.Close()
-		if closeLockDir {
-			lockDir.close()
-		}
-		return nil, errEnvironmentPermission(fmt.Sprintf("lock %q is not a private regular file owned by the user", filepath.Join(lockDir.path, name)), nil)
+	if err := checkLockFileMeta(lockPath, m); err != nil {
+		return fail(err)
 	}
-	if m.perm&0o022 != 0 {
-		f.Close()
-		if closeLockDir {
-			lockDir.close()
-		}
-		return nil, errEnvironmentPermission(fmt.Sprintf("lock %q has group/world write permissions", filepath.Join(lockDir.path, name)), nil)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		if closeLockDir {
-			lockDir.close()
-		}
-		return nil, errIO("chmod lock", err)
-	}
-	if closeLockDir {
-		lockDir.close()
-	}
+	closeParent()
 
 	ok, err := flockWithTimeout(ctx, f, timeout)
 	if err != nil {
@@ -1146,6 +1195,40 @@ func acquireRootLock(ctx context.Context, root *fsDir, subdir, name string, time
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+func checkOpenPrivateDir(dir *fsDir, path string) error {
+	if dir == nil || dir.file == nil {
+		return errEnvironmentPermission(fmt.Sprintf("directory %q is unavailable", path), nil)
+	}
+	info, err := dir.file.Stat()
+	if err != nil {
+		return errIO(fmt.Sprintf("stat directory %q", path), err)
+	}
+	m, err := makeMeta(info)
+	if err != nil {
+		return errEnvironmentPermission(fmt.Sprintf("inspect directory %q: %v", path, err), err)
+	}
+	return checkDirMeta(path, m)
+}
+
+func checkLockFileMeta(path string, m fileMeta) error {
+	if m.symlink() {
+		return errEnvironmentPermission(fmt.Sprintf("lock %q is a symlink", path), nil)
+	}
+	if !m.regular() {
+		return errEnvironmentPermission(fmt.Sprintf("lock %q is not a regular file", path), nil)
+	}
+	if m.uid != uint32(os.Geteuid()) {
+		return errEnvironmentPermission(fmt.Sprintf("lock %q is owned by uid %d, want %d", path, m.uid, os.Geteuid()), nil)
+	}
+	if m.nlink != 1 {
+		return errEnvironmentPermission(fmt.Sprintf("lock %q has %d links, want 1", path, m.nlink), nil)
+	}
+	if m.perm != 0o600 || m.mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errEnvironmentPermission(fmt.Sprintf("lock %q has mode %04o, want exactly 0600", path, m.perm), nil)
+	}
+	return nil
 }
 
 func flockWithTimeout(ctx context.Context, f *os.File, timeout time.Duration) (bool, error) {
@@ -3262,6 +3345,28 @@ func checkPrivateAURRPCEDirMeta(rel string, m fileMeta) error {
 	return nil
 }
 
+// checkPrivateAURRPCFile enforces the strict v0.3 new-entry metadata
+// invariants: regular single-link euid-owned file with exact 0600 mode and no
+// setuid/setgid/sticky bits, never a symlink.
+func checkPrivateAURRPCFile(rel string, m fileMeta) error {
+	if m.symlink() {
+		return errEnvironmentPermission(fmt.Sprintf("aur-rpc entry %q is a symlink", rel), nil)
+	}
+	if !m.regular() {
+		return errEnvironmentPermission(fmt.Sprintf("aur-rpc entry %q is not a regular file", rel), nil)
+	}
+	if m.uid != uint32(os.Geteuid()) {
+		return errEnvironmentPermission(fmt.Sprintf("aur-rpc entry %q is owned by uid %d, want %d", rel, m.uid, os.Geteuid()), nil)
+	}
+	if m.nlink != 1 {
+		return errEnvironmentPermission(fmt.Sprintf("aur-rpc entry %q has %d links, want 1", rel, m.nlink), nil)
+	}
+	if m.perm != 0o600 || m.mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errEnvironmentPermission(fmt.Sprintf("aur-rpc entry %q has mode %04o, want exactly 0600", rel, m.perm), nil)
+	}
+	return nil
+}
+
 // checkOptionalAURRPCEDir validates an existing entries/aur-rpc directory as a
 // real private 0700 euid-owned directory with no symlink or special bits
 // before any cache mutation occurs. A missing directory is allowed; it is
@@ -4031,12 +4136,20 @@ func (cr *cacheRun) walkAURRPCEntries(dir *fsDir, relPrefix string, blobs map[st
 			}
 			continue
 		}
-		if err := checkFileMeta(filepath.Join(dir.path, name), m); err != nil {
+		if err := checkPrivateAURRPCFile(rel, m); err != nil {
 			return err
 		}
-		data, fm, rerr := readRegularBounded(dir, name, cr.oc.MaxRecordBytes)
+		maxRecord := cr.oc.MaxRecordBytes
+		if maxRecord <= 0 || maxRecord > cacheentry.MaxEntryRecordBytes {
+			maxRecord = cacheentry.MaxEntryRecordBytes
+		}
+		data, fm, rerr := readRegularBounded(dir, name, maxRecord)
 		if errors.Is(rerr, errOversized) {
-			if err := cr.quarantineCacheItem(dir, name, rel, "oversized", sanitizeDetail(rerr.Error()), fm.size, ""); err != nil {
+			detail := sanitizeDetail(rerr.Error())
+			if maxRecord == cacheentry.MaxEntryRecordBytes && fm.size > cacheentry.MaxEntryRecordBytes {
+				detail = fmt.Sprintf("entry record exceeds %d bytes", cacheentry.MaxEntryRecordBytes)
+			}
+			if err := cr.quarantineCacheItem(dir, name, rel, "oversized", detail, fm.size, ""); err != nil {
 				return err
 			}
 			continue
@@ -4080,7 +4193,9 @@ func (cr *cacheRun) walkAURRPCEntries(dir *fsDir, relPrefix string, blobs map[st
 func cacheEntryQuarantineReason(err error) string {
 	s := err.Error()
 	switch {
-	case strings.Contains(s, "exceeds 16384"), strings.Contains(s, "entry record exceeds"), strings.Contains(s, "per-entry byte cap"):
+	case strings.Contains(s, "exceeds 16384"), strings.Contains(s, "exceeds 8388608"),
+		strings.Contains(s, "entry record exceeds"), strings.Contains(s, "entry record plus blob"),
+		strings.Contains(s, "per-entry byte cap"), strings.Contains(s, "entry size must be between"):
 		return "oversized"
 	case strings.Contains(s, "unknown field"):
 		return "unknown_field"
