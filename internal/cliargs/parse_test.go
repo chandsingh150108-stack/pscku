@@ -814,6 +814,11 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 		matrix[command] = expect{allowed: allowedBase()}
 	}
 	matrix["cache.prune"] = expect{allowed: allowedBase("--dry-run")}
+	// logs group
+	for _, command := range []string{"logs.status", "logs.show"} {
+		matrix[command] = expect{allowed: allowedBase()}
+	}
+	matrix["logs.purge"] = expect{allowed: allowedBase("--dry-run")}
 	// repair
 	matrix["repair"] = expect{allowed: allowedBase(
 		"--config", "--no-config", "--profile",
@@ -829,8 +834,8 @@ func TestApplicabilityMatrixEveryCommand(t *testing.T) {
 	}
 
 	commands := AllCommands()
-	if len(commands) != 24 {
-		t.Fatalf("command count = %d, want 24", len(commands))
+	if len(commands) != 27 {
+		t.Fatalf("command count = %d, want 27", len(commands))
 	}
 	if len(matrix) != len(commands) {
 		t.Fatalf("matrix entries = %d, want %d", len(matrix), len(commands))
@@ -1190,6 +1195,7 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 		"source.add", "source.list", "source.remove", "source.enable", "source.disable",
 		"aur.search", "aur.info", "aur.review", "aur.build", "aur.install",
 		"cache.status", "cache.verify", "cache.prune",
+		"logs.status", "logs.show", "logs.purge",
 		"repair", "doctor", "version", "help",
 	}
 	if len(commands) != len(wantCommands) {
@@ -1218,12 +1224,13 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	}
 
 	groups := AllGroups()
-	if len(groups) != 3 || groups[0].Name != "source" || groups[1].Name != "aur" || groups[2].Name != "cache" {
+	if len(groups) != 4 || groups[0].Name != "source" || groups[1].Name != "aur" || groups[2].Name != "cache" || groups[3].Name != "logs" {
 		t.Fatalf("groups = %+v", groups)
 	}
 	wantSourceSubs := []string{"source.add", "source.list", "source.remove", "source.enable", "source.disable"}
 	wantAURSubs := []string{"aur.search", "aur.info", "aur.review", "aur.build", "aur.install"}
 	wantCacheSubs := []string{"cache.status", "cache.verify", "cache.prune"}
+	wantLogsSubs := []string{"logs.status", "logs.show", "logs.purge"}
 	if !equalStrings(groups[0].Subcommands, wantSourceSubs) {
 		t.Fatalf("source subcommands = %q", groups[0].Subcommands)
 	}
@@ -1233,9 +1240,17 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	if !equalStrings(groups[2].Subcommands, wantCacheSubs) {
 		t.Fatalf("cache subcommands = %q", groups[2].Subcommands)
 	}
+	if !equalStrings(groups[3].Subcommands, wantLogsSubs) {
+		t.Fatalf("logs subcommands = %q", groups[3].Subcommands)
+	}
 	for _, token := range []string{"cache", "status", "verify", "prune"} {
 		if !strings.Contains(groups[2].Summary, token) {
 			t.Fatalf("cache group summary %q missing %q", groups[2].Summary, token)
+		}
+	}
+	for _, token := range []string{"logs", "status", "show", "purge"} {
+		if !strings.Contains(groups[3].Summary, token) {
+			t.Fatalf("logs group summary %q missing %q", groups[3].Summary, token)
 		}
 	}
 
@@ -1309,7 +1324,7 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	// Root help lists all top-level commands/groups and common options.
 	root := makeHelpTopic(nil, HelpRoot)
 	rootText = root.Text
-	for _, name := range []string{"search", "info", "install", "remove", "upgrade", "upgradeable", "list", "source", "aur", "cache", "repair", "doctor", "version", "help"} {
+	for _, name := range []string{"search", "info", "install", "remove", "upgrade", "upgradeable", "list", "source", "aur", "cache", "logs", "repair", "doctor", "version", "help"} {
 		if !strings.Contains(rootText, name) {
 			t.Fatalf("root help missing %q", name)
 		}
@@ -1378,6 +1393,22 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	for _, flag := range []string{"--config", "--no-config", "--profile", "--offline", "--root", "--source", "--yes", "--plan-digest", "--dry-run"} {
 		if strings.Contains(cacheHelp.Text, flag) {
 			t.Fatalf("cache group help should not advertise %q:\n%s", flag, cacheHelp.Text)
+		}
+	}
+	logsHelp := makeHelpTopic([]string{"logs"}, HelpGroup)
+	for _, sub := range []string{"status", "show", "purge"} {
+		if !strings.Contains(logsHelp.Text, sub) {
+			t.Fatalf("logs group help missing subcommand %q", sub)
+		}
+	}
+	for _, flag := range []string{"-h, --help", "--version", "--json", "--color", "--no-color", "--quiet", "--verbose", "--no-input"} {
+		if !strings.Contains(logsHelp.Text, flag) {
+			t.Fatalf("logs group help missing %q", flag)
+		}
+	}
+	for _, flag := range []string{"--config", "--no-config", "--profile", "--offline", "--root", "--source", "--yes", "--plan-digest", "--dry-run"} {
+		if strings.Contains(logsHelp.Text, flag) {
+			t.Fatalf("logs group help should not advertise %q:\n%s", flag, logsHelp.Text)
 		}
 	}
 
@@ -1481,6 +1512,30 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 						t.Fatalf("cache prune help includes rejected %q", flag)
 					}
 				}
+			case "logs.status", "logs.show":
+				if !strings.Contains(spaceTopic.Text, "Read-only command.") {
+					t.Fatalf("%s help should state read-only", cmd.Dotted)
+				}
+				for _, flag := range []string{"--dry-run", "--yes", "--config", "--offline", "--root", "--source", "--kind", "--commit", "--allow-network", "--key-file"} {
+					if strings.Contains(spaceTopic.Text, flag) {
+						t.Fatalf("%s help includes rejected %q", cmd.Dotted, flag)
+					}
+				}
+			case "logs.purge":
+				if !strings.Contains(spaceTopic.Text, "This command is mutating") {
+					t.Fatal("logs purge help should state mutation")
+				}
+				if !strings.Contains(spaceTopic.Text, "--dry-run") {
+					t.Fatal("logs purge help missing --dry-run")
+				}
+				if !strings.Contains(spaceTopic.Text, "defaults to No") {
+					t.Fatal("logs purge help missing default-No confirmation warning")
+				}
+				for _, flag := range []string{"--yes", "--plan-digest", "--config", "--offline", "--root", "--source", "--kind", "--commit", "--allow-network", "--key-file", "--checkpoint"} {
+					if strings.Contains(spaceTopic.Text, flag) {
+						t.Fatalf("logs purge help includes rejected %q", flag)
+					}
+				}
 			case "doctor":
 				if strings.Contains(spaceTopic.Text, "--commit") || strings.Contains(spaceTopic.Text, "--checkpoint") {
 					t.Fatal("doctor help includes unrelated local option")
@@ -1504,6 +1559,12 @@ func TestHelpMetadataAndResolver(t *testing.T) {
 	}
 	if g, ok := LookupGroup("cache"); !ok || g.Name != "cache" {
 		t.Fatalf("LookupGroup cache = %+v ok=%v", g, ok)
+	}
+	if topic, err := ResolveHelp([]string{"logs"}); err != nil || topic.Topic != "logs" || topic.Kind != HelpGroup {
+		t.Fatalf("logs group ResolveHelp = %+v err=%v", topic, err)
+	}
+	if g, ok := LookupGroup("logs"); !ok || g.Name != "logs" {
+		t.Fatalf("LookupGroup logs = %+v ok=%v", g, ok)
 	}
 }
 

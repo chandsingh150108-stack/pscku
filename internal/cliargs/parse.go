@@ -721,6 +721,31 @@ var commandSpecs = []CommandSpec{
 		Mutating: true,
 	},
 	{
+		Path:    []string{"logs", "status"},
+		Name:    "status",
+		Dotted:  "logs.status",
+		Group:   "logs",
+		Summary: "Show log layout, entry counts, and sizes read-only",
+		Usage:   "pscku logs status [options]",
+	},
+	{
+		Path:    []string{"logs", "show"},
+		Name:    "show",
+		Dotted:  "logs.show",
+		Group:   "logs",
+		Summary: "Validate and display bounded log records read-only",
+		Usage:   "pscku logs show [options]",
+	},
+	{
+		Path:     []string{"logs", "purge"},
+		Name:     "purge",
+		Dotted:   "logs.purge",
+		Group:    "logs",
+		Summary:  "Preview or confirm removal of canonical pscku log files",
+		Usage:    "pscku logs purge [--dry-run] [options]",
+		Mutating: true,
+	},
+	{
 		Path:     []string{"repair"},
 		Name:     "repair",
 		Dotted:   "repair",
@@ -766,6 +791,11 @@ var groupSpecs = []GroupSpec{
 		Name:        "cache",
 		Summary:     "Inspect, verify, or prune the pscku cache (status, verify, prune)",
 		Subcommands: []string{"cache.status", "cache.verify", "cache.prune"},
+	},
+	{
+		Name:        "logs",
+		Summary:     "Inspect or purge pscku user logs (status, show, purge)",
+		Subcommands: []string{"logs.status", "logs.show", "logs.purge"},
 	},
 }
 
@@ -932,6 +962,10 @@ func isCacheCommand(command string) bool {
 	return strings.HasPrefix(command, "cache.")
 }
 
+func isLogsCommand(command string) bool {
+	return strings.HasPrefix(command, "logs.")
+}
+
 func isHelpOrVersionCommand(command string) bool {
 	return command == "help" || command == "version"
 }
@@ -946,7 +980,7 @@ func applicabilityFor(optionName, command string) Applicability {
 		}
 		return ApplicabilityAllowed
 	case "--config", "--no-config", "--profile":
-		if isSourceCommand(command) || isCacheCommand(command) {
+		if isSourceCommand(command) || isCacheCommand(command) || isLogsCommand(command) {
 			return ApplicabilityUnsupported
 		}
 		if isHelpOrVersionCommand(command) {
@@ -991,7 +1025,7 @@ func applicabilityFor(optionName, command string) Applicability {
 			return ApplicabilityIgnored
 		}
 		switch command {
-		case "install", "remove", "upgrade", "cache.prune":
+		case "install", "remove", "upgrade", "cache.prune", "logs.purge":
 			return ApplicabilityAllowed
 		default:
 			return ApplicabilityUnsupported
@@ -1534,7 +1568,7 @@ func conflictPairError(a, b string) *Error {
 }
 
 func checkPreConfigPolicy(opts *Options, command string) *Error {
-	if opts.KindSet && opts.Kind == "pacman-repo" && !isCacheCommand(command) {
+	if opts.KindSet && opts.Kind == "pacman-repo" && !isCacheCommand(command) && !isLogsCommand(command) {
 		return policyError(
 			CodePolicySourceUnsupported,
 			"source kind 'pacman-repo' is recognized but unsupported in v1",
@@ -1606,6 +1640,12 @@ func unsupportedFlagHint(command, option string) string {
 			return "cache prune supports --dry-run for read-only previews and does not accept --yes"
 		}
 		return "cache subcommands accept only common presentation flags and --dry-run on cache prune"
+	}
+	if isLogsCommand(command) {
+		if command == "logs.purge" && option == "--yes" {
+			return "logs purge supports --dry-run for read-only previews; there is no unattended purge mode"
+		}
+		return "logs subcommands accept only common presentation flags and --dry-run on logs purge"
 	}
 	if isAURCommand(command) && (option == "--root" || option == "--source") {
 		return "aur commands do not accept --root or --source"
@@ -2350,7 +2390,7 @@ func topLevelRootOrder() []rootEntry {
 		}
 		if spec.Name == "repair" {
 			// Place groups before repair/doctor/version/help in contract order.
-			for _, groupName := range []string{"source", "aur", "cache"} {
+			for _, groupName := range []string{"source", "aur", "cache", "logs"} {
 				group := groupByName[groupName]
 				entries = append(entries, rootEntry{name: group.Name, summary: group.Summary, group: group})
 			}
@@ -2421,7 +2461,11 @@ func buildCommandHelp(spec *CommandSpec) string {
 		fmt.Fprintf(&b, "  %s\n\n", spec.Operands)
 	}
 	if spec.Mutating {
-		b.WriteString("Mutation:\n  This command can mutate package or pscku-owned state; use --dry-run where supported for a read-only preview.\n\n")
+		if spec.Dotted == "logs.purge" {
+			b.WriteString("Mutation:\n  This command is mutating and can unlink canonical pscku log files; --dry-run is supported for a read-only zero-write preview.\n  Interactive confirmation defaults to No; there is no unattended purge mode.\n\n")
+		} else {
+			b.WriteString("Mutation:\n  This command can mutate package or pscku-owned state; use --dry-run where supported for a read-only preview.\n\n")
+		}
 	} else {
 		b.WriteString("Mutation:\n  Read-only command.\n\n")
 	}
