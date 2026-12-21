@@ -33,11 +33,12 @@ use namespaces/tmpfs/a 30-minute timeout/artifact caps; external manifests are
 identity-only (`description:null`) and artifacts are never downloaded or
 installed; `aur install` remains fail-closed. No new `pscku.config.v1` keys are
 introduced. Normative v1 behavior remains the target where not narrowed by
-v0.3; `README.md` and `docs/usage.md` define actual v0.3 behavior; normative
-v0.3 cache/AUR/offline rules are in
+v0.3 or v0.4; `README.md` and `docs/usage.md` define actual v0.4 behavior;
+normative v0.3 cache/AUR/offline rules are in
 [`cache-offline-v0.3.md`](cache-offline-v0.3.md),
 [`cache-cli-test-v0.3.md`](cache-cli-test-v0.3.md), and the authoritative
-[`cache-audit-resolutions.md`](cache-audit-resolutions.md). Examples use
+[`cache-audit-resolutions.md`](cache-audit-resolutions.md); normative v0.4
+logging/logs rules are in the implementation notes below. Examples use
 illustrative package versions and outputs.
 
 **v0.4.0 implementation notes:** v0.4 adds the additive unprivileged `logs`
@@ -277,36 +278,58 @@ For deterministic failures, validation proceeds in this order:
    `logs`. Usage/applicability checks (`2`) precede the gate, while `logs`
    operand rejection (`2`) follows it (see [`logs-cli-v0.4.md`](logs-cli-v0.4.md)
    Section 2.3);
-3. config/environment selection and strict config loading (`3`) under the
-   admission decision from step 2;
-4. operand/argument validation (`2`); all usage validation that does not require
-   host state must pass before any host query or side effect;
-5. host/precondition checks in this order: `--root` mutation refusal
-   (`policy.root_override_denied`, `5`), offline mutation refusal
-   (`offline.refused`, `3`), unattended/non-TTY/`--no-input` package-mutation
-   refusal (`policy.unattended_unsupported`, `5`), command-specific non-package
-   confirmation checks (`consent.required` for `source remove`/`repair`;
-   `review.required` for `aur review`), unresolved-operation state
-   check (`state.unresolved_operation`, `5`), and helper/elevation/sandbox
-   capability (`elevation.unavailable`/`sandbox.unavailable`, `3`;
+3. **pre-config real package-mutation gates (before config loading and operand
+   validation):** for real (`!DryRun`) `install`/`remove`/`upgrade` only, in
+   this order: `--root` mutation refusal (`policy.root_override_denied`, `5`),
+   CLI `--offline` mutation refusal (`offline.refused`, `3`), and
+   unattended/non-TTY/`--no-input` package-mutation refusal
+   (`policy.unattended_unsupported`, `5`), followed by a missing fixed
+   elevation boundary (`elevation.unavailable`, `3`). These gates run before
+   config loading and before package operand validation, so a non-TTY
+   `install` with a missing/invalid config or missing/invalid operands
+   deterministically reports `policy.unattended_unsupported` (`5`), and
+   `--yes` does not bypass that gate. `--dry-run` skips these real-mutation
+   gates, loads config, and still validates operands before planning (so
+   `pscku --dry-run upgrade extra` reports `usage.invalid_argument`, `2`, after
+   config loading); `--root` and `--offline` remain available for read-only
+   dry-run planning;
+4. config/environment selection and strict config loading (`3`) under the
+   admission decision from step 2; for real package mutations, effective-config
+   offline refusal (`offline.refused`, `3`) is checked immediately after
+   config loading, before operand validation or planner resolution;
+5. operand/argument validation (`2`); for commands that reach it, usage
+   validation that does not require host state passes before any host query or
+   side effect; real package mutations and `logs.*` reach this step only after
+   their earlier gates;
+6. remaining host/precondition checks for commands not already gated at step 3,
+   including command-specific non-package confirmation checks
+   (`consent.required` for `source remove`/`repair`; `review.required` for
+   `aur review`), unresolved-operation state check
+   (`state.unresolved_operation`, `5`), and helper/elevation/sandbox capability
+   (`elevation.unavailable`/`sandbox.unavailable`, `3`;
    `policy.verified_staging_unavailable`, `5`). For real package mutations, the
-   unattended gate runs before config-dependent/planner resolution and any
-   provider-choice, dependency, stale-plan, or HoldPkg evaluation, and always
-   returns `policy.unattended_unsupported` (`5`), including for held removals;
-   `policy.holdpkg`/`planner.hold.refused` applies only to planner/API-level
-   noninteractive held-removal evaluation outside the CLI unattended gate;
-6. resolution, including missing packages/repositories/sources and stale/missing
+   step-3 unattended gate runs before config-dependent/planner resolution and
+   any provider-choice, dependency, stale-plan, or HoldPkg evaluation, and
+   always returns `policy.unattended_unsupported` (`5`), including for held
+   removals; `policy.holdpkg`/`planner.hold.refused` applies only to
+   planner/API-level noninteractive held-removal evaluation outside the CLI
+   unattended gate;
+7. resolution, including missing packages/repositories/sources and stale/missing
    metadata (`4`/`3`/`5`);
-7. consent, provider-choice, review, verification, plan-digest revalidation, and
+8. consent, provider-choice, review, verification, plan-digest revalidation, and
    confirmation gates (`5`);
-8. execution and post-run verification (`0`, `1`, or `130`).
+9. execution and post-run verification (`0`, `1`, or `130`).
 
 Syntax/option conflicts are always checked before loading files. The step-2
 euid-0 gate is side-effect-free and must run before config loading or operand
 processing for refused mutating/build commands, even if config or user state is
-missing, invalid, or unreadable. Fatal config/environment selection errors are
-reported before planning. Real mutations that fail step 5 never perform network
-resolution or elevation.
+missing, invalid, or unreadable. The step-3 pre-config real package-mutation
+gates likewise take precedence over config loading and operand validation;
+`--dry-run` skips them and validates operands after config loading. Fatal
+config/environment selection errors are reported before planning. Real package
+mutations that fail step 3 never read config, validate operands, or perform
+network resolution/elevation. Real mutations that fail later gates never
+perform network resolution or elevation.
 
 ## 3. Commands
 
@@ -3380,14 +3403,16 @@ executed `logs.*` commands under euid 0 fail `policy.root_execution_denied`
 - Exact human formatting, pager policy, localization, and optional future JSON
   streaming/JSON Lines event output are not v1 compatibility promises. Scripts
   must rely on the envelope, exit codes, and stable fields documented above.
-- The full v1 contract surface is not entirely implemented or verified; v0.3.0
-  implemented the narrowed subset documented in `README.md`/`docs/usage.md`
-  (including the v0.3 cache/AUR/offline contracts), and v0.4.0 is the current
-  implementation target adding the `logs` lifecycle and structured logging
-  contracts in [`logs-cli-v0.4.md`](logs-cli-v0.4.md),
-  [`logging-integration-v0.4.md`](logging-integration-v0.4.md), and
-  [`logging-test-v0.4.md`](logging-test-v0.4.md), while broader behaviors still
-  require the implementation tests described here and in those contracts,
+- The full v1 contract surface is not entirely implemented or verified; v0.4.0
+  implements the narrowed subset documented in `README.md`/`docs/usage.md`
+  (including the v0.3 cache/AUR/offline contracts and the v0.4 `logs` lifecycle
+  and structured logging contracts in
+  [`logs-cli-v0.4.md`](logs-cli-v0.4.md),
+  [`logging-integration-v0.4.md`](logging-integration-v0.4.md),
+  [`logging-architecture-v0.4.md`](logging-architecture-v0.4.md),
+  [`logging-audit-resolutions-v0.4.md`](logging-audit-resolutions-v0.4.md),
+  and [`logging-test-v0.4.md`](logging-test-v0.4.md)), while broader behaviors
+  still require the implementation tests described here and in those contracts,
   including canary-secret leakage tests for argv, stderr/stdout, JSON, logs,
   state, keyring, and cache, plus helper/TTY/unattended/plan-digest/source-
   registry/offline/cache-lifecycle/log-lifecycle/logging-integration fixtures.

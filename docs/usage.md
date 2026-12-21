@@ -267,6 +267,13 @@ pscku logs <status|show|purge> [options] [--] [operands...]
 pscku help [command...]
 ```
 
+- Built-in `--help` usage lines use a compact `[options]` placeholder rather
+  than enumerating every accepted flag (for example
+  `pscku install <target>... [options]`,
+  `pscku cache prune [--dry-run] [options]`, and
+  `pscku logs purge [--dry-run] [options]`). The per-command synopses below
+  expand commonly used flags for readability; both describe the same accepted
+  option set documented in this guide.
 - Options use `--long` names; `-h` is the only short option. Value options accept
   `--flag value` or `--flag=value`; boolean options take no value (`--json=true`
   is a usage error).
@@ -504,7 +511,7 @@ Exit statuses:
 | `0` | Success, including empty search results. | `version`, `search`, `doctor` with no error checks, `aur review` approved. |
 | `1` | Runtime/internal failure, failed package transaction, build failure, corrupt cache/state/logs, cache/logs limit/budget, or `doctor.findings`. | malformed pacman output, helper/pacman child failure, doctor error check, `build.failed`, `state.corrupt`, `cache.corrupt`, `cache.limit`, `logs.corrupt`, logs `io.error`. |
 | `2` | Usage/validation error. | unknown command/flag, missing/invalid operand, unsupported flag, invalid manifest target/term, any operand on `logs.*`. |
-| `3` | Configuration/environment/offline/elevation/source-unavailable error. | config syntax/permission/schema error, `offline.refused`, `offline.metadata_unavailable`, `source.unavailable`, `elevation.unavailable`, `sandbox.unavailable`, `environment.lock_busy` (including real `logs purge` lock wait), `environment.permission` (including unsafe logs layout/entry/lock), `environment.state_unavailable` (including unresolvable logs directory), logs `io.error`. |
+| `3` | Configuration/environment/offline/elevation/source-unavailable error. | config syntax/permission/schema error, `offline.refused`, `offline.metadata_unavailable`, `source.unavailable`, `elevation.unavailable`, `sandbox.unavailable`, `environment.lock_busy` (including real `logs purge` lock wait), `environment.permission` (including unsafe logs layout/entry/lock), `environment.state_unavailable` (including unresolvable logs directory). |
 | `4` | Not found. | `package.not_found`, `source.not_found`, `review.not_found`, `state.operation_not_found`. |
 | `5` | Policy/refusal/consent/cancellation/verification error. | `policy.*` (including `policy.root_execution_denied` for any euid-0 `logs.*`, euid-0 `cache prune`, and refused mutations), `review.required`, `consent.required` (including non-TTY/`--no-input` real `cache prune` and real `logs purge`), `cancelled` (including prune/logs-purge decline, `plan_changed`, and context cancellation), `plan.stale`, `verification.failed`, `choice.required`, `source.exists`, `helper.rejected`, `elevation.denied`. |
 

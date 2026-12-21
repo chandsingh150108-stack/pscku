@@ -181,15 +181,19 @@ in `internal/app/logs.go`), `go.mod`, `go.sum`, `docs/release/**`, `README.md`.
 
 **Test files (from `logging-test-v0.4.md` §2.1)** — new:
 `internal/logging/hardening_test.go`, `internal/logging/bounds_test.go`,
-`internal/logging/privacy_canary_test.go`;
+`internal/logging/privacy_canary_test.go`,
+`internal/logging/contract_extra_test.go`;
 `internal/logmanage/fixtures_test.go`, `limits_test.go`, `status_test.go`,
 `show_test.go`, `validation_test.go`, `purge_test.go`, `security_test.go`,
-`regression_test.go`, `concurrency_test.go`, `preview_external_test.go`;
-`internal/cliargs/logs_test.go`;
+`regression_test.go`, `concurrency_test.go`, `preview_external_test.go`,
+`contract_extra_test.go`;
+`internal/cliargs/logs_test.go`, `internal/cliargs/logs_contract_extra_test.go`;
 `internal/app/logs_test.go`, `logs_consent_test.go`, `logs_privacy_test.go`,
-`logging_integration_test.go`, `logging_failure_test.go`,
-`logging_privacy_test.go`; `internal/e2e/logs_test.go`,
-`internal/e2e/logging_test.go`. Modified:
+`logs_contract_extra_test.go`, `logging_mutate_test.go`,
+`logging_source_test.go`, `logging_aur_review_test.go`,
+`logging_aur_build_test.go`, `logging_repair_test.go`,
+`logging_integration_extra_test.go`;
+`internal/e2e/logs_test.go`, `internal/e2e/logging_test.go`. Modified:
 `internal/cliargs/parse_test.go`, `internal/logging/logging_test.go` and/or
 `regression_test.go`, `internal/repair/repair_test.go`,
 `internal/buildinfo/buildinfo_test.go`, `internal/e2e/cache_test.go`,

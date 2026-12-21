@@ -18,13 +18,14 @@ normative.
 **Related contracts:** [`logs-cli-v0.4.md`](logs-cli-v0.4.md),
 [`logging-integration-v0.4.md`](logging-integration-v0.4.md),
 [`logging-test-v0.4.md`](logging-test-v0.4.md),
+[`logging-architecture-v0.4.md`](logging-architecture-v0.4.md),
 [`cli-contract.md`](cli-contract.md),
 [`security-model.md`](security-model.md),
 [`../research/logging-privacy.md`](../research/logging-privacy.md), and
 [`../research/test-strategy.md`](../research/test-strategy.md). The v0.4
-architecture design record `logging-architecture-v0.4.md` is referenced by name
-for package-boundary context but is not present under `docs/design/` in this
-tree; this record does not link to it as a local file.
+architecture design record
+[`logging-architecture-v0.4.md`](logging-architecture-v0.4.md) is part of this
+contract set for package-boundary context and resolves under `docs/design/`.
 
 **Normative language.** MUST, MUST NOT, SHOULD, and MAY are used as in RFC
 2119. All constants, field names, tokens, byte bounds, paths, error codes,
@@ -98,8 +99,8 @@ All timestamps are UTC.
   plans.
 - Missing deterministic completion seam for the logger and missing bounded
   lock-wait/config seams for tests.
-- Missing architecture record in the tree could have left package-boundary
-  claims unsupported or broken as a relative link.
+- Package-boundary claims and relative links had to stay aligned with the
+  architecture design record.
 
 **Resolutions recorded in the revised contracts**
 
@@ -117,13 +118,14 @@ All timestamps are UTC.
   foreign, or invalid previews fail closed as `cancelled`/`plan_changed` with
   zero locks/writes/unlinks, and mutating exported summary fields cannot alter
   the executed plan (`logging-test-v0.4.md` M1/M5).
-- The absent architecture record `logging-architecture-v0.4.md` is referenced by
-  name only, not by a broken relative link.
+- Package-boundary and API details are recorded in
+  [`logging-architecture-v0.4.md`](logging-architecture-v0.4.md), which resolves
+  alongside the companion contracts.
 
 **Non-blocking follow-ups**
 
-- Adding or relocating the architecture record later would be documentation-only
-  and must not alter the normative seam spellings owned by
+- Future relocation or expansion of the architecture record would be
+  documentation-only and must not alter the normative seam spellings owned by
   `logs-cli-v0.4.md` Section 8.
 
 ## 3. S3 CLI and UX
@@ -224,10 +226,16 @@ All timestamps are UTC.
   `logging-integration-v0.4.md` Section 7.1. `.999` is canonical; `.0`, `.01`,
   `.0001`, 19-digit suffixes, compressed names, and other lookalikes are
   unknown entries, preserved untouched and never opened/validated/planned.
-- Every existing ancestor from `/` to `LogsDir` and `LogsDir` itself must be
-  real, euid-owned, `0700` with no special bits; recognized files and lock
-  sidecars are regular, euid-owned, exact `0600`, nlink `1`, no special bits,
-  dirfd-relative `O_NOFOLLOW`. Unsafe layout fails
+- Existing path components from `/` to `LogsDir` are inspected with `lstat`
+  without following symlinks; every existing component must be a real
+  directory, and any symlink or non-directory fails `logs_dir_unsafe`.
+  Non-pscku ancestors (for example `/`, `/home`, `/tmp`, `/home/<user>`) must
+  be real directories and reject group/world-write bits unless the sticky bit
+  is set; they are not required to be euid-owned or `0700`. Only
+  `<state>/pscku` when present as the immediate parent, and the final `LogsDir`
+  itself, must be real euid-owned `0700` directories with no special bits.
+  Recognized files and lock sidecars are regular, euid-owned, exact `0600`,
+  nlink `1`, no special bits, dirfd-relative `O_NOFOLLOW`. Unsafe layout fails
   `environment.permission` with exact `logs_dir_unsafe`/`entry_unsafe`/
   `lock_unsafe` reasons.
 - Streaming directory enumeration reads at most `MaxScanEntries+1 = 1025` raw
@@ -381,25 +389,30 @@ All timestamps are UTC.
 - Version/release expectations and CI/release-script checks needed to move to
   `0.4.0` with `0.4.0-dev` fallback without rewriting historical release notes.
 - Contract cross-references and relative Markdown links had to resolve within
-  the repository, while the absent architecture record must not be linked.
+  the repository, including the v0.4 architecture design record.
 - Revised docs needed to stay consistent on names, limits, error codes, and
   event allowlists.
 
 **Resolutions recorded in the revised contracts**
 
 - `logging-test-v0.4.md` Section 4.7 assigns version-sensitive updates for
-  `internal/buildinfo`, `internal/e2e/v02_contract_test.go`,
+  `internal/buildinfo/buildinfo_test.go`, `internal/e2e/v02_contract_test.go`,
   `internal/e2e/cache_test.go`, `internal/e2e/logs_test.go`,
-  `.github/workflows/ci.yml`, and `scripts/build-release.sh`: default `0.4.0`,
-  untagged/no-override fallback `0.4.0-dev`, unchanged checksum flow, and
-  historical `v0.3.0` release notes untouched.
-- Relative links across the three logging contracts and to
-  `cli-contract.md`, `security-model.md`, `cache-cli-test-v0.3.md`,
-  `cache-offline-v0.3.md`, `cache-audit-resolutions.md`,
-  `../research/logging-privacy.md`, and `../research/test-strategy.md` resolve
-  in the repository; the architecture document remains a by-name reference.
-- This appendix records the audit resolutions and links only to files present
-  in the tree.
+  `internal/e2e/logging_test.go`, `.github/workflows/ci.yml`, and
+  `scripts/build-release.sh`: default `0.4.0`, untagged/no-override fallback
+  `0.4.0-dev`, unchanged checksum flow, and historical `v0.3.0` release notes
+  untouched.
+- Relative links across the logging contracts, including
+  [`logging-architecture-v0.4.md`](logging-architecture-v0.4.md), and to
+  [`cli-contract.md`](cli-contract.md), [`security-model.md`](security-model.md),
+  [`cache-cli-test-v0.3.md`](cache-cli-test-v0.3.md),
+  [`cache-offline-v0.3.md`](cache-offline-v0.3.md),
+  [`cache-audit-resolutions.md`](cache-audit-resolutions.md),
+  [`../research/logging-privacy.md`](../research/logging-privacy.md), and
+  [`../research/test-strategy.md`](../research/test-strategy.md) resolve in the
+  repository.
+- This appendix records the audit resolutions and links to files present in the
+  tree.
 
 **Non-blocking follow-ups**
 
