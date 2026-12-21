@@ -108,20 +108,30 @@ func load(path string, strict bool) (*Config, error) {
 
 func (p *parser) parseFile(path string) error {
 	if p.depth >= maxIncludeDepth {
-		return fmt.Errorf("include depth exceeds maximum of %d", maxIncludeDepth)
+		return p.errf("include", fmt.Sprintf("include depth exceeds maximum of %d", maxIncludeDepth),
+			"include depth exceeds maximum of %d", maxIncludeDepth)
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
+		if p.strict {
+			return fmt.Errorf("resolve include path: %w", err)
+		}
 		return fmt.Errorf("resolve include path %q: %w", path, err)
 	}
 	abs = filepath.Clean(abs)
 	for _, active := range p.stack {
 		if active == abs {
+			if p.strict {
+				return p.strictSyntax("include", "include cycle detected")
+			}
 			return fmt.Errorf("include cycle detected at %q", abs)
 		}
 	}
 	f, err := os.Open(abs)
 	if err != nil {
+		if p.strict {
+			return strictIOError("open", err)
+		}
 		return fmt.Errorf("open %q: %w", abs, err)
 	}
 	defer f.Close()
@@ -152,10 +162,16 @@ func (p *parser) parseStream(r io.Reader, name, baseDir string) error {
 			continue
 		}
 		if err := p.handleLine(line, baseDir); err != nil {
+			if p.strict {
+				return err
+			}
 			return fmt.Errorf("%s:%d: %w", name, lineNo, err)
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if p.strict {
+			return strictIOError("read", err)
+		}
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
@@ -176,11 +192,11 @@ func stripInlineComment(line string) string {
 func (p *parser) handleLine(line, baseDir string) error {
 	if strings.HasPrefix(line, "[") {
 		if !strings.HasSuffix(line, "]") {
-			return fmt.Errorf("malformed section header %q", line)
+			return p.errf("config", "malformed section header", "malformed section header %q", line)
 		}
 		section := strings.TrimSpace(line[1 : len(line)-1])
 		if section == "" {
-			return errors.New("empty section name")
+			return p.errf("config", "empty section name", "empty section name")
 		}
 		if strings.EqualFold(section, "options") {
 			p.mode = modeOptions
@@ -189,7 +205,7 @@ func (p *parser) handleLine(line, baseDir string) error {
 		}
 		if p.strict {
 			if _, exists := p.repoMap[section]; exists {
-				return fmt.Errorf("duplicate repository section %q", section)
+				return p.strictSyntax("repositories", "duplicate repository section")
 			}
 		}
 		p.enterRepository(section)
@@ -198,13 +214,13 @@ func (p *parser) handleLine(line, baseDir string) error {
 
 	key, value, hasValue := splitEntry(line)
 	if key == "" {
-		return fmt.Errorf("missing key in %q", line)
+		return p.errf("config", "missing key", "missing key in %q", line)
 	}
 	value = strings.TrimSpace(value)
 
 	if strings.EqualFold(key, "Include") {
 		if !hasValue || value == "" {
-			return errors.New("Include requires a path")
+			return p.errf("config", "Include requires a path", "Include requires a path")
 		}
 		return p.handleInclude(value, baseDir)
 	}
@@ -215,7 +231,7 @@ func (p *parser) handleLine(line, baseDir string) error {
 	case modeRepo:
 		return p.applyRepository(p.repoIdx, key, value, hasValue)
 	default:
-		return fmt.Errorf("entry %q appears before any section", key)
+		return p.errf("config", "entry appears before any section", "entry %q appears before any section", key)
 	}
 }
 
@@ -255,11 +271,11 @@ func (p *parser) handleInclude(value, baseDir string) error {
 	if strings.ContainsAny(pattern, "*?[") {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
-			return fmt.Errorf("invalid Include glob %q: %w", value, err)
+			return p.errf("config", "invalid Include glob", "invalid Include glob %q: %w", value, err)
 		}
 		if len(matches) == 0 {
 			if p.strict {
-				return errors.New("Include glob matched no files")
+				return p.strictSyntax("config", "Include glob matched no files")
 			}
 			return nil
 		}
@@ -278,61 +294,61 @@ func (p *parser) applyOption(key, value string, hasValue bool) error {
 	switch strings.ToLower(key) {
 	case "architecture":
 		if !hasValue {
-			return errors.New("Architecture requires a value")
+			return p.errf("architecture", "Architecture requires a value", "Architecture requires a value")
 		}
 		o.Architecture = append(o.Architecture, strings.Fields(value)...)
 	case "rootdir":
-		if err := requireValue("RootDir", hasValue); err != nil {
+		if err := p.requireValue("config", "RootDir", hasValue); err != nil {
 			return err
 		}
 		o.RootDir = value
 	case "dbpath":
-		if err := requireValue("DBPath", hasValue); err != nil {
+		if err := p.requireValue("db_path", "DBPath", hasValue); err != nil {
 			return err
 		}
 		o.DBPath = value
 	case "cachedir":
-		if err := requireValue("CacheDir", hasValue); err != nil {
+		if err := p.requireValue("config", "CacheDir", hasValue); err != nil {
 			return err
 		}
 		o.CacheDir = value
 	case "gpgdir":
-		if err := requireValue("GPGDir", hasValue); err != nil {
+		if err := p.requireValue("config", "GPGDir", hasValue); err != nil {
 			return err
 		}
 		o.GPGDir = value
 	case "logfile":
-		if err := requireValue("LogFile", hasValue); err != nil {
+		if err := p.requireValue("config", "LogFile", hasValue); err != nil {
 			return err
 		}
 		o.LogFile = value
 	case "hookdir":
-		if err := requireValue("HookDir", hasValue); err != nil {
+		if err := p.requireValue("config", "HookDir", hasValue); err != nil {
 			return err
 		}
 		o.HookDir = value
 	case "color":
-		v, err := parseBoolOption("Color", value, hasValue)
+		v, err := p.parseBoolOption("Color", value, hasValue)
 		if err != nil {
 			return err
 		}
 		o.Color = v
 	case "paralleldownloads":
-		if err := requireValue("ParallelDownloads", hasValue); err != nil {
+		if err := p.requireValue("config", "ParallelDownloads", hasValue); err != nil {
 			return err
 		}
 		n, err := strconv.Atoi(strings.TrimSpace(value))
 		if err != nil || n < 0 {
-			return fmt.Errorf("invalid ParallelDownloads value %q", value)
+			return p.errf("config", "invalid ParallelDownloads value", "invalid ParallelDownloads value %q", value)
 		}
 		o.ParallelDownloads = n
 	case "siglevel":
 		if !hasValue {
-			return errors.New("SigLevel requires a value")
+			return p.errf("config", "SigLevel requires a value", "SigLevel requires a value")
 		}
 		o.SigLevel = append(o.SigLevel, strings.Fields(value)...)
 	case "checkspace":
-		v, err := parseBoolOption("CheckSpace", value, hasValue)
+		v, err := p.parseBoolOption("CheckSpace", value, hasValue)
 		if err != nil {
 			return err
 		}
@@ -348,17 +364,17 @@ func (p *parser) applyRepository(idx int, key, value string, hasValue bool) erro
 	switch strings.ToLower(key) {
 	case "server":
 		if !hasValue || value == "" {
-			return errors.New("Server requires a value")
+			return p.errf("repositories", "Server requires a value", "Server requires a value")
 		}
 		r.Servers = append(r.Servers, value)
 	case "siglevel":
 		if !hasValue {
-			return errors.New("SigLevel requires a value")
+			return p.errf("repositories", "SigLevel requires a value", "SigLevel requires a value")
 		}
 		r.SigLevel = append(r.SigLevel, strings.Fields(value)...)
 	case "usage":
 		if !hasValue {
-			return errors.New("Usage requires a value")
+			return p.errf("repositories", "Usage requires a value", "Usage requires a value")
 		}
 		r.Usage = append(r.Usage, strings.Fields(value)...)
 	default:
@@ -367,19 +383,19 @@ func (p *parser) applyRepository(idx int, key, value string, hasValue bool) erro
 	return nil
 }
 
-func requireValue(key string, hasValue bool) error {
+func (p *parser) requireValue(field, key string, hasValue bool) error {
 	if !hasValue {
-		return fmt.Errorf("%s requires a value", key)
+		return p.errf(field, key+" requires a value", "%s requires a value", key)
 	}
 	return nil
 }
 
-func parseBoolOption(key, value string, hasValue bool) (bool, error) {
+func (p *parser) parseBoolOption(key, value string, hasValue bool) (bool, error) {
 	if !hasValue {
 		return true, nil
 	}
 	if strings.TrimSpace(value) == "" {
-		return false, fmt.Errorf("invalid %s value %q", key, value)
+		return false, p.errf("config", "invalid "+key+" value", "invalid %s value %q", key, value)
 	}
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "true", "yes", "on", "1":
@@ -387,7 +403,7 @@ func parseBoolOption(key, value string, hasValue bool) (bool, error) {
 	case "false", "no", "off", "0":
 		return false, nil
 	default:
-		return false, fmt.Errorf("invalid %s value %q", key, value)
+		return false, p.errf("config", "invalid "+key+" value", "invalid %s value %q", key, value)
 	}
 }
 

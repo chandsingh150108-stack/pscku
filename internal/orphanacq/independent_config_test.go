@@ -3,6 +3,8 @@ package orphanacq
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -320,5 +322,116 @@ func TestIndependentResolveConfigAdaptationMappingAndFingerprint(t *testing.T) {
 		if a.ConfigFingerprint == b.ConfigFingerprint {
 			t.Fatalf("ConfigFingerprint unchanged by IgnorePkg: %q", a.ConfigFingerprint)
 		}
+	})
+}
+
+func TestIndependentResolveConfigRealLoadStrictClassification(t *testing.T) {
+	write := func(t *testing.T, dir, name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return path
+	}
+
+	syntaxCases := []struct {
+		name       string
+		content    string
+		wantReason string
+		wantField  string
+		secrets    []string
+	}{
+		{
+			name:       "unmatched include glob",
+			content:    "[options]\nArchitecture = x86_64\nInclude = none/*IND_SECRET_GLOB.conf\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "config",
+			secrets:    []string{"IND_SECRET_GLOB"},
+		},
+		{
+			name:       "duplicate repository section",
+			content:    "[options]\nArchitecture = x86_64\n[IND_SECRET_REPO]\n[IND_SECRET_REPO]\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "repositories",
+			secrets:    []string{"IND_SECRET_REPO"},
+		},
+		{
+			name:       "malformed syntax",
+			content:    "[options]\nArchitecture = x86_64\n[IND_SECRET_UNTERM\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "config",
+			secrets:    []string{"IND_SECRET_UNTERM"},
+		},
+		{
+			name:       "relative dbpath",
+			content:    "[options]\nArchitecture = x86_64\nDBPath = relative/IND_SECRET_DB\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "db_path",
+			secrets:    []string{"IND_SECRET_DB"},
+		},
+		{
+			name:       "missing architecture",
+			content:    "[options]\nDBPath = /var/lib/pacman\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "architecture",
+		},
+		{
+			name:       "bad holdpkg invalid",
+			content:    "[options]\nArchitecture = x86_64\nHoldPkg = [IND_SECRET_HOLD\n",
+			wantReason: "invalid_holdpkg_pattern",
+			wantField:  "HoldPkg",
+			secrets:    []string{"IND_SECRET_HOLD"},
+		},
+		{
+			name:       "bad holdpkg unsupported",
+			content:    "[options]\nArchitecture = x86_64\nHoldPkg = [^IND_SECRET_HOLD]\n",
+			wantReason: "unsupported_holdpkg_pattern",
+			wantField:  "HoldPkg",
+			secrets:    []string{"IND_SECRET_HOLD"},
+		},
+	}
+	for _, tc := range syntaxCases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := write(t, t.TempDir(), "pacman.conf", tc.content)
+			resolved, err := ResolveConfig(func() (*pacmanconf.Config, error) {
+				return pacmanconf.LoadStrict(path)
+			})
+			ae := indRequireAcqError(t, err, "config.syntax", tc.wantReason)
+			indAssertZeroResolved(t, resolved)
+			if ae.Field != tc.wantField {
+				t.Fatalf("Field = %q, want %q", ae.Field, tc.wantField)
+			}
+			indAssertNoLeak(t, err, append(tc.secrets, path)...)
+			if resolved.Architecture != "" || len(resolved.AllowedArchitectures) != 0 {
+				t.Fatalf("host/default architecture substituted: %#v", resolved)
+			}
+		})
+	}
+
+	t.Run("missing config file maps config.unreadable", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "IND_SECRET_MISSING.conf")
+		resolved, err := ResolveConfig(func() (*pacmanconf.Config, error) {
+			return pacmanconf.LoadStrict(path)
+		})
+		indRequireAcqError(t, err, "config.unreadable", "pacman_config_unreadable")
+		indAssertZeroResolved(t, resolved)
+		indAssertNoLeak(t, err, "IND_SECRET_MISSING", path)
+	})
+
+	t.Run("config read failure maps config.unreadable", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "IND_SECRET_DIR")
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		resolved, err := ResolveConfig(func() (*pacmanconf.Config, error) {
+			return pacmanconf.LoadStrict(path)
+		})
+		indRequireAcqError(t, err, "config.unreadable", "pacman_config_unreadable")
+		indAssertZeroResolved(t, resolved)
+		indAssertNoLeak(t, err, "IND_SECRET_DIR", path)
 	})
 }

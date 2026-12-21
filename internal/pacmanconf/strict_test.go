@@ -1,6 +1,8 @@
 package pacmanconf
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -242,6 +244,159 @@ func TestLoadStrictIncludeCycleAndDepthStillError(t *testing.T) {
 		}
 		if _, err := LoadStrict(filepath.Join(dir, "f0.conf")); err == nil || !strings.Contains(err.Error(), "depth") {
 			t.Fatalf("LoadStrict error = %v, want depth error", err)
+		}
+	})
+}
+
+func requireStrictSyntaxError(t *testing.T, err error, wantReason string) *StrictSyntaxError {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected strict syntax error, got nil")
+	}
+	if !errors.Is(err, ErrStrictSyntax) {
+		t.Fatalf("error %v does not wrap ErrStrictSyntax", err)
+	}
+	var se *StrictSyntaxError
+	if !errors.As(err, &se) || se == nil {
+		t.Fatalf("error type = %T (%v), want *StrictSyntaxError", err, err)
+	}
+	if wantReason != "" && se.Reason != wantReason {
+		t.Fatalf("Reason = %q, want %q", se.Reason, wantReason)
+	}
+	if se.Field == "" || len(se.Field) > maxStrictTokenBytes {
+		t.Fatalf("Field = %q, want bounded token", se.Field)
+	}
+	if se.Reason == "" || len(se.Reason) > maxStrictTokenBytes {
+		t.Fatalf("Reason = %q, want bounded token", se.Reason)
+	}
+	if msg := err.Error(); msg == "" || len(msg) > maxStrictMessageBytes {
+		t.Fatalf("error message length = %d (%q), want 1..%d", len(msg), msg, maxStrictMessageBytes)
+	}
+	if strings.ContainsAny(err.Error(), "\n\r\x00") {
+		t.Fatalf("error contains control character: %q", err.Error())
+	}
+	return se
+}
+
+func TestLoadStrictTypedSyntaxErrorClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		content    string
+		wantReason string
+		wantField  string
+		secrets    []string
+	}{
+		{
+			name:       "unmatched include glob",
+			content:    "[options]\nArchitecture = x86_64\nInclude = none/*SECRET_GLOB.conf\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "config",
+			secrets:    []string{"SECRET_GLOB"},
+		},
+		{
+			name:       "duplicate repository section",
+			content:    "[options]\nArchitecture = x86_64\n[SECRET_REPO]\n[SECRET_REPO]\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "repositories",
+			secrets:    []string{"SECRET_REPO"},
+		},
+		{
+			name:       "malformed syntax",
+			content:    "[options]\nArchitecture = x86_64\n[SECRET_UNTERM\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "config",
+			secrets:    []string{"SECRET_UNTERM"},
+		},
+		{
+			name:       "relative dbpath",
+			content:    "[options]\nArchitecture = x86_64\nDBPath = relative/SECRET_DB\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "db_path",
+			secrets:    []string{"SECRET_DB"},
+		},
+		{
+			name:       "missing architecture",
+			content:    "[options]\nDBPath = /var/lib/pacman\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "architecture",
+		},
+		{
+			name:       "empty architecture",
+			content:    "[options]\nArchitecture =\nDBPath = /var/lib/pacman\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "architecture",
+		},
+		{
+			name:       "invalid holdpkg pattern",
+			content:    "[options]\nArchitecture = x86_64\nHoldPkg = [SECRET_HOLD\n",
+			wantReason: "invalid_holdpkg_pattern",
+			wantField:  "HoldPkg",
+			secrets:    []string{"SECRET_HOLD"},
+		},
+		{
+			name:       "unsupported holdpkg pattern",
+			content:    "[options]\nArchitecture = x86_64\nHoldPkg = [^SECRET_HOLD]\n",
+			wantReason: "unsupported_holdpkg_pattern",
+			wantField:  "HoldPkg",
+			secrets:    []string{"SECRET_HOLD"},
+		},
+		{
+			name:       "malformed include glob",
+			content:    "[options]\nArchitecture = x86_64\nInclude = [SECRET_GLOB\n",
+			wantReason: "pacman_config_syntax",
+			wantField:  "config",
+			secrets:    []string{"SECRET_GLOB"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pacman.conf")
+			writeFile(t, path, tc.content)
+			_, err := LoadStrict(path)
+			se := requireStrictSyntaxError(t, err, tc.wantReason)
+			if se.Field != tc.wantField {
+				t.Fatalf("Field = %q, want %q", se.Field, tc.wantField)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("strict error leaked raw input %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadStrictIOFailuresRemainUnclassified(t *testing.T) {
+	t.Run("missing file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "SECRET_MISSING.conf")
+		_, err := LoadStrict(path)
+		if err == nil {
+			t.Fatal("LoadStrict accepted missing file")
+		}
+		var se *StrictSyntaxError
+		if errors.As(err, &se) || errors.Is(err, ErrStrictSyntax) {
+			t.Fatalf("missing file classified as strict syntax: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET_MISSING") {
+			t.Fatalf("strict open error leaked path: %v", err)
+		}
+	})
+
+	t.Run("read failure", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "SECRET_DIR")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		_, err := LoadStrict(dir)
+		if err == nil {
+			t.Fatal("LoadStrict accepted directory as config")
+		}
+		var se *StrictSyntaxError
+		if errors.As(err, &se) || errors.Is(err, ErrStrictSyntax) {
+			t.Fatalf("read failure classified as strict syntax: %v", err)
+		}
+		if strings.Contains(err.Error(), "SECRET_DIR") {
+			t.Fatalf("strict read error leaked path: %v", err)
 		}
 	})
 }

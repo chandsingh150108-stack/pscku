@@ -58,8 +58,9 @@ type Result struct {
 
 // ResolveConfig performs strict orphan config resolution/adaptation:
 //   - calls load (must be the app injected LoadOrphanConfig or LoadStrict default);
-//   - rejects nil loader/error/nil config as config.unreadable (no synthetic
-//     default repos/RootDir/DBPath/HoldPkg);
+//   - maps pacmanconf.StrictSyntaxError to config.syntax with a bounded
+//     no-secret field/reason; other loader errors and nil loader/config map
+//     config.unreadable (no synthetic default repos/RootDir/DBPath/HoldPkg);
 //   - uses strict orphan validation and plannerbridge adaptation; maps
 //     config.syntax/config.unreadable;
 //   - validates HoldPkg via orphan.CompileHoldPatterns/caps (config.syntax);
@@ -70,7 +71,22 @@ func ResolveConfig(load LoadConfigFunc) (plannerbridge.ResolvedConfig, error) {
 		return plannerbridge.ResolvedConfig{}, configUnreadableError()
 	}
 	cfg, err := load()
-	if err != nil || cfg == nil {
+	if err != nil {
+		var strictErr *pacmanconf.StrictSyntaxError
+		if errors.As(err, &strictErr) && strictErr != nil {
+			reason := reasonConfigSyntax
+			if token := boundedErrorToken(strictErr.Reason); token != "" {
+				reason = token
+			}
+			field := "config"
+			if token := boundedErrorToken(strictErr.Field); token != "" {
+				field = token
+			}
+			return plannerbridge.ResolvedConfig{}, configSyntaxError(reason, field)
+		}
+		return plannerbridge.ResolvedConfig{}, configUnreadableError()
+	}
+	if cfg == nil {
 		return plannerbridge.ResolvedConfig{}, configUnreadableError()
 	}
 	if cfg.Options.DBPath != "" {

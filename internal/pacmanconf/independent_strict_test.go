@@ -1,6 +1,7 @@
 package pacmanconf
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,6 +43,13 @@ func indStrictRequireError(t *testing.T, err error, wantSubstring string) {
 	}
 	if len(err.Error()) > 16384 {
 		t.Fatalf("error length %d is not bounded: %q", len(err.Error()), err.Error())
+	}
+	if !errors.Is(err, ErrStrictSyntax) {
+		t.Fatalf("error = %v does not wrap ErrStrictSyntax", err)
+	}
+	var se *StrictSyntaxError
+	if !errors.As(err, &se) || se == nil {
+		t.Fatalf("error type = %T (%v), want *StrictSyntaxError", err, err)
 	}
 }
 
@@ -538,5 +546,36 @@ func TestIndependentStrictErrorsBoundedNoSecretEcho(t *testing.T) {
 				t.Fatalf("error contains control characters: %q", err.Error())
 			}
 		})
+	}
+}
+
+func TestIndependentStrictIOErrorsUnclassified(t *testing.T) {
+	secret := "INDEP_IO_SECRET_93"
+	missing := filepath.Join(t.TempDir(), secret+".conf")
+	_, err := LoadStrict(missing)
+	if err == nil {
+		t.Fatal("LoadStrict accepted missing file")
+	}
+	var se *StrictSyntaxError
+	if errors.As(err, &se) || errors.Is(err, ErrStrictSyntax) {
+		t.Fatalf("missing file classified as strict syntax: %v", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("strict open error echoed path secret: %v", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), secret+"_dir")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	_, err = LoadStrict(dir)
+	if err == nil {
+		t.Fatal("LoadStrict accepted directory")
+	}
+	if errors.As(err, &se) || errors.Is(err, ErrStrictSyntax) {
+		t.Fatalf("read error classified as strict syntax: %v", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("strict read error echoed path secret: %v", err)
 	}
 }

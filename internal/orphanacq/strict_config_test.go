@@ -307,13 +307,125 @@ Server = https://example.org/$repo/os/$arch
 		}
 	})
 
-	t.Run("strict loader failure maps config.unreadable", func(t *testing.T) {
+	t.Run("strict loader syntax failures map config.syntax", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			content    string
+			wantReason string
+			wantField  string
+			secrets    []string
+		}{
+			{
+				name:       "unmatched include glob",
+				content:    "[options]\nArchitecture = x86_64\nInclude = none/*SECRET_GLOB.conf\n",
+				wantReason: "pacman_config_syntax",
+				wantField:  "config",
+				secrets:    []string{"SECRET_GLOB"},
+			},
+			{
+				name:       "duplicate repository section",
+				content:    "[options]\nArchitecture = x86_64\n[SECRET_REPO]\n[SECRET_REPO]\n",
+				wantReason: "pacman_config_syntax",
+				wantField:  "repositories",
+				secrets:    []string{"SECRET_REPO"},
+			},
+			{
+				name:       "malformed syntax",
+				content:    "[options]\nArchitecture = x86_64\n[SECRET_UNTERM\n",
+				wantReason: "pacman_config_syntax",
+				wantField:  "config",
+				secrets:    []string{"SECRET_UNTERM"},
+			},
+			{
+				name:       "relative dbpath",
+				content:    "[options]\nArchitecture = x86_64\nDBPath = relative/SECRET_DB\n",
+				wantReason: "pacman_config_syntax",
+				wantField:  "db_path",
+				secrets:    []string{"SECRET_DB"},
+			},
+			{
+				name:       "missing architecture",
+				content:    "[options]\nDBPath = /var/lib/pacman\n",
+				wantReason: "pacman_config_syntax",
+				wantField:  "architecture",
+			},
+			{
+				name:       "empty architecture",
+				content:    "[options]\nArchitecture =\nDBPath = /var/lib/pacman\n",
+				wantReason: "pacman_config_syntax",
+				wantField:  "architecture",
+			},
+			{
+				name:       "invalid holdpkg",
+				content:    "[options]\nArchitecture = x86_64\nHoldPkg = [SECRET_HOLD\n",
+				wantReason: "invalid_holdpkg_pattern",
+				wantField:  "HoldPkg",
+				secrets:    []string{"SECRET_HOLD"},
+			},
+			{
+				name:       "unsupported holdpkg",
+				content:    "[options]\nArchitecture = x86_64\nHoldPkg = [^SECRET_HOLD]\n",
+				wantReason: "unsupported_holdpkg_pattern",
+				wantField:  "HoldPkg",
+				secrets:    []string{"SECRET_HOLD"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := strictConfigFile(t, t.TempDir(), "pacman.conf", tc.content)
+				resolved, err := ResolveConfig(func() (*pacmanconf.Config, error) {
+					return pacmanconf.LoadStrict(path)
+				})
+				ae := requireAcqError(t, err, "config.syntax", tc.wantReason)
+				if ae.Field != tc.wantField {
+					t.Fatalf("Field = %q, want %q", ae.Field, tc.wantField)
+				}
+				if !reflect.DeepEqual(ae.Details, map[string]any{"operation": "remove", "reason": tc.wantReason}) {
+					t.Fatalf("details = %#v", ae.Details)
+				}
+				if resolved.Schema != "" || resolved.Root.DBPath != "" || len(resolved.OfficialRepos) != 0 {
+					t.Fatalf("failed resolution returned partial config: %#v", resolved)
+				}
+				for _, secret := range tc.secrets {
+					if strings.Contains(err.Error(), secret) {
+						t.Fatalf("error leaked raw config %q: %v", secret, err)
+					}
+					if strings.Contains(fmtDetails(ae.Details), secret) || strings.Contains(ae.Subject, secret) {
+						t.Fatalf("error leaked raw config %q: %#v", secret, ae)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("strict loader IO failures map config.unreadable", func(t *testing.T) {
 		dir := t.TempDir()
-		path := strictConfigFile(t, dir, "pacman.conf", "[options]\nArchitecture = x86_64\nInclude = none/*.conf\n")
-		_, err := ResolveConfig(func() (*pacmanconf.Config, error) {
-			return pacmanconf.LoadStrict(path)
+		missing := filepath.Join(dir, "SECRET_MISSING.conf")
+		resolved, err := ResolveConfig(func() (*pacmanconf.Config, error) {
+			return pacmanconf.LoadStrict(missing)
+		})
+		ae := requireAcqError(t, err, "config.unreadable", "pacman_config_unreadable")
+		if resolved.Schema != "" || resolved.Root.DBPath != "" || len(resolved.OfficialRepos) != 0 {
+			t.Fatalf("failed resolution returned partial config: %#v", resolved)
+		}
+		if strings.Contains(err.Error(), "SECRET_MISSING") || strings.Contains(fmtDetails(ae.Details), "SECRET_MISSING") {
+			t.Fatalf("error leaked path: %v / %#v", err, ae)
+		}
+
+		readDir := filepath.Join(dir, "SECRET_READ_DIR")
+		if err := os.MkdirAll(readDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		resolved, err = ResolveConfig(func() (*pacmanconf.Config, error) {
+			return pacmanconf.LoadStrict(readDir)
 		})
 		requireAcqError(t, err, "config.unreadable", "pacman_config_unreadable")
+		if resolved.Schema != "" || resolved.Root.DBPath != "" || len(resolved.OfficialRepos) != 0 {
+			t.Fatalf("failed resolution returned partial config: %#v", resolved)
+		}
+		if strings.Contains(err.Error(), "SECRET_READ_DIR") {
+			t.Fatalf("error leaked path: %v", err)
+		}
 	})
 }
 
