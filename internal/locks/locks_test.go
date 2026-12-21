@@ -626,11 +626,12 @@ func TestOrderingValidationAndOrderedAcquisition(t *testing.T) {
 		{"txn", []LockRequest{req(ClassTransaction, Exclusive, txn)}},
 		{"txn-global", []LockRequest{req(ClassTransaction, Exclusive, txn), req(ClassCacheMaintenance, Shared, global)}},
 		{"txn-global-state", []LockRequest{req(ClassTransaction, Exclusive, txn), req(ClassCacheMaintenance, Shared, global), req(ClassState, Exclusive, state)}},
+		{"exclusive-global-with-inner", []LockRequest{req(ClassCacheMaintenance, Exclusive, global), req(ClassState, Exclusive, state)}},
+		{"shared-inner", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassState, Shared, state)}},
 		{"global-exclusive", []LockRequest{req(ClassCacheMaintenance, Exclusive, global)}},
 		{"global-shared", []LockRequest{req(ClassCacheMaintenance, Shared, global)}},
 		{"global-state", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassState, Exclusive, state)}},
 		{"global-resource", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassCacheResource, Exclusive, resource)}},
-		{"global-source", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassSourceRefresh, Exclusive, source)}},
 	}
 	for _, tc := range valid {
 		if err := ValidateOrder(tc.reqs); err != nil {
@@ -646,7 +647,7 @@ func TestOrderingValidationAndOrderedAcquisition(t *testing.T) {
 		{"inner-state-first", []LockRequest{req(ClassState, Exclusive, state)}},
 		{"inner-resource-first", []LockRequest{req(ClassCacheResource, Exclusive, resource)}},
 		{"two-inners", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassState, Exclusive, state), req(ClassCacheResource, Exclusive, resource)}},
-		{"exclusive-global-with-inner", []LockRequest{req(ClassCacheMaintenance, Exclusive, global), req(ClassState, Exclusive, state)}},
+		{"global-source", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassSourceRefresh, Exclusive, source)}},
 		{"txn-then-state", []LockRequest{req(ClassTransaction, Exclusive, txn), req(ClassState, Exclusive, state)}},
 		{"txn-then-exclusive-global", []LockRequest{req(ClassTransaction, Exclusive, txn), req(ClassCacheMaintenance, Exclusive, global)}},
 		{"txn-two-inners", []LockRequest{req(ClassTransaction, Exclusive, txn), req(ClassCacheMaintenance, Shared, global), req(ClassState, Exclusive, state), req(ClassCacheResource, Exclusive, resource)}},
@@ -654,7 +655,6 @@ func TestOrderingValidationAndOrderedAcquisition(t *testing.T) {
 		{"build-txn", []LockRequest{req(ClassBuild, Exclusive, build), req(ClassTransaction, Exclusive, txn)}},
 		{"global-then-build", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassBuild, Exclusive, build)}},
 		{"global-then-txn", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassTransaction, Exclusive, txn)}},
-		{"shared-inner", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassState, Shared, state)}},
 		{"shared-resource", []LockRequest{req(ClassCacheMaintenance, Shared, global), req(ClassCacheResource, Shared, resource)}},
 		{"shared-txn", []LockRequest{req(ClassTransaction, Shared, txn)}},
 		{"shared-build", []LockRequest{req(ClassBuild, Shared, build)}},

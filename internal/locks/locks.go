@@ -22,17 +22,21 @@
 // *UnavailableError wrapping ErrUnavailable and fail closed.
 //
 // Lock ordering for the cache/state/transaction/build families is documented in
-// docs/design/transaction-planner.md section 12.6 and
-// docs/research/pacman-locking.md section 7.2. AcquireOrdered validates and
-// enforces that ordering:
+// docs/design/cache-audit-resolutions.md sections 1.2 and 1.4. AcquireOrdered
+// validates and enforces that ordering:
 //
 //   - Build gate and transaction gate are standalone top-level locks.
-//   - The normal cache/state family acquires the shared cache-maintenance lock
-//     first, then at most one inner cache-resource, source-refresh, or state
-//     lock.
-//   - Safe GC/reset acquires only the exclusive cache-maintenance lock.
+//   - The cache-maintenance family acquires the shared or exclusive
+//     cache-maintenance lock first, then at most one inner cache-resource or
+//     state lock.
 //   - While holding the transaction gate, the only permitted nesting is one
-//     short shared cache-maintenance lock plus one inner lock.
+//     shared cache-maintenance lock plus one inner lock.
+//   - A per-source refresh lock is acquired alone, or exclusively before an
+//     exclusive cache-maintenance lock; it is never an inner lock.
+//
+// Read-only callers use AcquireExisting, which opens only an existing lock and
+// never creates directories or lock files. AcquireInExistingRoot creates a lock
+// file only inside an already-existing private root.
 //
 // Path helpers derive the documented lock locations. Keys derived from a DBPath
 // or pkgbase are SHA-256 hex digests so untrusted text never becomes a path
@@ -76,6 +80,8 @@ var (
 	ErrInvalidPath = errors.New("locks: invalid lock path")
 	// ErrUnsafe matches unsafe lock files or parent directories.
 	ErrUnsafe = errors.New("locks: unsafe lock file or directory")
+	// ErrAbsent reports that an existing-only lock path is absent.
+	ErrAbsent = errors.New("locks: lock absent")
 )
 
 // Mode selects shared or exclusive locking.
@@ -268,9 +274,16 @@ const (
 // Manager resolves documented pscku lock paths under injected cache and state
 // home roots. Tests inject temporary roots; production uses NewFromEnv.
 type Manager struct {
-	cacheHome string
-	stateHome string
+	cacheDir  string
+	stateDir  string
+	cacheBase string
+	stateBase string
 	flockFn   func(fd int, how int) error
+
+	// nowFn and sleepFn are unexported test seams for bounded waits. Nil uses
+	// the wall clock and sleepContext.
+	nowFn   func() time.Time
+	sleepFn func(ctx context.Context, d time.Duration) error
 }
 
 // New creates a Manager rooted at absolute cacheHome and stateHome paths. It
@@ -285,7 +298,33 @@ func New(cacheHome, stateHome string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{cacheHome: c, stateHome: s, flockFn: syscall.Flock}, nil
+	return &Manager{
+		cacheDir:  filepath.Join(c, "pscku", "v1"),
+		stateDir:  filepath.Join(s, "pscku", "v1"),
+		cacheBase: c,
+		stateBase: s,
+		flockFn:   syscall.Flock,
+	}, nil
+}
+
+// NewRoots constructs a Manager from already-resolved absolute v1 roots
+// (<cache>/pscku/v1 and <state>/pscku/v1). It performs no filesystem I/O.
+func NewRoots(cacheDir, stateDir string) (*Manager, error) {
+	c, err := cleanRoot("cacheDir", cacheDir)
+	if err != nil {
+		return nil, err
+	}
+	s, err := cleanRoot("stateDir", stateDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{
+		cacheDir:  c,
+		stateDir:  s,
+		cacheBase: c,
+		stateBase: s,
+		flockFn:   syscall.Flock,
+	}, nil
 }
 
 func cleanRoot(name, root string) (string, error) {
@@ -337,12 +376,12 @@ func NewFromEnv() (*Manager, error) {
 
 // CacheDir returns the pscku v1 cache root.
 func (m *Manager) CacheDir() string {
-	return filepath.Join(m.cacheHome, "pscku", "v1")
+	return m.cacheDir
 }
 
 // StateDir returns the pscku v1 durable state root.
 func (m *Manager) StateDir() string {
-	return filepath.Join(m.stateHome, "pscku", "v1")
+	return m.stateDir
 }
 
 // GlobalMaintenancePath returns $XDG_CACHE_HOME/pscku/v1/.lock.
@@ -482,29 +521,43 @@ func validatePkgbase(s string) error {
 	return nil
 }
 
-// validateLockPath validates that path is a clean absolute path inside one of
-// the manager's pscku-owned roots, is not named db.lck, and returns the root
-// whose private directory chain must be prepared.
-func (m *Manager) validateLockPath(path string) (string, error) {
+// ownedLockPath validates that path is a clean absolute path inside one of the
+// manager's pscku-owned roots, is not named db.lck, and returns the owned v1
+// root containing it and the root-relative path.
+func (m *Manager) ownedLockPath(path string) (string, string, error) {
 	if path == "" || strings.IndexByte(path, 0) >= 0 {
-		return "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: lock path is empty or contains NUL", ErrInvalidPath)}
+		return "", "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: lock path is empty or contains NUL", ErrInvalidPath)}
 	}
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: lock path must be clean and absolute", ErrInvalidPath)}
+		return "", "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: lock path must be clean and absolute", ErrInvalidPath)}
 	}
 	if filepath.Base(path) == "db.lck" {
-		return "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: refusing to touch pacman lock file db.lck", ErrInvalidPath)}
+		return "", "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: refusing to touch pacman lock file db.lck", ErrInvalidPath)}
 	}
-	cacheDir := m.CacheDir()
-	stateDir := m.StateDir()
-	switch {
-	case within(cacheDir, path):
-		return m.cacheHome, nil
-	case within(stateDir, path):
-		return m.stateHome, nil
-	default:
-		return "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: lock path must be inside %q or %q", ErrInvalidPath, cacheDir, stateDir)}
+	for _, root := range []string{m.cacheDir, m.stateDir} {
+		if within(root, path) {
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return "", "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: resolve lock path %q under %q: %v", ErrInvalidPath, path, root, err)}
+			}
+			return root, rel, nil
+		}
 	}
+	return "", "", &UnavailableError{Path: path, Err: fmt.Errorf("%w: lock path must be inside %q or %q", ErrInvalidPath, m.cacheDir, m.stateDir)}
+}
+
+// validateLockPath validates that path is a clean absolute path inside one of
+// the manager's pscku-owned roots, is not named db.lck, and returns the base
+// whose private directory chain must be prepared by create-capable acquisition.
+func (m *Manager) validateLockPath(path string) (string, error) {
+	root, _, err := m.ownedLockPath(path)
+	if err != nil {
+		return "", err
+	}
+	if root == m.cacheDir {
+		return m.cacheBase, nil
+	}
+	return m.stateBase, nil
 }
 
 func within(base, path string) bool {
@@ -619,19 +672,9 @@ func (m *Manager) acquire(ctx context.Context, path string, mode Mode, opts Opti
 	if !mode.valid() {
 		return nil, &UnavailableError{Purpose: purpose, Path: path, Err: fmt.Errorf("%w: invalid lock mode %d", ErrInvalidPath, int(mode))}
 	}
-	start := time.Now()
-	busyErr := func(cause error) *BusyError {
-		return &BusyError{
-			Purpose: purpose,
-			Path:    path,
-			Mode:    mode,
-			Waited:  time.Since(start),
-			Cause:   cause,
-		}
-	}
-
+	start := m.currentTime()
 	if err := ctx.Err(); err != nil {
-		return nil, busyErr(err)
+		return nil, m.busyError(purpose, path, mode, start, err)
 	}
 
 	root, err := m.validateLockPath(path)
@@ -672,6 +715,48 @@ func (m *Manager) acquire(ctx context.Context, path string, mode Mode, opts Opti
 		return fail(&UnavailableError{Purpose: purpose, Path: path, Err: fmt.Errorf("%w: %q has group/other permissions (%04o), want 0600", ErrUnsafe, path, perm)})
 	}
 
+	if err := m.lockFD(ctx, int(f.Fd()), path, mode, purpose, opts, start); err != nil {
+		return fail(err)
+	}
+
+	return &Lock{file: f, path: path, mode: mode, purpose: purpose}, nil
+}
+
+func (m *Manager) currentTime() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *Manager) sleepCtx(ctx context.Context, d time.Duration) error {
+	if m.sleepFn != nil {
+		return m.sleepFn(ctx, d)
+	}
+	return sleepContext(ctx, d)
+}
+
+func (m *Manager) busyError(purpose, path string, mode Mode, start time.Time, cause error) *BusyError {
+	return &BusyError{
+		Purpose: purpose,
+		Path:    path,
+		Mode:    mode,
+		Waited:  m.currentTime().Sub(start),
+		Cause:   cause,
+	}
+}
+
+// lockFD performs a nonblocking flock attempt, retrying under the bounded wait
+// from Options.Wait and/or a context deadline. It never sleeps unboundedly and
+// never removes the lock file.
+func (m *Manager) lockFD(ctx context.Context, fd int, path string, mode Mode, purpose string, opts Options, start time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return m.busyError(purpose, path, mode, start, err)
+	}
+	busyErr := func(cause error) *BusyError {
+		return m.busyError(purpose, path, mode, start, cause)
+	}
+
 	var waitDeadline time.Time
 	hasWaitDeadline := false
 	if opts.Wait > 0 {
@@ -691,43 +776,40 @@ func (m *Manager) acquire(ctx context.Context, path string, mode Mode, opts Opti
 		how = syscall.LOCK_EX | syscall.LOCK_NB
 	}
 
-	fd := int(f.Fd())
 	first := true
 	for {
 		if cerr := ctx.Err(); cerr != nil {
-			return fail(busyErr(cerr))
+			return busyErr(cerr)
 		}
-		if !first && hasWaitDeadline && !time.Now().Before(waitDeadline) {
-			return fail(busyErr(nil))
+		if !first && hasWaitDeadline && !m.currentTime().Before(waitDeadline) {
+			return busyErr(nil)
 		}
 		err := m.tryFlock(fd, how)
 		if err == nil {
-			break
+			return nil
 		}
 		if isWouldBlock(err) {
 			if !canWait {
-				return fail(busyErr(nil))
+				return busyErr(nil)
 			}
 			first = false
 			delay := poll
 			if hasWaitDeadline {
-				remaining := time.Until(waitDeadline)
+				remaining := waitDeadline.Sub(m.currentTime())
 				if remaining <= 0 {
-					return fail(busyErr(nil))
+					return busyErr(nil)
 				}
 				if delay > remaining {
 					delay = remaining
 				}
 			}
-			if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
-				return fail(busyErr(sleepErr))
+			if sleepErr := m.sleepCtx(ctx, delay); sleepErr != nil {
+				return busyErr(sleepErr)
 			}
 			continue
 		}
-		return fail(&UnavailableError{Purpose: purpose, Path: path, Err: err})
+		return &UnavailableError{Purpose: purpose, Path: path, Err: err}
 	}
-
-	return &Lock{file: f, path: path, mode: mode, purpose: purpose}, nil
 }
 
 func (m *Manager) tryFlock(fd int, how int) error {
@@ -811,7 +893,7 @@ func (c Class) String() string {
 }
 
 func isInnerClass(c Class) bool {
-	return c == ClassCacheResource || c == ClassSourceRefresh || c == ClassState
+	return c == ClassCacheResource || c == ClassState
 }
 
 // LockRequest is one lock in an ordered acquisition plan.
@@ -822,21 +904,22 @@ type LockRequest struct {
 	Options Options
 }
 
-// ValidateOrder checks the documented short-lock ordering without touching the
-// filesystem. Valid sequences are:
+// ValidateOrder checks the documented acquisition ordering without touching the
+// filesystem. Valid plans are exactly:
 //
-//	[build gate]
-//	[transaction gate]
-//	[transaction gate, cache maintenance shared]
-//	[transaction gate, cache maintenance shared, inner]
-//	[cache maintenance exclusive]
-//	[cache maintenance shared]
-//	[cache maintenance shared, inner]
+//	[build gate exclusive]
+//	[transaction gate exclusive]
+//	[transaction gate exclusive, cache-maintenance shared]
+//	[transaction gate exclusive, cache-maintenance shared, inner]
+//	[source refresh exclusive]
+//	[source refresh exclusive, cache-maintenance exclusive]
+//	[cache-maintenance shared|exclusive]
+//	[cache-maintenance shared|exclusive, inner]
 //
-// where inner is exactly one of cache resource, source refresh, or state, and
-// all non-maintenance locks are exclusive. Inner locks may not be acquired
-// without the shared maintenance outer lock, and at most one inner lock may be
-// held at a time.
+// where inner is exactly one of an exclusive cache-resource lock or a
+// shared/exclusive state lock. Inner locks are never acquired without the
+// cache-maintenance lock, at most one inner lock may be held at a time, and a
+// source-refresh lock is never an inner lock.
 func ValidateOrder(reqs []LockRequest) error {
 	if len(reqs) == 0 {
 		return fmt.Errorf("%w: no lock requests", ErrOrdering)
@@ -849,15 +932,23 @@ func ValidateOrder(reqs []LockRequest) error {
 		if !r.Mode.valid() {
 			return fmt.Errorf("%w: request %d has invalid mode %d", ErrOrdering, i, int(r.Mode))
 		}
-		if r.Path == "" {
-			return fmt.Errorf("%w: request %d has empty path", ErrOrdering, i)
+		if err := validateOrderPath(r.Path); err != nil {
+			return fmt.Errorf("%w: request %d: %v", ErrOrdering, i, err)
 		}
 		if _, dup := seen[r.Path]; dup {
 			return fmt.Errorf("%w: duplicate lock path %q", ErrOrdering, r.Path)
 		}
 		seen[r.Path] = struct{}{}
-		if r.Class != ClassCacheMaintenance && r.Mode != Exclusive {
-			return fmt.Errorf("%w: class %s requires exclusive mode", ErrOrdering, r.Class)
+		switch r.Class {
+		case ClassCacheMaintenance, ClassState:
+			// Shared and exclusive modes are possible for these classes; the
+			// plan checks below enforce where each mode is permitted.
+		case ClassCacheResource, ClassSourceRefresh, ClassBuild, ClassTransaction:
+			if r.Mode != Exclusive {
+				return fmt.Errorf("%w: class %s requires exclusive mode", ErrOrdering, r.Class)
+			}
+		default:
+			return fmt.Errorf("%w: request %d has unknown class %d", ErrOrdering, i, int(r.Class))
 		}
 	}
 
@@ -872,39 +963,78 @@ func ValidateOrder(reqs []LockRequest) error {
 		if len(reqs) == 1 {
 			return nil
 		}
-		if len(reqs) < 2 || len(reqs) > 3 {
+		if len(reqs) > 3 {
 			return fmt.Errorf("%w: under the transaction gate only one shared cache-maintenance lock plus at most one inner lock is allowed", ErrOrdering)
 		}
 		if reqs[1].Class != ClassCacheMaintenance || reqs[1].Mode != Shared {
 			return fmt.Errorf("%w: lock nested under transaction gate must be shared cache-maintenance", ErrOrdering)
 		}
-		if len(reqs) == 3 && !isInnerClass(reqs[2].Class) {
-			return fmt.Errorf("%w: lock %s cannot be nested under shared cache-maintenance for a transaction gate", ErrOrdering, reqs[2].Class)
+		if len(reqs) == 2 {
+			return nil
+		}
+		return validateInnerLock(reqs[2], "transaction gate")
+	case ClassSourceRefresh:
+		if len(reqs) == 1 {
+			return nil
+		}
+		if len(reqs) != 2 || reqs[1].Class != ClassCacheMaintenance || reqs[1].Mode != Exclusive {
+			return fmt.Errorf("%w: source-refresh may only be followed by an exclusive cache-maintenance lock", ErrOrdering)
 		}
 		return nil
 	case ClassCacheMaintenance:
-		if first.Mode == Exclusive {
-			if len(reqs) != 1 {
-				return fmt.Errorf("%w: exclusive cache-maintenance (GC/recovery/reset) acquires no inner locks", ErrOrdering)
+		if first.Mode == Exclusive && len(reqs) > 1 {
+			if !isInnerClass(reqs[1].Class) {
+				return fmt.Errorf("%w: lock %s cannot be nested under cache-maintenance", ErrOrdering, reqs[1].Class)
 			}
-			return nil
 		}
 		if len(reqs) == 1 {
 			return nil
 		}
 		if len(reqs) > 2 {
-			return fmt.Errorf("%w: at most one inner lock may be held with shared cache-maintenance", ErrOrdering)
+			return fmt.Errorf("%w: at most one inner lock may be held with cache-maintenance", ErrOrdering)
 		}
-		if !isInnerClass(reqs[1].Class) {
-			return fmt.Errorf("%w: lock %s cannot be nested under shared cache-maintenance", ErrOrdering, reqs[1].Class)
-		}
-		return nil
+		return validateInnerLock(reqs[1], "cache-maintenance")
 	default:
 		if isInnerClass(first.Class) {
-			return fmt.Errorf("%w: inner lock %s requires shared cache-maintenance first", ErrOrdering, first.Class)
+			return fmt.Errorf("%w: inner lock %s requires cache-maintenance first", ErrOrdering, first.Class)
 		}
 		return fmt.Errorf("%w: unsupported first lock class %s", ErrOrdering, first.Class)
 	}
+}
+
+func validateOrderPath(path string) error {
+	if path == "" {
+		return errors.New("empty lock path")
+	}
+	if strings.IndexByte(path, 0) >= 0 {
+		return errors.New("lock path contains NUL")
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("lock path %q is not absolute", path)
+	}
+	if filepath.Clean(path) != path {
+		return fmt.Errorf("lock path %q is not clean", path)
+	}
+	if path == string(filepath.Separator) {
+		return errors.New("lock path must not be the filesystem root")
+	}
+	if filepath.Base(path) == "db.lck" {
+		return errors.New("refusing to touch pacman lock file db.lck")
+	}
+	return nil
+}
+
+func validateInnerLock(r LockRequest, outer string) error {
+	if !isInnerClass(r.Class) {
+		return fmt.Errorf("%w: lock %s cannot be nested under %s cache-maintenance", ErrOrdering, r.Class, outer)
+	}
+	if r.Class == ClassCacheResource && r.Mode != Exclusive {
+		return fmt.Errorf("%w: cache-resource inner lock requires exclusive mode", ErrOrdering)
+	}
+	if r.Class == ClassState && !r.Mode.valid() {
+		return fmt.Errorf("%w: invalid inner state lock mode", ErrOrdering)
+	}
+	return nil
 }
 
 // AcquireOrdered validates reqs and acquires the locks in the given order. If a
