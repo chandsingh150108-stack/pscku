@@ -107,20 +107,31 @@ func SnapshotFromRecords(src SnapshotSource) (Snapshot, error) {
 		return Snapshot{}, graphLimitError()
 	}
 
-	packages := make([]Package, 0, len(src.Records))
-	seen := make(map[string]struct{}, len(src.Records))
-	for _, rec := range src.Records {
+	// Process records in deterministic raw-Name order without mutating src.
+	records := append([]pacparse.InfoRecord(nil), src.Records...)
+	sort.SliceStable(records, func(i, j int) bool { return records[i].Name < records[j].Name })
+
+	// Detect duplicate raw package names deterministically (smallest duplicated
+	// name) before field-order-dependent validation failures.
+	for i := 1; i < len(records); i++ {
+		if records[i].Name == records[i-1].Name {
+			return Snapshot{}, metadataError("Name", records[i].Name)
+		}
+	}
+
+	packages := make([]Package, 0, len(records))
+	relationTotal := 0
+	for _, rec := range records {
 		pkg, err := PackageFromInfo(rec)
 		if err != nil {
 			return Snapshot{}, err
 		}
-		if _, dup := seen[pkg.Name]; dup {
-			return Snapshot{}, metadataError("Name", pkg.Name)
-		}
-		seen[pkg.Name] = struct{}{}
 		packages = append(packages, pkg)
+		relationTotal += len(pkg.Depends) + len(pkg.OptionalDeps) + len(pkg.Provides)
 	}
-	sort.Slice(packages, func(i, j int) bool { return packages[i].Name < packages[j].Name })
+	if relationTotal > MaxRelationEntriesTotal {
+		return Snapshot{}, graphLimitError()
+	}
 
 	syncNames, err := normalizeSyncNames(src.SyncNames)
 	if err != nil {
@@ -162,20 +173,9 @@ func SnapshotFromRecords(src SnapshotSource) (Snapshot, error) {
 }
 
 // NormalizePolicy validates and canonicalizes a Policy without mutating p.
+// Validation matches CLI step 9: every raw occurrence is classified first,
+// then occurrence-count, raw-byte, distinct-name caps and deduplication.
 func NormalizePolicy(p Policy) (Policy, error) {
-	if len(p.Keep) > MaxKeepOccurrences {
-		return Policy{}, keepArgumentError(reasonTooManyValues, 0)
-	}
-	totalBytes := 0
-	for _, name := range p.Keep {
-		totalBytes += len(name)
-		if totalBytes > MaxKeepRawBytes {
-			return Policy{}, keepArgumentError(reasonValueBytesExceeded, 0)
-		}
-	}
-
-	seen := make(map[string]struct{}, len(p.Keep))
-	unique := make([]string, 0, len(p.Keep))
 	for i, name := range p.Keep {
 		if name == "" || containsControlOrInvalidUTF8(name) {
 			return Policy{}, &Error{
@@ -193,6 +193,21 @@ func NormalizePolicy(p Policy) (Policy, error) {
 				Details: map[string]any{"option": "--keep", "value_index": i + 1},
 			}
 		}
+	}
+	if len(p.Keep) > MaxKeepOccurrences {
+		return Policy{}, keepArgumentError(reasonTooManyValues, 0)
+	}
+	totalBytes := 0
+	for _, name := range p.Keep {
+		totalBytes += len(name)
+		if totalBytes > MaxKeepRawBytes {
+			return Policy{}, keepArgumentError(reasonValueBytesExceeded, 0)
+		}
+	}
+
+	seen := make(map[string]struct{}, len(p.Keep))
+	unique := make([]string, 0, len(p.Keep))
+	for _, name := range p.Keep {
 		if _, dup := seen[name]; dup {
 			continue
 		}
@@ -252,19 +267,20 @@ func normalizeSyncNames(names []string) ([]string, *Error) {
 }
 
 func normalizeHoldPkg(patterns []string) ([]string, *Error) {
-	if _, err := CompileHoldPatterns(patterns); err != nil {
+	ordered := append([]string(nil), patterns...)
+	sort.Strings(ordered)
+	if _, err := CompileHoldPatterns(ordered); err != nil {
 		return nil, asOrphanError(err)
 	}
-	seen := make(map[string]struct{}, len(patterns))
-	out := make([]string, 0, len(patterns))
-	for _, pattern := range patterns {
+	seen := make(map[string]struct{}, len(ordered))
+	out := make([]string, 0, len(ordered))
+	for _, pattern := range ordered {
 		if _, dup := seen[pattern]; dup {
 			continue
 		}
 		seen[pattern] = struct{}{}
 		out = append(out, pattern)
 	}
-	sort.Strings(out)
 	return out, nil
 }
 
@@ -514,5 +530,7 @@ func containsControlOrInvalidUTF8(s string) bool {
 	if !utf8.ValidString(s) {
 		return true
 	}
-	return strings.ContainsFunc(s, unicode.IsControl)
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	})
 }

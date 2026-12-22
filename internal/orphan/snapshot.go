@@ -172,15 +172,22 @@ func validateSnapshotForDigest(s Snapshot) *Error {
 	if len(s.Packages) > MaxInstalledPackages {
 		return graphLimitError()
 	}
-	seen := make(map[string]struct{}, len(s.Packages))
-	for _, pkg := range s.Packages {
+	pkgs := append([]Package(nil), s.Packages...)
+	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Name < pkgs[j].Name })
+	for i := 1; i < len(pkgs); i++ {
+		if pkgs[i].Name == pkgs[i-1].Name {
+			return metadataError("Name", pkgs[i].Name)
+		}
+	}
+	relationTotal := 0
+	for _, pkg := range pkgs {
 		if e := validatePackageFields(pkg); e != nil {
 			return e
 		}
-		if _, dup := seen[pkg.Name]; dup {
-			return metadataError("Name", pkg.Name)
-		}
-		seen[pkg.Name] = struct{}{}
+		relationTotal += len(pkg.Depends) + len(pkg.OptionalDeps) + len(pkg.Provides)
+	}
+	if relationTotal > MaxRelationEntriesTotal {
+		return graphLimitError()
 	}
 	if _, e := normalizeSyncNames(s.SyncNames); e != nil {
 		return e

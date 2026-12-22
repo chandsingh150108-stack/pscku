@@ -36,6 +36,7 @@ const (
 	MaxHoldPatternBytes      = 256
 	MaxHoldTotalPatternBytes = 4096
 	MaxHoldMatchWork         = 67108864
+	MaxDependencyMatchWork   = 67108864
 )
 
 type InstallReason = pacparse.InstallReason

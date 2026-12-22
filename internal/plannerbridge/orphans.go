@@ -296,6 +296,9 @@ func diagnosticFromOrphanError(oe *orphan.Error) Diagnostic {
 		if reason != "" {
 			details["reason"] = reason
 		}
+		if field := safeOrphanToken(oe.Field); field != "" {
+			details["field"] = field
+		}
 		message = "invalid orphan configuration"
 		hint = "fix pacman.conf configuration and replan"
 	case "planner.package.not_found":

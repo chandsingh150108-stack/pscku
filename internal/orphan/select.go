@@ -127,14 +127,62 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 
 	// Build required-dependency edges q -> r for every installed satisfier r
 	// of every dep d in q.Depends. Edges are unique per ordered package pair.
+	// Deterministically pre-check total satisfier candidate scan work for every
+	// unique dependency key before scanning providers, so over-budget inputs fail
+	// closed without performing prior scans. Packages are sorted and deps are
+	// visited in input order.
+	workCheck := newDependencyMatchBudget()
+	workKeys := make(map[dependencyMatchKey]struct{})
+	chargeDependencyWork := func(name, constraint string) error {
+		key := dependencyMatchKey{name: name, constraint: constraint}
+		if _, seen := workKeys[key]; seen {
+			return nil
+		}
+		workKeys[key] = struct{}{}
+		litIdx, hasLit := literal[name]
+		provIdxs := providers[name]
+		candidates := len(provIdxs)
+		if hasLit {
+			pos := sort.SearchInts(provIdxs, litIdx)
+			if pos >= len(provIdxs) || provIdxs[pos] != litIdx {
+				candidates++
+			}
+		}
+		if !workCheck.add(int64(candidates)) {
+			return graphLimitError()
+		}
+		return nil
+	}
+	for _, pkg := range pkgs {
+		for _, dep := range pkg.Depends {
+			if err := chargeDependencyWork(dep.Name, dep.Constraint); err != nil {
+				return Selection{}, err
+			}
+		}
+	}
+	for _, pkg := range pkgs {
+		for _, opt := range pkg.OptionalDeps {
+			if err := chargeDependencyWork(opt.Name, opt.Constraint); err != nil {
+				return Selection{}, err
+			}
+		}
+	}
+
 	adj := make([][]int, n)
 	requiredByIdx := make([][]int, n)
 	seen := make([]int, n)
 	edgeCount := 0
+	satisfierCache := make(map[dependencyMatchKey][]int)
+	matchBudget := newDependencyMatchBudget()
 	satisfiers := func(dep Dependency) ([]int, error) {
+		key := dependencyMatchKey{name: dep.Name, constraint: dep.Constraint}
+		if sat, ok := satisfierCache[key]; ok {
+			return sat, nil
+		}
 		litIdx, hasLit := literal[dep.Name]
 		provIdxs := providers[dep.Name]
 		if !hasLit && len(provIdxs) == 0 {
+			satisfierCache[key] = nil
 			return nil, nil
 		}
 		candidates := make([]int, 0, 1+len(provIdxs))
@@ -143,13 +191,20 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 		}
 		candidates = append(candidates, provIdxs...)
 		sort.Ints(candidates)
-		out := make([]int, 0, len(candidates))
+		uniqueCandidates := candidates[:0]
 		prev := -1
 		for _, idx := range candidates {
 			if idx == prev {
 				continue
 			}
 			prev = idx
+			uniqueCandidates = append(uniqueCandidates, idx)
+		}
+		if !matchBudget.add(int64(len(uniqueCandidates))) {
+			return nil, graphLimitError()
+		}
+		out := make([]int, 0, len(uniqueCandidates))
+		for _, idx := range uniqueCandidates {
 			ok, _, satErr := Satisfies(pkgs[idx], dep)
 			if satErr != nil {
 				return nil, satErr
@@ -158,13 +213,20 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 				out = append(out, idx)
 			}
 		}
+		satisfierCache[key] = out
 		return out, nil
 	}
 
 	for q, pkg := range pkgs {
 		gen := q + 1
 		qadj := make([]int, 0)
+		appliedDepends := make(map[dependencyMatchKey]struct{}, len(pkg.Depends))
 		for _, dep := range pkg.Depends {
+			key := dependencyMatchKey{name: dep.Name, constraint: dep.Constraint}
+			if _, dup := appliedDepends[key]; dup {
+				continue
+			}
+			appliedDepends[key] = struct{}{}
 			sat, satErr := satisfiers(dep)
 			if satErr != nil {
 				return Selection{}, satErr
@@ -192,7 +254,13 @@ func Select(s Snapshot, p Policy) (Selection, error) {
 	// satisfied by each installed package. Descriptions never participate.
 	optionalOwners := make([][]string, n)
 	for _, pkg := range pkgs {
+		appliedOptional := make(map[dependencyMatchKey]struct{}, len(pkg.OptionalDeps))
 		for _, opt := range pkg.OptionalDeps {
+			key := dependencyMatchKey{name: opt.Name, constraint: opt.Constraint}
+			if _, dup := appliedOptional[key]; dup {
+				continue
+			}
+			appliedOptional[key] = struct{}{}
 			sat, satErr := satisfiers(Dependency{Name: opt.Name, Constraint: opt.Constraint})
 			if satErr != nil {
 				return Selection{}, satErr
@@ -512,12 +580,13 @@ func validateSnapshotForSelection(s Snapshot) ([]Package, []string, error) {
 	}
 	pkgs := append([]Package(nil), s.Packages...)
 	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Name < pkgs[j].Name })
-
-	relationTotal := 0
-	for i, pkg := range pkgs {
-		if i > 0 && pkg.Name == pkgs[i-1].Name {
-			return nil, nil, metadataError("Name", pkg.Name)
+	for i := 1; i < len(pkgs); i++ {
+		if pkgs[i].Name == pkgs[i-1].Name {
+			return nil, nil, metadataError("Name", pkgs[i].Name)
 		}
+	}
+	relationTotal := 0
+	for _, pkg := range pkgs {
 		if e := validatePackageFields(pkg); e != nil {
 			return nil, nil, e
 		}
@@ -706,6 +775,31 @@ const (
 	jsonProvenanceOptional     = `,"optional_owners":`
 	jsonObjectEnd              = `}`
 )
+
+type dependencyMatchKey struct {
+	name       string
+	constraint string
+}
+
+// dependencyMatchBudget bounds deterministic satisfier candidate scans.
+type dependencyMatchBudget struct {
+	used  int64
+	limit int64
+}
+
+func newDependencyMatchBudget() dependencyMatchBudget {
+	return dependencyMatchBudget{limit: int64(MaxDependencyMatchWork)}
+}
+
+// add charges n scans and reports whether the budget remains within its limit.
+// It is overflow-safe for arbitrary non-negative or hostile inputs.
+func (b *dependencyMatchBudget) add(n int64) bool {
+	if n < 0 || b.used < 0 || b.limit < 0 || b.used > b.limit || n > b.limit-b.used {
+		return false
+	}
+	b.used += n
+	return true
+}
 
 // selectionOutputBudget accumulates JSON-encoded bytes consumed while
 // materializing selection DTOs and fails closed once the fixed cap is reached.
