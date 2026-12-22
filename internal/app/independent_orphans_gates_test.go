@@ -519,6 +519,7 @@ func TestIndependentOrphanConfigAndRootGates(t *testing.T) {
 			name       string
 			cfg        func(t *testing.T, db string) *pacmanconf.Config
 			wantReason string
+			wantField  string
 		}{
 			{
 				name: "missing Architecture",
@@ -528,6 +529,7 @@ func TestIndependentOrphanConfigAndRootGates(t *testing.T) {
 					return cfg
 				},
 				wantReason: "pacman_config_syntax",
+				wantField:  "architecture",
 			},
 			{
 				name: "relative DBPath",
@@ -537,6 +539,7 @@ func TestIndependentOrphanConfigAndRootGates(t *testing.T) {
 					return cfg
 				},
 				wantReason: "pacman_config_syntax",
+				wantField:  "db_path",
 			},
 			{
 				name: "duplicate repositories",
@@ -544,6 +547,7 @@ func TestIndependentOrphanConfigAndRootGates(t *testing.T) {
 					return orphanConfigFixture(t, db, []string{"core", "core"})
 				},
 				wantReason: "pacman_config_syntax",
+				wantField:  "repositories",
 			},
 			{
 				name: "invalid HoldPkg pattern",
@@ -551,6 +555,7 @@ func TestIndependentOrphanConfigAndRootGates(t *testing.T) {
 					return orphanConfigFixture(t, db, []string{"core"}, "[")
 				},
 				wantReason: "invalid_holdpkg_pattern",
+				wantField:  "HoldPkg",
 			},
 		}
 		for _, tc := range cases {
@@ -567,6 +572,7 @@ func TestIndependentOrphanConfigAndRootGates(t *testing.T) {
 				independentRequireDetails(t, env, map[string]any{
 					"operation": "remove",
 					"reason":    tc.wantReason,
+					"field":     tc.wantField,
 				})
 				p.requireQuiescent(t, before, 1, 0)
 			})

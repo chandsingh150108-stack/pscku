@@ -522,6 +522,11 @@ func mapOrphanAcqError(err error) *appFailure {
 	if _, ok := details["operation"]; !ok {
 		details["operation"] = "remove"
 	}
+	if code == errs.CodeConfigSyntax {
+		if field := closedOrphanTokenValue(ae.Field); field != "" {
+			details["field"] = field
+		}
+	}
 	message := "orphan acquisition failed"
 	hint := ""
 	switch code {
@@ -721,11 +726,15 @@ func mapOrphanTypedFailure(typed *plannerbridge.TypedError) *appFailure {
 		if reason == "" {
 			reason = "pacman_config_syntax"
 		}
+		details := map[string]any{"operation": "remove", "reason": reason}
+		if field := closedOrphanToken(diag.Details, "field"); field != "" {
+			details["field"] = field
+		}
 		return newFailure(
 			errs.CodeConfigSyntax,
 			"orphan configuration is invalid",
 			"fix the host pacman configuration",
-			map[string]any{"operation": "remove", "reason": reason},
+			details,
 			errs.ExitConfig,
 		)
 	case errs.CodeCancelled:
@@ -765,7 +774,14 @@ func closedOrphanToken(details map[string]any, key string) string {
 		return ""
 	}
 	value, ok := details[key].(string)
-	if !ok || value == "" || len(value) > 64 {
+	if !ok {
+		return ""
+	}
+	return closedOrphanTokenValue(value)
+}
+
+func closedOrphanTokenValue(value string) string {
+	if value == "" || len(value) > 64 {
 		return ""
 	}
 	for i := 0; i < len(value); i++ {
@@ -791,7 +807,22 @@ func newOrphanPromptWriter(w io.Writer) *orphanPromptWriter {
 }
 
 func (p *orphanPromptWriter) Write(b []byte) (int, error) {
+	if p == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if p.w == nil {
+		p.markWritten()
+		return 0, io.ErrClosedPipe
+	}
 	n, err := p.w.Write(b)
-	p.once.Do(func() { close(p.written) })
+	p.markWritten()
 	return n, err
+}
+
+func (p *orphanPromptWriter) markWritten() {
+	p.once.Do(func() {
+		if p.written != nil {
+			close(p.written)
+		}
+	})
 }

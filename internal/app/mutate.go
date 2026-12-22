@@ -718,7 +718,13 @@ func (a *App) cmdOrphanRemove(ctx context.Context, inv *invocation, command stri
 	}
 	first := a.buildPlan(ctx, inv, req, command, &preConfig)
 	if first.failure != nil {
+		if ctx.Err() != nil && first.failure.err.Code != errs.CodeCancelled {
+			return outcome{fail: mapError(ctx.Err())}
+		}
 		return outcome{fail: first.failure}
+	}
+	if err := ctx.Err(); err != nil {
+		return outcome{fail: mapError(err)}
 	}
 	if first.plan == nil || first.selection == nil {
 		return outcome{fail: newFailure(errs.CodeRuntimeError, "orphan planner returned no plan", "re-run the command", nil, errs.ExitRuntime)}
@@ -775,6 +781,9 @@ func (a *App) cmdOrphanRemove(ctx context.Context, inv *invocation, command stri
 		}
 		return outcome{fail: orphanRevalidationFailedFailure(command, plan.PlanDigest, second.failure)}
 	}
+	if err := ctx.Err(); err != nil {
+		return outcome{fail: mapError(err)}
+	}
 	if second.plan == nil || second.selection == nil {
 		return outcome{fail: orphanRevalidationFailedFailure(command, plan.PlanDigest, nil)}
 	}
@@ -794,8 +803,11 @@ func (a *App) confirmOrphan(ctx context.Context, opts cliargs.Options, prompt st
 		return false, err
 	}
 	env := a.ttyEnv(opts)
-	promptWriter := newOrphanPromptWriter(env.Stderr)
-	env.Stderr = promptWriter
+	var promptWriter *orphanPromptWriter
+	if env.Stderr != nil {
+		promptWriter = newOrphanPromptWriter(env.Stderr)
+		env.Stderr = promptWriter
+	}
 	type promptResult struct {
 		ok  bool
 		err error
@@ -815,9 +827,11 @@ func (a *App) confirmOrphan(ctx context.Context, opts cliargs.Options, prompt st
 		// Wait for any in-flight prompt write to finish so cancellation never
 		// races with later stderr error emission. A blocked stdin read remains
 		// isolated in the prompt goroutine and performs no further writes.
-		select {
-		case <-promptWriter.written:
-		case <-done:
+		if promptWriter != nil {
+			select {
+			case <-promptWriter.written:
+			case <-done:
+			}
 		}
 		return false, ctx.Err()
 	}

@@ -30,52 +30,61 @@ func TestBugfixStrictConfigErrorMappingRealLoadStrict(t *testing.T) {
 		name       string
 		content    string
 		wantReason string
+		wantField  string
 		secrets    []string
 	}{
 		{
 			name:       "unmatched include",
 			content:    "[options]\nArchitecture = x86_64\nInclude = none/*APP_SECRET_GLOB.conf\n",
 			wantReason: "pacman_config_syntax",
+			wantField:  "config",
 			secrets:    []string{"APP_SECRET_GLOB"},
 		},
 		{
 			name:       "duplicate repo",
 			content:    "[options]\nArchitecture = x86_64\n[APP_SECRET_REPO]\n[APP_SECRET_REPO]\n",
 			wantReason: "pacman_config_syntax",
+			wantField:  "repositories",
 			secrets:    []string{"APP_SECRET_REPO"},
 		},
 		{
 			name:       "malformed syntax",
 			content:    "[options]\nArchitecture = x86_64\n[APP_SECRET_SECTION\n",
 			wantReason: "pacman_config_syntax",
+			wantField:  "config",
 			secrets:    []string{"APP_SECRET_SECTION"},
 		},
 		{
 			name:       "relative dbpath",
 			content:    "[options]\nArchitecture = x86_64\nDBPath = relative/APP_SECRET_DB\n",
 			wantReason: "pacman_config_syntax",
+			wantField:  "db_path",
 			secrets:    []string{"APP_SECRET_DB"},
 		},
 		{
 			name:       "missing architecture",
 			content:    "[options]\nDBPath = /var/lib/pacman\n",
 			wantReason: "pacman_config_syntax",
+			wantField:  "architecture",
 		},
 		{
 			name:       "empty architecture",
 			content:    "[options]\nArchitecture =\nDBPath = /var/lib/pacman\n",
 			wantReason: "pacman_config_syntax",
+			wantField:  "architecture",
 		},
 		{
 			name:       "invalid holdpkg",
 			content:    "[options]\nArchitecture = x86_64\nHoldPkg = [APP_SECRET_HOLD\n",
 			wantReason: "invalid_holdpkg_pattern",
+			wantField:  "HoldPkg",
 			secrets:    []string{"APP_SECRET_HOLD"},
 		},
 		{
 			name:       "unsupported holdpkg",
 			content:    "[options]\nArchitecture = x86_64\nHoldPkg = [^APP_SECRET_HOLD]\n",
 			wantReason: "unsupported_holdpkg_pattern",
+			wantField:  "HoldPkg",
 			secrets:    []string{"APP_SECRET_HOLD"},
 		},
 	}
@@ -94,6 +103,7 @@ func TestBugfixStrictConfigErrorMappingRealLoadStrict(t *testing.T) {
 			independentRequireDetails(t, env, map[string]any{
 				"operation": "remove",
 				"reason":    tc.wantReason,
+				"field":     tc.wantField,
 			})
 			for _, secret := range append(tc.secrets, path) {
 				if strings.Contains(out, secret) || strings.Contains(errOut, secret) {

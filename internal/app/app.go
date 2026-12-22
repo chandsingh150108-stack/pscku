@@ -334,11 +334,15 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 			preWarnings = append(preWarnings, jsonout.Warning{Code: warning.Code, Message: warning.Message})
 		}
 		if isPackageMutation(res.Command) && !opts.DryRun && invEffectiveOffline(opts, eff) {
-			return a.emit(res.Command, opts, eff, outcome{fail: newFailure(
+			refused := outcome{fail: newFailure(
 				errs.CodeOfflineRefused,
 				"real package mutations are refused in offline mode",
 				"run online, or use --dry-run with cached metadata",
-				map[string]any{"operation": res.Command, "offline": true}, -1)})
+				map[string]any{"operation": res.Command, "offline": true}, -1)}
+			if len(preWarnings) > 0 {
+				refused.warnings = append([]jsonout.Warning(nil), preWarnings...)
+			}
+			return a.emit(res.Command, opts, eff, refused)
 		}
 	}
 
