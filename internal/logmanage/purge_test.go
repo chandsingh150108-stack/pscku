@@ -636,8 +636,19 @@ func TestPurgePreFirstUnlinkDriftZeroUnlinks(t *testing.T) {
 		}},
 		{"identity drift", func(t *testing.T, logsDir string) {
 			p := filepath.Join(logsDir, "pscku.log.1")
-			data, _ := os.ReadFile(p)
-			_ = os.Remove(p)
+			// Keep the original inode allocated so the replacement cannot reuse it.
+			old, err := os.Open(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Close()
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
 			writeLog(t, logsDir, "pscku.log.1", data)
 		}},
 		{"mode drift", func(t *testing.T, logsDir string) {

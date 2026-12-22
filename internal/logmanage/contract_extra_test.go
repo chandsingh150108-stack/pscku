@@ -1884,6 +1884,12 @@ func TestContractExtraPurgePreFirstUnlinkPlanChanged(t *testing.T) {
 		preview := cxPreviewOK(t, logsDir, Limits{})
 
 		lockPath := filepath.Join(logsDir, "pscku.log.lock")
+		// Keep the original inode allocated so the replacement cannot reuse it.
+		oldLock, err := os.Open(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oldLock.Close()
 		if err := os.Remove(lockPath); err != nil {
 			t.Fatal(err)
 		}

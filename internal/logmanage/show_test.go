@@ -308,6 +308,12 @@ func TestShowRaceFaultsAndCancellation(t *testing.T) {
 		_, _, logsDir := makeLogsLayout(t, true)
 		writeLog(t, logsDir, "pscku.log", []byte(appStartLine(1)))
 		target := filepath.Join(logsDir, "pscku.log")
+		// Keep the original inode allocated so the replacement cannot reuse it.
+		orig, err := os.Open(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer orig.Close()
 		base := cache.DefaultFSOps()
 		origOpen := base.OpenAt
 		swapped := false
