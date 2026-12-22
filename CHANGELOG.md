@@ -47,11 +47,21 @@ unverified boundaries, and full limitations.
   `pacman -Slq --color never` (production `LimitedExecRunner` fixed
   `/usr/bin/pacman`, `cwd` `/`, stdin `nil`, `LC_ALL=C`/`LANG=C` only, bounded
   output/deadlines/cleanup); read-only fd-based no-follow preflight of local/sync
-  DBs and `ALPM_DB_VERSION`; non-empty-stderr/nonzero-exit fail-closed query
-  handling; strict config/preflight/parser error mappings; parser caps/record/
-  backup/install-reason rules; pure deterministic graph/protection/ordering;
-  protected explicit/`--keep`/`HoldPkg`/foreign/optional roots; all-satisfier
-  version-aware `provides` handling; self-dependency/unknown-reason/
+  DBs and `ALPM_DB_VERSION` (regular readable non-symlink file of size
+  1..32 bytes containing 1..18 decimal digits, optionally followed by exactly one
+  final LF; supported marker value `9`; malformed/19+-digit/>32-byte/extra-LF/
+  space/non-digit/missing/unsafe content fails `local_db_version_invalid`,
+  valid other integer fails `local_db_unavailable`); non-empty-stderr/nonzero-
+  exit fail-closed query handling; strict config/preflight/parser error
+  mappings; parser caps/record/backup/install-reason rules; pure deterministic
+  graph/protection/ordering; protected explicit/`--keep`/`HoldPkg`/foreign/
+  optional roots; all-satisfier version-aware `provides` handling with
+  per-unique-`(name,constraint)` satisfier caching shared by
+  `Depends`/`OptionalDeps` and duplicate-key single application; fixed
+  `MaxDependencyMatchWork = 67108864` satisfier-matching work cap
+  (`graph_limit_exceeded`, no plan) alongside `MaxHoldMatchWork`; deterministic
+  duplicate/snapshot/HoldPkg validation; snapshot/digest
+  `MaxRelationEntriesTotal` enforcement; self-dependency/unknown-reason/
   metadata/dependency-preservation/graph/target blockers; no network/sync
   refresh/DB rewrite/shell/durable keep store.
 - **Remove CLI and options** (`internal/cliargs`, `internal/app`,
@@ -60,13 +70,16 @@ unverified boundaries, and full limitations.
   `--include-optional`, repeatable `--keep <pkg>`; keep dedup/raw bounds (1024
   occurrences, 64 KiB raw bytes before dedup, 256 distinct names), empty/control
   classification (Unicode Cc/Cf controls and invalid UTF-8 fail
-  `usage.invalid_argument`; malformed names fail `usage.invalid_target` with
-  `value_index`), `too_many_values`/`value_bytes_exceeded`; deterministic
+  `usage.invalid_argument` for every occurrence before raw caps/dedup;
+  malformed names fail `usage.invalid_target` with `value_index`),
+  `too_many_values`/`value_bytes_exceeded`; deterministic
   13-step validation order; euid-0 refusal including `--dry-run`/no-op/
   post-syntax operands with environment-free `policy.root_execution_denied`
   details exactly `{"command":"remove"}`; `--root`+`--orphans` step-4
-  `usage.unsupported_flag`; alternate-root `policy.root_override_denied` details
-  exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`;
+  `usage.unsupported_flag`; raw host `RootDir` must be empty or exactly `/`
+  (alias forms such as `//`, `/.`, `/./`, `/tmp/..` are rejected) and
+  alternate-root `policy.root_override_denied` details exactly
+  `{"operation":"remove","reason":"alternate_root_unsupported"}`;
   `--source` mutation rules; real offline/unattended gates; zero-candidate
   no-op; exact dry-run/completed `orphans` output shapes (`plan_digest`+
   `freshness` dry-run; neither `freshness` nor top-level `plan_digest`
@@ -168,7 +181,18 @@ lock schema/file change is introduced.
   TTYs, revalidate a second snapshot, and send only exact sorted names to the
   unchanged helper `remove` action; `--yes` skips only pscku's confirmation,
   never pacman/`HoldPkg` prompts; `--recursive` and `--no-save` remain unknown
-  flags. Output adds optional `orphans` only in orphan mode, with dry-run
+  flags. Post-audit hardening: duplicate-package and HoldPkg compile validation
+  is deterministic (sorted smallest-duplicate/name order, no input mutation);
+  `--keep` control/invalid-UTF-8 validation precedes raw caps and dedup; strict
+  config maps concrete `StrictSyntaxError`, bare and joined `ErrStrictSyntax`
+  sentinels to `config.syntax` with sanitized bounded reason and closed
+  allowlisted `field` detail in CLI envelopes (unsafe/overlong field omitted;
+  joined non-strict errors remain `config.unreadable`); cancellation is
+  rechecked after the first and second plans before dry-run/no-op/confirmation
+  or elevation/logging; nil stderr confirmation fails closed
+  `consent.required` (exit 5) without panic/stdin/elevation/logging; and an
+  effective-offline refusal preserves pre-existing config warnings in the
+  failure envelope. Output adds optional `orphans` only in orphan mode, with dry-run
   keeping `plan_digest`/`freshness` and completed data omitting `freshness` and
   top-level `plan_digest`. Logging eligibility/schema/events remain unchanged.
   Existing named-target `remove` behavior and canonical bytes/digests are
@@ -187,64 +211,54 @@ lock schema/file change is introduced.
   durable requested/keep store is added. Historical release notes remain in
   `docs/release/v0.4.0.md` and earlier.
 
-### Verification observed on code commit c7d1e401ed8b9f27347ed8160927c13060c43419
+### Verification observed on code commit d65f95fbc82a4248b183f4c796727cef6f85402c
 
-The following results were observed on code commit `c7d1e401ed8b9f27347ed8160927c13060c43419`
-(2026-12-22) on Linux/amd64 with Go `go1.27.5-X:nodwarf5` and
-`PSCKU_VERSION=0.5.0` where noted. The module remains `go 1.23` with only the
-Go standard library, and CI declares Go `1.23.x`.
+The following results were observed on code commit
+`d65f95fbc82a4248b183f4c796727cef6f85402c` (2026-12-22) on Linux/amd64 with
+Go `go1.27.5-X:nodwarf5` and `PSCKU_VERSION=0.5.0` where noted, and in a clean
+scratch clone of that commit carrying a scratch annotated `v0.5.0` tag. These
+are observations on code commit `d65f95f`, not final docs-tag artifact values.
+The module remains `go 1.23` with only the Go standard library, and CI declares
+Go `1.23.x`.
 
 | Command | Observed result |
 | --- | --- |
-| `git ls-files -z -- '*.go' \| xargs -0 -r gofmt -l` | Exited `0`; empty output (no unformatted tracked Go files). |
-| `go vet ./...` | Exited `0`. |
-| `go test -count=1 ./...` | Exited `0`; all 55 packages reported `ok` (including new `internal/orphan` and `internal/orphanacq`). |
-| `go test -race -count=1 ./...` | Exited `0`; all 55 packages reported `ok`. |
+| `git ls-files -z -- '*.go' \| xargs -0 -r gofmt -l` | Exited `0`; empty output. |
 | `make fmt-check` | Exited `0`. |
-| `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/opencode/v050/pscku-linux-arm64 ./cmd/pscku` | Exited `0`. |
-| `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/opencode/v050/pscku-helper-linux-arm64 ./cmd/pscku-helper` | Exited `0`. No native arm64 runtime execution was performed. |
-| `env PSCKU_VERSION=0.5.0 make build` | Exited `0` on code commit `c7d1e401ed8b9f27347ed8160927c13060c43419`: reported `built pscku 0.5.0 (commit c7d1e401ed8b9f27347ed8160927c13060c43419, date 2026-12-21T22:47:17Z) -> dist/SHA256SUMS`; built `dist/pscku` and `dist/pscku-helper`. |
-| `cat dist/SHA256SUMS` | `b9dbb31751f50baa40d43c6d8903004af8adf0cec7cbe2d4eaa9403461f45df4  pscku` and `8379450e2615d2b42dbbab0a5804189bcccbfc6d7741c209c8eae386b2e97e08  pscku-helper`. |
-| `cd dist && sha256sum -c SHA256SUMS` | Exited `0`; `pscku: OK` and `pscku-helper: OK`. |
-| `./dist/pscku --version` | Exited `0`; printed `pscku 0.5.0 (commit c7d1e401ed8b9f27347ed8160927c13060c43419, built 2026-12-21T22:47:17Z)`. |
-| `./dist/pscku --json version` | Exited `0`; printed one-line `pscku.output.v1` envelope with `data.name` `pscku` and `data.version` `0.5.0`. |
-| `go test -count=1 -v -run TestV05OrphansReleaseDocsVersion ./internal/e2e` | Exited `0`; test passed and checked 390 relative links/anchors across 13 changed docs with 0 errors. |
-| Isolated built-binary XDG smoke of `dist/pscku` (fresh `HOME`/`XDG_STATE_HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`TMPDIR` under `/tmp/opencode/v050/xdg-smoke-r1`, `env -i`, `LC_ALL=C`, `LANG=C`, `TZ=UTC`, `NO_COLOR=1`, `TERM=dumb`) | `--version`, `--json version`, and `help remove` exited `0` with `pscku 0.5.0` / JSON `0.5.0` / both remove usage lines; `remove --orphans --root <temp>` exited `2` with `usage.unsupported_flag`; `remove --orphans --recursive` exited `2` with `usage.unknown_flag`; `--offline remove --orphans` exited `3` with `offline.refused`; `remove --include-foreign foo` exited `2` with `usage.missing_argument`; the smoke tree was unchanged afterwards (zero created or modified entries). |
+| `go vet ./...` | Exited `0`. |
+| `go test -count=1 ./...` | Exited `0`; all 55 packages reported `ok`. |
+| `go test -race -count=1 ./...` | Exited `0`; all 55 packages reported `ok`. |
+| `go test -count=1 -shuffle=on ./...` | Exited `0`; all 55 packages reported `ok`. |
+| `go test -count=1 -cover ./internal/pacman` | Passed with `89.4%` coverage; test-only GOCOVERDIR warning suppression did not change production behavior/environment. |
+| arm64 `CGO_ENABLED=0` cross-builds (`cmd/pscku`, `cmd/pscku-helper`) | Exited `0`; no native arm64 runtime execution. |
+| `env -u PSCKU_VERSION make release` (clean scratch clone at `d65f95f`, scratch annotated tag `v0.5.0`) | Exited `0`; all packages `ok`; built `pscku 0.5.0 (commit d65f95fbc82a4248b183f4c796727cef6f85402c, date 2026-12-22T09:03:05Z)`; checksums verified `OK`. |
+| `cat dist/SHA256SUMS` | `1f5ac8363593d6b896b56a9673c7f1e4822c852dcf50084a802f908050d4561a  pscku` and `39f1c7c4e210283c4804384aa188240898ef8d015b72def9501c59b7e78902f2  pscku-helper`. |
+| `./dist/pscku --version` / `--json version` | Exited `0`; version `0.5.0` in human and `pscku.output.v1` JSON output. |
+| Isolated built-binary XDG smoke | Help/version and pre-config refusals behaved as documented; zero host writes. |
+| Targeted post-audit hardening tests | 68 targeted new tests passed. |
+| Independent code review/reproduction | All audit findings confirmed fixed; randomized selection outputs/digests unchanged. |
 
-An automated relative-link and anchor check over the 13 changed docs checked
-390 relative links/anchors and reported 0 errors. No real root/helper/pacman
-transaction, live network/AUR request, native arm64 runtime execution, local
-Go 1.23 toolchain run, push/publish/deploy/sign, or host config/DB access was
-performed; see [`docs/release/v0.5.0.md`](docs/release/v0.5.0.md) for the full
-observed table, unverified boundaries, and limitations.
+No real root/helper/pacman transaction, live network/AUR request, native arm64
+runtime, local Go 1.23 toolchain run, push/publish/deploy/sign, or host
+config/DB access was performed; see
+[`docs/release/v0.5.0.md`](docs/release/v0.5.0.md) for the full observed table,
+unverified boundaries, and limitations.
 
 ### Final tagged-tree verification
 
-On the clean annotated `v0.5.0` tagged tree at commit
-`331ecfc22d7516e03070fa80146151d23d6b237e` with no `PSCKU_VERSION` override,
-`env -u PSCKU_VERSION make release` exited `0`: its test run reported all 55
-packages `ok`, vet and fmt-check passed, the build reported `built pscku 0.5.0`
-from tag `v0.5.0` with commit
-`331ecfc22d7516e03070fa80146151d23d6b237e` (date `2026-12-21T22:49:12Z`)
-writing `dist/SHA256SUMS`, and checksum verification reported `pscku: OK` and
-`pscku-helper: OK`. `cat dist/SHA256SUMS` reported
-`c18bd8051e43583f709384b7ce9d134cf5b2ca6e6d37c167cfb580fc78902275  pscku` and
-`6b39a872b6d9089052c74ac8182deb2b6cf6bae30cf8c6bda244f0d996d85d94  pscku-helper`;
-`cd dist && sha256sum -c SHA256SUMS` exited `0` with both binaries `OK`;
-`./dist/pscku --version` printed `pscku 0.5.0` with that tag-target commit;
-and `./dist/pscku --json version` returned `data.name` `pscku` and
-`data.version` `0.5.0`.
-
-After this section, the release docs commit is the final tag target
-(`v0.5.0` is moved to that docs-only commit; code commit remains
-`c7d1e401ed8b9f27347ed8160927c13060c43419`). The standalone `go vet ./...`,
-`go test -count=1 ./...`, `go test -race -count=1 ./...`, `make fmt-check`,
-`gofmt`, arm64 cross-builds, and isolated XDG smoke listed above were run on
-code commit `c7d1e401ed8b9f27347ed8160927c13060c43419` before this docs-only
-commit and were not re-run after it; the final tagged-tree release/checksum/
-version/JSON observations on the final docs-only tag target are reported with
-the release task record. See `docs/release/v0.5.0.md` for the full observed
-table, unverified boundaries, and limitations.
+The release observations above were taken on code commit `d65f95f` in a clean
+scratch clone with a scratch annotated `v0.5.0` tag; they are not final
+docs-tag artifact values. The final release docs commit containing this file is
+the final `v0.5.0` tag target. Because build metadata embeds HEAD's commit SHA
+and date, that docs commit SHA and binaries rebuilt from it cannot be embedded
+in the same tagged file without a self-reference; authoritative final values
+are therefore obtained externally from `git rev-parse 'v0.5.0^{}'`, the
+clean-tagged-tree `env -u PSCKU_VERSION make release` output,
+`dist/SHA256SUMS`, and the release verification record. Final observations are
+not rewritten into this file, and no reproducibility claim is made beyond
+observed checksum/script output. See
+[`docs/release/v0.5.0.md`](docs/release/v0.5.0.md) for the full observed table,
+unverified boundaries, and limitations.
 
 ### Known limitations
 
@@ -253,8 +267,15 @@ table, unverified boundaries, and limitations.
   unsupported ALPM marker/DB versions fail `local_db_unavailable`; conservative
   default foreign/optional protection and all-satisfier handling; foreign is
   not AUR detection; self-dependency/unknown-reason/malformed-metadata/
-  dependency-preservation/cap blockers fail closed with no truncated output;
-  no `--recursive`/`--no-save`/`--nosave`/`--noconfirm`/dangerous flags; no sync
+  dependency-preservation/cap blockers (including `MaxDependencyMatchWork`)
+  fail closed with no truncated output; Residual upstream race: if cancellation
+  or timeout coincides with child exit, os/exec may invoke the cancellation
+  callback after the child has been reaped. The best-effort process-group
+  SIGKILL to -PGID could therefore theoretically signal a recycled PID/PGID.
+  Normal exits do not signal the process group. Eliminating this requires
+  kernel process-group handles or custom reap sequencing outside the current
+  bounded runner design; no
+  `--recursive`/`--no-save`/`--nosave`/`--noconfirm`/dangerous flags; no sync
   refresh, `pacman -D`/`%REASON%` rewrite, or rollback; no production config
   path seam; no live transaction/root verification and no native arm64 runtime
   requirement.

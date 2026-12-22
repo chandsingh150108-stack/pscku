@@ -123,7 +123,8 @@ are not changed for v0.5 scope.
     NUL, and ASCII C0/DEL controls are rejected by parser option-value
     validation; Unicode control/format characters (categories Cc/Cf, including
     C1/bidi format controls) and invalid UTF-8 are rejected at validation step
-    9 with option/value-index details;
+    9 for every raw occurrence before occurrence/byte/distinct caps or dedup,
+    with option/value-index details;
   - otherwise malformed package name -> `usage.invalid_target` with details
     `{"option":"--keep","value_index":<1-based keep occurrence>}`.
 - `--source` on mutations: valid `external`/`aur` is the pre-config step-3
@@ -191,9 +192,11 @@ read-only admission is never used for orphan mode and root creates no logger.
 
 - `--root` + `--orphans` is rejected at step 4 (pure applicability), never
   reaching config or alternate DB.
-- After config resolution, if host config `RootDir` is non-empty and not `/`,
-  or the adapted resolved root is not host `/` (including root identity not
-  `HOST`, `RootPath != "/"`, or `AllowsHostMutation != true`), fail
+- After config resolution, raw host config `RootDir` MUST be empty or exactly
+  `/`; alias forms such as `//`, `/.`, `/./`, and `/tmp/..` are rejected. If
+  `RootDir` is not one of those two values, or the adapted resolved root is not
+  host `/` (including root identity not `HOST`, `RootPath != "/"`, or
+  `AllowsHostMutation != true`), fail
   `policy.root_override_denied` (exit `5`) with details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}` before any
   query. `DBPath` must be absolute and clean.
@@ -214,10 +217,14 @@ read-only admission is never used for orphan mode and root creates no logger.
 - Host config resolution uses `LoadStrict("/etc/pacman.conf")` (or the existing
   configured fixed host path seam) through the app's injected loader; no new
   environment-variable/CLI config path seam is added. Strict parse/validation
-  failures (`pacmanconf.StrictSyntaxError`/`ErrStrictSyntax`) map
-  `config.syntax` (`3`) with bounded reason/field details; missing/unreadable
-  host config files or loader I/O failures (including nil loader/config) map
-  `config.unreadable` (`3`) reason `pacman_config_unreadable` with no defaults.
+  failures (`pacmanconf.StrictSyntaxError`, and bare or joined
+  `ErrStrictSyntax` sentinels) map `config.syntax` (`3`) with bounded reason
+  and closed allowlisted `field` details (`config`, `include`, `repositories`,
+  `db_path`, `architecture`, `HoldPkg`; unsafe/overlong fields omitted); raw
+  config values/paths are never echoed, and joined non-strict errors remain
+  `config.unreadable`. Missing/unreadable host config files or loader I/O
+  failures (including nil loader/config) map `config.unreadable` (`3`) reason
+  `pacman_config_unreadable` with no defaults.
 
 ### 3.4 App seams
 
@@ -273,7 +280,7 @@ on exit 0; no stderr text is parsed, echoed, or logged.
 | Configured repos with empty/invalid `-Slq` names | `source.unavailable` (`3`) | reason `sync_db_unavailable` |
 | Unsupported ALPM marker / pacman DB version | `source.unavailable` (`3`) | reason `local_db_unavailable` |
 | Caller context cancellation/deadline | `cancelled` (`5`) | bounded cancel details |
-| Strict config parse/validation failure (`StrictSyntaxError`/`ErrStrictSyntax`) | `config.syntax` (`3`) | bounded reason/field; no raw config |
+| Strict config parse/validation failure (`StrictSyntaxError`/`ErrStrictSyntax`, including bare/joined sentinel) | `config.syntax` (`3`) | bounded reason and closed allowlisted field; no raw config |
 | Missing/unreadable host pacman config or loader I/O failure (including nil loader/config) | `config.unreadable` (`3`) | reason `pacman_config_unreadable`; no defaults |
 
 Configured repositories with empty/invalid sync output MUST fail closed and
@@ -286,8 +293,13 @@ Preflight runs before either pacman query and creates/changes nothing:
 
 - fd-based no-follow open + `fstat` checks: `<DBPath>/local` real readable
   directory; `<DBPath>/sync` real directory; `<DBPath>/local/ALPM_DB_VERSION`
-  regular readable file, size 1..32 bytes, decimal digit syntax; each
-  configured `<DBPath>/sync/<repo>.db` regular non-symlink file, size `>= 1`.
+  regular readable non-symlink file of size 1..32 bytes whose content is
+  1..18 ASCII decimal digits optionally followed by exactly one final LF (supported
+  marker value `9`; anything else—19+ digits, >32 bytes, extra LF/space,
+  non-digits, empty, missing, unreadable, or unsafe—fails
+  `local_db_version_invalid`, and a valid other integer fails
+  `local_db_unavailable`); each configured `<DBPath>/sync/<repo>.db` regular
+  non-symlink file, size `>= 1`.
 - No writes, no locks, no `db.lck` probes, no directory creation on failure.
 - Root identity MUST be host `/`, and `DBPath` absolute/clean.
 - Unsupported marker/pacman DB version fails `local_db_unavailable`.
@@ -335,6 +347,16 @@ Preflight runs before either pacman query and creates/changes nothing:
   traversal); no all-pairs scanning; cache normalized digest/fingerprint; avoid
   repeated digest recomputation; return output DTOs separate from selection
   internals.
+- Deterministic validation and matching: sort package copies by name before
+  duplicate (smallest duplicated name wins) and field validation; sort raw
+  `SnapshotSource.Records` by name before duplicate/field checks; sort
+  `HoldPkg` patterns before compile validation and never mutate caller input.
+  Cache satisfier match results per unique `(name,constraint)` across
+  `Depends`/`OptionalDeps`; apply duplicate dependency keys once per package;
+  enforce deterministic pre-check and overflow-safe matching budgets against
+  `MaxDependencyMatchWork`, failing closed before provider scans; enforce
+  `MaxRelationEntriesTotal` in snapshot construction and snapshot/digest
+  validation APIs as well as selection.
 
 ### 6.2 Fixed caps
 
@@ -354,6 +376,7 @@ Preflight runs before either pacman query and creates/changes nothing:
 | `MaxHoldPatternBytes` | 256 | `config.syntax` for HoldPkg compile limits |
 | `MaxHoldTotalPatternBytes` | 4096 | `config.syntax` for HoldPkg compile limits |
 | `MaxHoldMatchWork` | 67108864 | `policy.refused` (`5`) `graph_limit_exceeded` (no plan) |
+| `MaxDependencyMatchWork` | 67108864 | `policy.refused` (`5`) `graph_limit_exceeded` (no plan; fixed satisfier-matching work cap) |
 
 - Derived/output caps fail `policy.refused` (exit `5`) reason
   `graph_limit_exceeded`.
@@ -535,6 +558,11 @@ no orphan candidates; nothing to remove
 - Real non-empty: preview -> confirmation unless `--yes` -> second full
   snapshot/plan.
 - Context cancellation during revalidation -> `cancelled` (`5`).
+- Context cancellation is rechecked after the first plan (before dry-run,
+  no-op, preview, or confirmation side effects) and after the second plan
+  (before elevation/logging); the cancellation result is `cancelled` (`5`).
+- Real confirmation with nil/unavailable stderr fails closed
+  `consent.required` (`5`) without panic, stdin read, elevation, or logging.
 - Other second-snapshot acquisition/validation failure -> `plan.stale` (`5`),
   reason `revalidation_failed`.
 - Second digest drift -> `plan.stale` (`5`), reason `plan_context_drift`.
@@ -589,6 +617,17 @@ no orphan candidates; nothing to remove
   unsupported fail-closed parity, zero-repo and empty-sync fail-closed,
   preflight permission/missing/malformed cases, runner bounded output/deadlines,
   and privacy pre/post execution boundary (no names in logs).
+- Post-audit hardening tests MUST cover: keep Unicode Cc/Cf and invalid UTF-8
+  rejected before raw caps/dedup; deterministic duplicate/snapshot/HoldPkg
+  validation order and no input mutation; satisfier cache with duplicate
+  dependency keys fast, budget boundary/overflow, and fail-closed over-cap
+  `MaxDependencyMatchWork`; snapshot/digest relation-total cap boundaries;
+  strict config `ErrStrictSyntax` sentinel/joined mapping with closed bounded
+  field details; raw `RootDir` empty or exactly `/` with aliases rejected;
+  cancellation rechecked after first and second plans preventing dry-run/no-op/
+  confirmation/elevation/logging; nil stderr confirmation `consent.required`
+  without panic; effective-offline refusal preserving pre-warnings; and the
+  test-only `internal/pacman` coverage helper behavior.
 - Test commands only assert what is run; no test results are claimed by this
   appendix.
 
@@ -636,12 +675,73 @@ no orphan candidates; nothing to remove
    tagged tree re-run `env -u PSCKU_VERSION make release`, verify
    `dist/SHA256SUMS`, run `./dist/pscku --version` and
    `./dist/pscku --json version`, and record final tag target plus which checks
-   were re-run versus not re-run. No reproducibility claim beyond observed
-   output.
+   were re-run versus not re-run. Because build metadata embeds HEAD commit
+   SHA/date, the final docs commit SHA and binaries rebuilt from it cannot be
+   embedded in the same tagged file (self-reference); authoritative final
+   values are `git rev-parse 'v0.5.0^{}'`, clean-tagged-tree release output,
+   `dist/SHA256SUMS`, and the external release verification record. Observed
+   code-commit/scratch-tag results are labeled as such and not rewritten into
+   the final tagged file. No reproducibility claim beyond observed output.
 10. **Appendix link:** release plan refers to this appendix as the normative
     resolution record (not optional/nonexistent), and records the corresponding
     revisions to all four v0.5 planning docs.
-11. **Finalization completed for v0.5.0:** `docs/release/v0.5.0.md`, the
-    top `CHANGELOG.md` `[0.5.0]` section, release tests, and the annotated
-    `v0.5.0` tag were created and finalized for v0.5.0; the release notes
-    record the observed verification on the final docs-only tagged tree.
+11. **Finalization completed for v0.5.0:** `docs/release/v0.5.0.md`, the top
+    `CHANGELOG.md` `[0.5.0]` section, and release tests document the v0.5.0
+    release. Verification is recorded as observed on code commit
+    `d65f95fbc82a4248b183f4c796727cef6f85402c` and a clean scratch clone with a
+    scratch annotated `v0.5.0` tag, explicitly labeled not final docs-tag
+    artifact values. The final release docs commit containing the files is the
+    final `v0.5.0` tag target; because build metadata embeds HEAD commit
+    SHA/date, that docs commit SHA and binaries rebuilt from it cannot be
+    embedded in the same tagged file (self-reference). Authoritative final
+    values are therefore recorded externally via `git rev-parse 'v0.5.0^{}'`,
+    clean-tagged-tree `env -u PSCKU_VERSION make release` output,
+    `dist/SHA256SUMS`, and the release verification record; no final
+    observations are rewritten into the tagged file.
+
+## 10. Post-audit hardening resolutions
+
+The following implementation hardening is normative for v0.5.0 and is
+reflected in the CLI/architecture/test/release docs:
+
+1. **Keep validation ordering and Unicode controls:** every raw `--keep`
+   occurrence is classified before occurrence/byte/distinct caps and dedup;
+   Unicode Cc/Cf controls and invalid UTF-8 fail `usage.invalid_argument` with
+   option/value-index details; malformed names fail `usage.invalid_target` with
+   `value_index`.
+2. **Deterministic validation:** duplicate raw package names (smallest
+   duplicated name wins), package field validation, `SnapshotFromRecords`
+   processing, selection/digest validation, and `HoldPkg` compile validation are
+   deterministic in sorted order and do not mutate caller input.
+3. **Satisfier cache and dependency work cap:** satisfier matching is cached per
+   unique `(name,constraint)` shared by `Depends`/`OptionalDeps`; duplicate
+   dependency keys are applied once per package; deterministic pre-check and
+   overflow-safe matching budgets charge candidate scans against
+   `MaxDependencyMatchWork = 67108864` and fail closed `policy.refused` (`5`)
+   `graph_limit_exceeded` with no plan. `MaxRelationEntriesTotal` is enforced
+   in `SnapshotFromRecords` and snapshot/digest validation APIs as well as
+   selection.
+4. **Strict syntax sentinel and bounded field detail:** bare/joined
+   `ErrStrictSyntax` and concrete `StrictSyntaxError` map `config.syntax` (`3`)
+   with sanitized bounded reason and closed allowlisted `field` detail in CLI
+   envelopes; unsafe/overlong fields are omitted; joined non-strict errors
+   remain `config.unreadable`.
+5. **Raw RootDir:** empty or exactly `/` only; aliases such as `//`, `/.`,
+   `/./`, `/tmp/..` fail `policy.root_override_denied` (`5`, details exactly
+   `{"operation":"remove","reason":"alternate_root_unsupported"}`).
+6. **Cancellation, confirmation, offline warnings:** cancellation is rechecked
+   after the first and second plans (preventing dry-run/no-op/confirmation or
+   elevation/logging); nil stderr confirmation fails closed `consent.required`
+   (`5`) without panic/stdin/elevation/logging; effective-offline refusal
+   preserves pre-existing config warnings in the failure envelope.
+7. **Bounded runner residual race:** normal exits do not signal the process
+   group. Residual upstream race: if cancellation or timeout coincides with
+   child exit, os/exec may invoke the cancellation callback after the child has
+   been reaped. The best-effort process-group SIGKILL to -PGID could therefore
+   theoretically signal a recycled PID/PGID. Eliminating this requires kernel
+   process-group handles or custom reap sequencing outside the current bounded
+   runner design.
+8. **Test-only coverage hygiene:** `internal/pacman` coverage test helpers
+   suppress helper-subprocess `GOCOVERDIR` warnings without changing the
+   production environment or behavior, so `go test -cover ./internal/pacman`
+   passes cleanly.

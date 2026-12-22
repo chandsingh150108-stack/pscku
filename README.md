@@ -202,7 +202,7 @@ and fail-closed behavior.
   unsupported ALPM marker/DB versions fail closed without a plan (and zero-repo
   or empty-sync output never becomes all-foreign success, even with
   `--include-foreign`). `--root` with `--orphans` is rejected at applicability
-  (`usage.unsupported_flag`, exit 2) and a non-host `RootDir`/resolved root fails
+  (`usage.unsupported_flag`, exit 2) and a raw host `RootDir` other than empty or exactly `/` (aliases rejected) or non-host resolved root fails
   `policy.root_override_denied` (exit 5) before any query. Orphan selection never
   refreshes sync DBs, uses the network, rewrites pacman DB `%REASON%`, or passes
   recursive/no-save/nodeps/dbonly/noscriptlet/noconfirm flags; preflight performs
@@ -251,9 +251,10 @@ make clean       # remove dist/ only
 
 `make build` produces `dist/pscku`, `dist/pscku-helper`, and
 `dist/SHA256SUMS`. The release script never pushes, publishes, deploys, or reads
-credentials. CI performs the existing format/vet/test/race/build/checksum checks
-with `PSCKU_VERSION=0.5.0` and version assertions for `0.5.0`; see the workflow
-for exact commands. No verification results are claimed here.
+credentials. CI runs `make fmt-check`, `make vet`, tests, race tests,
+`PSCKU_VERSION=0.5.0` version assertions, build, and checksum verification only
+(no push, publish, deploy, or credentials); see the workflow for exact
+commands. No verification results are claimed here.
 
 Build metadata: the compiled-in Go default version is `0.5.0`, while
 `scripts/build-release.sh` injects the resolved version. `PSCKU_VERSION` (with

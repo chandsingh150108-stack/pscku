@@ -96,9 +96,10 @@ strings; ordering is Go string ordering over ASCII, never locale collation.
 - **No alternate root.** `--root` combined with `--orphans` is a pure
   applicability error `usage.unsupported_flag` (`2`) at validation step 4 for
   both dry-run and real invocations, before euid/config/alternate DB access.
-  After config resolution, a host `RootDir` that is non-empty and not `/`, or an
-  adapted resolved root that is not host `/` (`Root.Kind != "HOST"`,
-  `Root.RootPath != "/"`, or `Root.AllowsHostMutation != true`), fails
+  After config resolution, raw host `RootDir` MUST be empty or exactly `/`
+  (aliases such as `//`, `/.`, `/./`, and `/tmp/..` are rejected); if it is not,
+  or an adapted resolved root is not host `/` (`Root.Kind != "HOST"`,
+  `Root.RootPath != "/"`, or `Root.AllowsHostMutation != true`), it fails
   `policy.root_override_denied` (`5`) with details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}` before any
   query. `DBPath` must be absolute and clean.
@@ -367,8 +368,14 @@ func (LimitedExecRunner) Run(ctx context.Context, name string, args ...string) (
 - Bounded stdout/stderr for each query: `-Qii` stdout 16 MiB / stderr 1 MiB;
   `-Slq` stdout 4 MiB / stderr 1 MiB (keep at most cap+1 bytes for detection).
   On cap overflow or timeout, stop buffering, drain/discard bounded data, kill
-  the child process (process-group-safe cancellation), and wait using `WaitDelay`;
-  never leave a running/unreaped child or open pipe.
+  the child process (best-effort process-group SIGKILL cancellation; normal
+  exits do not signal the process group), and wait using `WaitDelay`; never
+  leave a running/unreaped child or open pipe. Residual upstream race: if
+  cancellation or timeout coincides with child exit, os/exec may invoke the
+  cancellation callback after the child has been reaped; the best-effort
+  process-group SIGKILL to -PGID could therefore theoretically signal a
+  recycled PID/PGID. Eliminating this requires kernel process-group handles or
+  custom reap sequencing outside the current bounded runner design.
 - Per-query deadline 10 s derived from the caller context; total acquisition
   deadline 20 s enforced by `orphanacq`. Caller context cancellation/deadline
   propagates to the child. Internal deadline expiry returns `ErrQueryDeadline`
@@ -433,6 +440,7 @@ const (
     MaxHoldPatternBytes            = 256
     MaxHoldTotalPatternBytes       = 4096
     MaxHoldMatchWork               = 67108864
+    MaxDependencyMatchWork         = 67108864
 )
 
 type InstallReason = pacparse.InstallReason
@@ -895,10 +903,12 @@ the euid gate.
   read-only admission is never used for orphan mode and root creates no logger.
 - `--root` + `--orphans` is rejected at step 4 (`usage.unsupported_flag`, `2`),
   never reaching config or alternate DB.
-- After config resolution (step 8), if host config `RootDir` is non-empty and
-  not `/`, or the adapted resolved root is not host `/` (`Root.Kind != "HOST"`,
-  `Root.RootPath != "/"`, `Root.AllowsHostMutation != true`), fail
-  `policy.root_override_denied` (exit `5`) with details exactly
+- After config resolution (step 8), raw host config `RootDir` MUST be empty or
+  exactly `/` (aliases such as `//`, `/.`, `/./`, and `/tmp/..` are rejected);
+  if it is anything else, or the adapted resolved root is not host `/`
+  (`Root.Kind != "HOST"`, `Root.RootPath != "/"`,
+  `Root.AllowsHostMutation != true`), fail `policy.root_override_denied`
+  (exit `5`) with details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}` before any
   query. `DBPath` must be absolute and clean.
 - The CLI error table MUST include both `policy.root_execution_denied` and
@@ -922,10 +932,14 @@ the euid gate.
   configured fixed host path seam) through the app's injected loader; no new
   environment-variable/CLI config path seam is added. No synthetic fallback
   analogous to `plannerConfigFromObserved` exists: strict parse/validation
-  failures (`pacmanconf.StrictSyntaxError`/`ErrStrictSyntax`: unmatched Include
-  globs, duplicate repo sections, non-absolute DBPath, empty/missing
-  Architecture, invalid/unsupported/over-limit HoldPkg) fail `config.syntax`
-  (`3`) with bounded reason/field; nil loader/config or loader I/O errors
+  failures (`pacmanconf.StrictSyntaxError` and bare/joined `ErrStrictSyntax`
+  sentinels: unmatched Include globs, duplicate repo sections, non-absolute
+  DBPath, empty/missing Architecture, invalid/unsupported/over-limit HoldPkg,
+  with `HoldPkg` patterns sorted before compile validation) fail `config.syntax`
+  (`3`) with bounded reason and closed allowlisted `field` details (`config`,
+  `include`, `repositories`, `db_path`, `architecture`, `HoldPkg`; unsafe or
+  overlong field omitted; joined non-strict errors remain `config.unreadable`);
+  nil loader/config or loader I/O errors
   (missing/unreadable config file) fail `config.unreadable` (`3`) reason
   `pacman_config_unreadable`, with no default repos, RootDir, DBPath, or HoldPkg
   invented.
@@ -964,11 +978,12 @@ Preflight creates/changes nothing and uses fd-based no-follow open + `fstat`
 1. `<DBPath>/local` MUST be a real readable directory (not symlink).
 2. `<DBPath>/sync` MUST be a real directory (not symlink).
 3. `<DBPath>/local/ALPM_DB_VERSION` MUST be a regular readable non-symlink
-   file, size `1..32` bytes, with decimal digit syntax (`^[0-9]{1,18}$` after
-   removing at most one final `\n`; no spaces/other bytes). A syntactically
-   valid unsupported ALPM marker/pacman DB version value fails
-   `local_db_unavailable`; a missing, malformed, non-regular, or symlinked
-   marker fails `local_db_version_invalid`.
+   file of size `1..32` bytes whose content is 1..18 ASCII decimal digits
+   optionally followed by exactly one final LF (supported marker value `9`;
+   anything else—19+ digits, >32 bytes, extra LF/space/other bytes, non-digits,
+   empty, missing, unreadable, or unsafe—fails `local_db_version_invalid`). A
+   syntactically valid other integer ALPM marker/pacman DB version value fails
+   `local_db_unavailable`.
 4. `cfg.OfficialRepos` MUST contain at least one configured repository (zero
    configured repos fail `source.unavailable` reason `sync_repository_missing`).
    Every configured repository name was already validated by
@@ -1037,7 +1052,7 @@ Exact error mapping (fail closed):
 | Caller context cancellation/deadline | `cancelled` (`5`) | bounded cancel details |
 | Strict config parse/validation failure (`StrictSyntaxError`/`ErrStrictSyntax`) | `config.syntax` (`3`) | bounded reason (`pacman_config_syntax` or `invalid_holdpkg_pattern`/`unsupported_holdpkg_pattern`) and field; no raw config |
 | Config loader failure: nil loader/config, missing/unreadable host config, or I/O error | `config.unreadable` (`3`) | reason `pacman_config_unreadable`; no defaults invented |
-| Non-host root / RootDir non-`/` | `policy.root_override_denied` (`5`) | details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` |
+| Non-host root / raw `RootDir` not empty or exactly `/` (aliases rejected) | `policy.root_override_denied` (`5`) | details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` |
 | HoldPkg unsupported/invalid/over-limit pattern | `config.syntax` (`3`) | reason `unsupported_holdpkg_pattern`/`invalid_holdpkg_pattern` |
 | Malformed installed relation/version/provides/optional/backup metadata or self-dependency | `policy.refused` (`5`) | details `{"operation":"remove","reason":"installed_metadata_invalid"}` |
 | Unknown install reason | `policy.refused` (`5`) | details `{"operation":"remove","reason":"installed_reason_unknown"}` |
@@ -1177,6 +1192,29 @@ Implementation requirements:
   cache normalized digest/fingerprint; avoid repeated digest recomputation; return
   output DTOs separate from selection internals; no map iteration may affect
   order/output/digests.
+- Cache satisfier matches per unique `(name,constraint)` key shared across
+  `Depends` and `OptionalDeps`; apply duplicate dependency keys once per
+  package; charge unique-key candidate scans against `MaxDependencyMatchWork`
+  with a deterministic pre-check before provider scanning and overflow-safe
+  budgets; over-cap fails closed `policy.refused` (`5`) `graph_limit_exceeded`
+  with no plan.
+- Deterministic validation without input mutation: sort package copies by name
+  before duplicate detection (smallest duplicated name wins) and field
+  validation; sort raw `SnapshotSource.Records` by raw Name before duplicate/
+  field checks; sort `HoldPkg` patterns before compile validation; validate all
+  raw `--keep` occurrences before raw caps and dedup. Enforce
+  `MaxRelationEntriesTotal` in `SnapshotFromRecords` and snapshot/digest
+  validation APIs as well as selection; relation counts include
+  `Depends`+`OptionalDeps`+`Provides`.
+
+Performance checklist: one-time literal/provides indexes; integer-indexed edges;
+iterative SCC with no recursion/unbounded depth; no all-pairs scanning; cached
+snapshot/policy/selection digests with no per-node recomputation; satisfier
+matching cached per unique `(name,constraint)` shared by
+`Depends`/`OptionalDeps` with duplicate dependency keys applied once per
+package; deterministic pre-check and overflow-safe matching budgets against
+`MaxDependencyMatchWork`; relation-total caps enforced in snapshot/digest APIs
+and selection; near-cap adversarial fixtures bounded and deterministic.
 
 Fixed caps (all compiled; no CLI/config/env adjustment; no truncation):
 
@@ -1196,6 +1234,7 @@ Fixed caps (all compiled; no CLI/config/env adjustment; no truncation):
 | `MaxHoldPatternBytes` | 256 | `config.syntax` for HoldPkg compile limits |
 | `MaxHoldTotalPatternBytes` | 4096 | `config.syntax` for HoldPkg compile limits |
 | `MaxHoldMatchWork` | 67108864 | `policy.refused` (`5`) `graph_limit_exceeded` (no plan) |
+| `MaxDependencyMatchWork` | 67108864 | `policy.refused` (`5`) `graph_limit_exceeded` (no plan; fixed satisfier-matching work cap) |
 
 - Derived/output caps fail `policy.refused` (exit `5`) reason
   `graph_limit_exceeded`.
@@ -1347,7 +1386,9 @@ plan warning list, logs, or JSON output.
 - Matching is deterministic DP/backtracking bounded by pattern/name lengths;
   aggregate match work across selection is capped by `MaxHoldMatchWork`
   (67,108,864) and exceeding it fails `policy.refused` (`5`) reason
-  `graph_limit_exceeded` with no plan. Never exponential/unbounded.
+  `graph_limit_exceeded` with no plan. Never exponential/unbounded. Compile
+  validation sorts patterns first so an invalid/unsupported combination reports
+  the same reason/field regardless of input order and never mutates input.
 - Differential parity tests compare only the supported subset with libc
   `fnmatch(..., 0)` in C locale; unsupported patterns assert fail-closed.
 - All installed packages matching any compiled pattern are protected roots. As a
@@ -1575,6 +1616,11 @@ no orphan candidates; nothing to remove
   snapshot/plan (fresh strict config resolution, preflight, both queries,
   selection/planning).
 - Context cancellation during revalidation -> `cancelled` (`5`).
+- Context cancellation is rechecked after the first plan (before dry-run/no-op/
+  preview/confirmation side effects) and after the second plan (before
+  elevation/logging); it maps `cancelled` (`5`).
+- Real confirmation with nil/unavailable stderr fails closed `consent.required`
+  (`5`) without panic, stdin read, elevation, or logging.
 - Other second-snapshot acquisition/validation failure -> `plan.stale` (`5`),
   reason `revalidation_failed` (bounded diagnostics may be included).
 - Second digest drift -> `plan.stale` (`5`), reason `plan_context_drift`,
@@ -2117,8 +2163,12 @@ invocations.
    and optional default/opt-in matrices, HoldPkg supported subset and
    unsupported fail-closed differential parity with libc `fnmatch(...,0)` C
    locale, caps/failures (`graph_limit_exceeded`, `target_limit_exceeded`,
-   `MaxHoldMatchWork`), deterministic byte-identical selection/output/warnings/
-   digests across shuffled map/slice input.
+   `MaxHoldMatchWork`, `MaxDependencyMatchWork`), satisfier cache per unique
+   `(name,constraint)` with duplicate dependency keys fast, budget boundary/
+   overflow and fail-closed over-cap, snapshot/digest relation-total cap,
+   deterministic duplicate/snapshot/HoldPkg validation, deterministic
+   byte-identical selection/output/warnings/digests across shuffled map/slice
+   input.
 6. **Digest/output/warning/preview/revalidation tests:** exact `orphans` JSON
    shape/order/types/non-null arrays, completed (no freshness/top-level
    plan_digest) vs dry-run (plan_digest/freshness) fields, freshness
@@ -2143,7 +2193,12 @@ invocations.
    logging events only after confirmation/revalidation/elevation request
    boundary with `operation="remove"`, `backend="pacman"`, exact `target_count`,
    no target names/new fields; privacy pre/post boundary (no names in logs);
-   cancellation/refusal before boundary emits no logs/creates no log artifacts.
+   cancellation/refusal before boundary emits no logs/creates no log artifacts;
+   cancellation rechecked after first and second plans before dry-run/no-op/
+   confirmation/elevation/logging; nil stderr confirmation `consent.required`
+   without panic/side effects; effective-offline refusal preserves pre-warnings;
+   strict config sentinel/bounded field envelope mapping and raw `RootDir`
+   alias rejection.
 8. **Commands/claims:** test commands only assert what is run; no test results
    are claimed by this architecture contract. Default tests are hermetic; no
    native arm64 runtime run, real pacman transaction, or live-host run is

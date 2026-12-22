@@ -115,7 +115,8 @@ fail-safe expectations), [`transaction-planner.md`](transaction-planner.md)
    4 with command `"remove"` and option `"--root"` (valid root value; parser
    syntax/duplicate errors are earlier), before euid/config/alternate-DB
    access, for dry-run and real. After config resolution, a host config
-   `RootDir` that is non-empty and not `/`, or any adapted resolved root that
+   `RootDir` that is neither empty nor exactly `/` (alias forms such as `//`,
+   `/.`, `/./`, and `/tmp/..` are rejected), or any adapted resolved root that
    is not host `/` (root kind not `HOST`, `RootPath != "/"`, or
    `AllowsHostMutation != true`), fails `policy.root_override_denied` (exit 5)
    with details exactly
@@ -124,16 +125,24 @@ fail-safe expectations), [`transaction-planner.md`](transaction-planner.md)
    its existing dry-run read-only behavior.
 6. **Strict config and preflight:** host pacman config uses additive
    `pacmanconf.LoadStrict` (or the app-injected strict loader) with strict
-   parse/validation failures (`pacmanconf.StrictSyntaxError`/`ErrStrictSyntax`:
-   unmatched `Include` globs, duplicate repository sections, non-absolute
-   explicit `DBPath`, empty/missing `Architecture` with no host fallback, and
-   invalid/unsupported/over-limit `HoldPkg` patterns) failing closed
-   `config.syntax` (exit 3), while missing/unreadable host pacman config or
-   loader I/O failures (including nil loader/config) fail `config.unreadable`
+   parse/validation failures (`pacmanconf.StrictSyntaxError` and bare/joined
+   `ErrStrictSyntax` sentinels: unmatched `Include` globs, duplicate repository
+   sections, non-absolute explicit `DBPath`, empty/missing `Architecture` with
+   no host fallback, and invalid/unsupported/over-limit `HoldPkg` patterns;
+   patterns sorted before compile validation) failing closed `config.syntax`
+   (exit 3) with bounded reason and closed allowlisted `field` details, while
+   missing/unreadable host pacman config or loader I/O failures (including nil
+   loader/config, and joined non-strict errors) fail `config.unreadable`
    (exit 3) reason `pacman_config_unreadable`. Preflight performs fd-based
    no-follow read-only checks before either pacman query and creates/changes
-   nothing. Missing/unsafe local dir -> `local_db_unavailable`; missing/
-   malformed/unsafe `ALPM_DB_VERSION` marker -> `local_db_version_invalid`;
+   nothing. `<DBPath>/local/ALPM_DB_VERSION` must be a regular readable
+   non-symlink file of size 1..32 bytes containing 1..18 ASCII decimal digits
+   optionally followed by exactly one final LF (supported marker value `9`;
+   anything else—19+ digits, >32 bytes, extra LF/space, non-digits, empty,
+   missing, unreadable, or unsafe—fails `local_db_version_invalid`, and a valid
+   other integer fails `local_db_unavailable`). Missing/unsafe local dir ->
+   `local_db_unavailable`; missing/malformed/unsafe `ALPM_DB_VERSION` marker ->
+   `local_db_version_invalid`;
    unsupported valid marker/DB version -> `local_db_unavailable`; missing sync
    dir or missing configured repo DB or zero configured repositories ->
    `sync_repository_missing`; symlink/non-regular/empty sync DB ->
@@ -284,21 +293,21 @@ temp path. The fake runner supplies query stdout. No test bypasses preflight.
 | Pure orphan fixtures/R-01..R-21 | `internal/orphan/fixtures_test.go`, `internal/orphan/algorithm_test.go` | New package/tests | Deterministic fixture builder for R-01..R-21; protected roots, closure, candidate categories, diagnostics, fail-closed blockers. |
 | Algorithm adversarial edges | `internal/orphan/adversarial_test.go` | New | Self-dependency blocker/self-provides, cycles/SCCs, providers/versions, optdepends, foreign/locality, HoldPkg protection, conflicts/replaces/makedepends/checkdepends non-edges, malformed metadata, category precedence, input-order determinism. |
 | HoldPkg fnmatch parity | `internal/orphan/fnmatch_test.go`, `internal/plannerbridge/orphans_plan_test.go` | New | Shared supported-subset corpus with libc C-locale `fnmatch(0)` parity and unsupported-pattern fail-closed assertions; orphan HoldPkg compile limits and match-work cap. |
-| Algorithm caps/performance/properties/fuzz/race | `internal/orphan/caps_test.go`, `internal/orphan/property_test.go`, `internal/orphan/fuzz_test.go`, `internal/orphan/testdata/fuzz/FuzzDetectOrphanPlan/`, `internal/orphan/testdata/fuzz/FuzzHoldPattern/` | New | Boundary caps, output cap, graph/provenance/relation caps, hold caps/work cap, iterative deep-chain SCC, near-cap performance, invariant properties, native fuzz seeds. |
+| Algorithm caps/performance/properties/fuzz/race | `internal/orphan/caps_test.go`, `internal/orphan/property_test.go`, `internal/orphan/fuzz_test.go`, `internal/orphan/testdata/fuzz/FuzzDetectOrphanPlan/`, `internal/orphan/testdata/fuzz/FuzzHoldPattern/`, `internal/orphan/bugfix_hardening_test.go`, `internal/orphan/perf_audit_fixes_test.go` | Current | Boundary caps, output cap, graph/provenance/relation caps, hold caps/work cap, dependency-match work cache/budget/over-cap, iterative deep-chain SCC, near-cap performance, invariant properties, native fuzz seeds, immutable deterministic validation, keep Cc/Cf validation before caps, snapshot/digest relation-total cap. |
 | Pure package import guard | `internal/orphan/purity_test.go` | New | Import-scan asserting `internal/orphan` imports no I/O/process/network/context/fs/app/elevation/helperproto/plannerbridge packages; pure parser/version imports only. |
 | Strict local/sync parsers | `internal/pacparse/orphans_test.go`, `internal/pacparse/fuzz_test.go`, `internal/pacparse/testdata/orphans/`, `internal/pacparse/testdata/fuzz/FuzzParseQii/`, `internal/pacparse/testdata/fuzz/FuzzParseNameList/` | New + fixtures | Strict `ParseQii`/`ParseNameList`/`ParseQiiInstallReason`: required fields, reason mapping, duplicate sentinel, control/UTF-8, backup states incl `[unreadable]`, optional markers/limits, exact caps, fixture provenance/drift. |
-| Bounded acquisition/preflight/strict config | `internal/orphanacq/acquire_test.go`, `internal/orphanacq/preflight_test.go`, `internal/orphanacq/strict_config_test.go`, `internal/orphanacq/errors_test.go` | New | Exact read-only `-Qii`/`-Slq` argv/order through one runner, query error mapping, zero-repo/empty-sync fail closed, preflight read-only checks, exact `pacmanconf.LoadStrict` rules/adaptation, no config path seam. |
-| Production bounded runner | `internal/pacman/limited_runner_test.go` | New | `LimitedExecRunner` fixed `/usr/bin/pacman`, cwd `/`, stdin nil, env allowlist `LC_ALL=C`/`LANG=C`, output caps, deadlines, cancellation, drain/kill/WaitDelay cleanup, no host pacman invocation. |
-| Planner request/selection/digest/caps | `internal/plannerbridge/orphans_request_test.go`, `internal/plannerbridge/orphans_digest_test.go`, `internal/plannerbridge/orphans_caps_test.go`, `internal/plannerbridge/orphans_fuzz_test.go`, `internal/plannerbridge/testdata/fuzz/FuzzParseOrphanSelection/` | New | Orphan selection/context parsing/validation, keep caps/canonicalization, opt-in/cross-mode identity, offline exclusion, domain separation, ordinary digest byte identity, snapshot/config drift, plan digest sensitivity, target cap. |
+| Bounded acquisition/preflight/strict config | `internal/orphanacq/acquire_test.go`, `internal/orphanacq/preflight_test.go`, `internal/orphanacq/strict_config_test.go`, `internal/orphanacq/errors_test.go`, `internal/orphanacq/perf_audit_fixes_test.go`, `internal/pacmanconf/strict_test.go`, `internal/pacmanconf/independent_strict_test.go`, `internal/pacmanconf/perf_audit_fixes_test.go` | Current | Exact read-only `-Qii`/`-Slq` argv/order through one runner, query error mapping, zero-repo/empty-sync fail closed, preflight read-only checks, exact `pacmanconf.LoadStrict` rules/adaptation, deterministic `ErrStrictSyntax` sentinel/joined mapping with closed field tokens, raw `RootDir` alias rejection, sorted HoldPkg compile order, no config path seam. |
+| Production bounded runner | `internal/pacman/limited_runner_test.go`, `internal/pacman/independent_limited_runner_test.go`, `internal/pacman/bugfix_runner_test.go` | Current | `LimitedExecRunner` fixed `/usr/bin/pacman`, cwd `/`, stdin nil, env allowlist `LC_ALL=C`/`LANG=C`, output caps, deadlines, cancellation, drain/kill/WaitDelay cleanup, normal-exit no process-group signal, no host pacman invocation; test-only GOCOVERDIR warning suppression for coverage-instrumented helper subprocesses. |
+| Planner request/selection/digest/caps | `internal/plannerbridge/orphans_request_test.go`, `internal/plannerbridge/orphans_digest_test.go`, `internal/plannerbridge/orphans_caps_test.go`, `internal/plannerbridge/orphans_fuzz_test.go`, `internal/plannerbridge/perf_audit_fixes_test.go`, `internal/plannerbridge/testdata/fuzz/FuzzParseOrphanSelection/` | Current | Orphan selection/context parsing/validation, keep caps/canonicalization and validation-before-caps (Cc/Cf/invalid UTF-8), opt-in/cross-mode identity, offline exclusion, domain separation, ordinary digest byte identity, snapshot/config drift, plan digest sensitivity, target cap, bounded config.syntax field diagnostics, deterministic HoldPkg order without input mutation. |
 | Planner resolution/revalidation | `internal/plannerbridge/orphans_plan_test.go`, `internal/plannerbridge/testdata/orphans/golden_digests.json` | New | Orphan resolve semantics over fixtures, zero-target resolved plan, opt-in/keep, HoldPkg subset/parity, blocked plans (no plan), golden digest fixtures (no CI auto-update). |
 | Separate ordinary targeted-removal regression (R-14..R-18) | `internal/plannerbridge/remove_targeted_regression_test.go`, existing `internal/app/mutate_test.go` assertions | New/retain | R-14..R-18 targeted-removal/provider/cascade/optional/backup/argv behavior under ordinary `remove <pkg>...`; MUST remain separate from R-01..R-21 orphan sweep fixtures. |
 | CLI grammar/help/validation | `internal/cliargs/orphans_test.go`, `internal/cliargs/parse_test.go` | New + update | Metadata/help/usage lines, placement/terminator, applicability, conflicts/duplicates, option dependencies, raw keep caps/value_index, exact 13-step order, parser occurrence/index metadata. |
 | CLI existing updates | `internal/cliargs/logs_test.go`, `internal/cliargs/logs_contract_extra_test.go` | Verify/update only if needed | Dynamic `AllOptions()` loops classify new options unsupported on non-`remove`; no hardcoded option counts; existing accepted/rejected matrices remain correct. |
-| App integration gates/validation/output | `internal/app/orphans_test.go`, `internal/app/orphans_output_test.go` | New | Validation order, euid-0/root/host-root/offline/non-TTY gates, keep validation/not-found, blockers/caps, helper defense, output shapes/human preview/warnings/freshness/digest/revalidation/no-op, unresolved op, failure mapping, concurrency isolation. |
+| App integration gates/validation/output | `internal/app/orphans_test.go`, `internal/app/orphans_output_test.go`, `internal/app/perf_audit_fixes_test.go`, `internal/app/bugfix_config_mapping_test.go`, `internal/app/independent_orphans_gates_test.go` | Current | Validation order, euid-0/root/host-root/offline/non-TTY gates, keep validation/not-found, blockers/caps, helper defense, output shapes/human preview/warnings/freshness/digest/revalidation/no-op, unresolved op, failure mapping, concurrency isolation; cancellation after plan boundaries, nil-stderr confirmation, offline warning preservation, strict config syntax field envelopes, config syntax field validation/closed allowlist. |
 | App in-process E2E success journeys | `internal/app/orphans_e2e_test.go` | New | Full app command journeys with injected strict config loader, temp preflight DB, fake `-Qii`/`-Slq` runner, fake elevation/logger/euid/clock; exact success/dry-run/no-op/error behavior and exact query vectors. |
 | App logging/privacy | `internal/app/orphans_logging_test.go` | New | Pre-boundary silence/no artifacts; post-boundary four events/finish records once; exact `operation`/`target_count`/fields; privacy canaries; non-fatal sink failure. |
 | Built-binary limited E2E | `internal/e2e/orphans_test.go` | New | Help/version, pure grammar/usage, and no-host-config refusals only; temp env, forbidden shim/network/log/hygiene/secret checks; NO orphan success/dry-run/no-op/config-dependent journeys. |
-| Built-binary release/docs | `internal/e2e/orphans_release_test.go` | New | Release notes/changelog/README/usage/design/CI/version token assertions, `0.5.0-dev` script fallback reuse, package-layout assertions (`internal/orphan` exists, `internal/orphans` absent, `internal/officialsearch` unchanged), link resolution, corrected `internal/app/external_v02_contract_test.go` path. |
+| Built-binary release/docs | `internal/e2e/orphans_release_test.go` | Current | Release notes/changelog/README/usage/design/CI/version token assertions, `0.5.0-dev` script fallback reuse, package-layout assertions (`internal/orphan` exists, `internal/orphans` absent, `internal/officialsearch` unchanged), link resolution, corrected `internal/app/external_v02_contract_test.go` path; requires `1..18 decimal digits`/`1..32 bytes` ALPM wording, `d65f95f` verification commit, `MaxDependencyMatchWork`/`67108864`, and guards absence of stale intermediate hashes/false bounds/finalization-task claims. |
 | Version assertions | `internal/buildinfo/buildinfo_test.go`, `internal/app/logs_test.go`, `internal/app/logging_repair_test.go`, `internal/e2e/v02_contract_test.go`, `internal/e2e/cache_test.go`, `internal/e2e/logs_test.go`, `internal/e2e/logging_test.go` | Update | `0.4.0`/`0.4.0-dev` expected defaults become `0.5.0`/`0.5.0-dev` only where they assert compiled default/fallback. |
 | Existing regression suites | `internal/pacparse/parse_test.go`, `internal/pacman/backend_test.go`, `internal/officialsearch/*_test.go`, `internal/helperproto/protocol_test.go`, `internal/elevation/elevation_test.go`, `internal/plannerbridge/bridge_test.go`, `internal/plannerbridge/regression_test.go`, `internal/logging/*_test.go` | Unchanged behavior; must remain green | Existing parser/backend/ordinary-remove/helper/elevation/logging behavior and ordinary digest bytes unchanged; `officialsearch` unchanged and must not gain orphan tests/code. |
 
@@ -570,6 +579,40 @@ may truncate output or allow partial plans.
 | `MaxHoldPatternBytes` | 256 | `config.syntax` (3) | 256-byte pattern accepted; 257-byte rejected. |
 | `MaxHoldTotalPatternBytes` | 4096 | `config.syntax` (3) | Total 4096 accepted; 4097 rejected even when count/individual bytes pass. |
 | `MaxHoldMatchWork` | 67108864 | `policy.refused` (5) `graph_limit_exceeded` (no plan) | Fixture at/below work cap matches; over-cap pattern/name fixture deterministically returns `graph_limit_exceeded`, no plan/output; bounded DP/no exponential blowup. |
+| `MaxDependencyMatchWork` | 67108864 | `policy.refused` (5) `graph_limit_exceeded` (no plan; fixed satisfier-matching work cap) | Existing hardening tests: satisfier cache per unique `(name,constraint)` shared by `Depends`/`OptionalDeps` with duplicate dependency keys applied once per package (fast deterministic fixture), budget boundary/overflow including exact `MaxDependencyMatchWork` and negative/overflow inputs, and over-cap unique dependency keys x providers fails closed deterministically with no selection/plan. |
+
+Additional exact-cap/hardening tests:
+
+- **Snapshot/digest relation total:** `MaxRelationEntriesTotal` (131072) is
+  accepted at boundary and rejected at +1 in `Select`, `SnapshotDigest`, and
+  `SnapshotFromRecords` (counts `depends`+`optdepends`+`provides`).
+- **Deterministic duplicate/snapshot/HoldPkg validation:** duplicate raw
+  package names in `SnapshotFromRecords` and duplicate names in
+  `Select`/`SnapshotDigest` report the smallest duplicated name regardless of
+  input order; field validation follows sorted name order; `HoldPkg` compile
+  validation sorts patterns so invalid/unsupported precedence is
+  input-order-independent; none of these mutate caller input.
+- **Keep validation before caps:** Unicode Cc/Cf controls (U+202E, U+200B,
+  U+061C, BOM) and invalid UTF-8 fail `usage.invalid_argument` with
+  option/value-index details even when later occurrences also exceed
+  occurrence/byte/distinct caps; malformed names still fail
+  `usage.invalid_target` before caps; cap details remain exact.
+- **Strict config sentinel/field:** wrapped and joined bare `ErrStrictSyntax`
+  map `config.syntax` with field `config`; joined concrete strict errors keep
+  sanitized reason/field; raw/unsafe/overlong fields are omitted; joined
+  non-strict errors remain `config.unreadable`; closed allowlist is `config`,
+  `include`, `repositories`, `db_path`, `architecture`, `HoldPkg`; app
+  envelopes include bounded `field` details without raw config leaks.
+- **Raw RootDir aliases:** `""` and `/` accepted; `//`, `/.`, `/./`, `/tmp/..`,
+  `/a/../..` fail `policy.root_override_denied` with exact details and no leak.
+- **Plan-boundary cancellation and confirmation:** cancellation after first
+  plan prevents dry-run/no-op/confirmation; cancellation after second plan
+  prevents elevation/logging; nil stderr confirmation fails closed
+  `consent.required` without panic, stdin read, elevation, logging, or host
+  writes; effective-offline refusal preserves config warnings.
+- **Runner coverage hygiene:** coverage-instrumented helper subprocesses do not
+  emit GOCOVERDIR warnings into captured sanitized stderr; production env is
+  unchanged (`go test -cover ./internal/pacman` passes).
 
 Additional exact-cap tests:
 
@@ -705,24 +748,31 @@ No `internal/officialsearch` acquisition code/tests are added or modified.
   creation on failure; preflight runs before any runner call.
 - `TestPreflightMissingUnsafeMalformedPaths`: missing/symlink/non-dir
   `<DBPath>/local` -> `source.unavailable` (3) reason `local_db_unavailable`;
-  missing/symlink/non-regular/empty/33-byte/non-decimal `ALPM_DB_VERSION`
-  (size 1..32 decimal digits accepted, exact 1 and 32 accepted) ->
-  `source.unavailable` (3) reason `local_db_version_invalid`; missing
-  `<DBPath>/sync` or missing configured `<repo>.db` -> `source.unavailable` (3)
+  `<DBPath>/local/ALPM_DB_VERSION` valid markers are regular readable
+  non-symlink files of size 1..32 bytes containing 1..18 ASCII decimal digits
+  optionally followed by exactly one final LF: exact 1 digit (`9` or `9\n`)
+  and exact 18 digits (accepted syntax; value 9 with leading zeros is valid,
+  other 18-digit values fail `local_db_unavailable`) are accepted. Missing/
+  symlink/non-regular/empty/33-byte/>32-byte/19-digit/32-digit/100-digit
+  marker, double newline, newline-only, trailing space, non-decimal, or unreadable
+  marker fails `source.unavailable` (3) reason `local_db_version_invalid`;
+  missing `<DBPath>/sync` or missing configured `<repo>.db` -> `source.unavailable` (3)
   reason `sync_repository_missing`; symlink/non-regular/empty/corrupt sync
-  `.db` -> `source.unavailable` (3) reason `sync_db_unavailable`; unsupported
-  ALPM marker/DB version -> `source.unavailable` (3) reason
-  `local_db_unavailable`; no raw path/content in error text/details beyond
-  bounded repo/field; root must be host `/` and DBPath absolute/clean
-  (non-host rejected before query).
+  `.db` -> `source.unavailable` (3) reason `sync_db_unavailable`; valid other
+  integer ALPM marker/DB version (for example `0`, `8`, `8\n`, 18-digit
+  non-9) fails `source.unavailable` (3) reason `local_db_unavailable`; no raw
+  path/content in error text/details beyond bounded repo/field; root must be
+  host `/` and DBPath absolute/clean (non-host rejected before query).
 - `TestPreflightPermissionMapping`: chmod 000/ deny read cases for local dir,
   marker, sync dir/DB when euid != 0 -> `environment.permission` (3) reason
   `orphan_preflight_permission`; zero runner calls; permission tests skip with
   clear reason only if test process euid == 0.
-- `TestPreflightUnsupportedMarkerVersion`: malformed ASCII marker syntax ->
-  `source.unavailable` (3) reason `local_db_version_invalid`; unsupported ALPM
-  marker/pacman DB version -> `source.unavailable` (3) reason
-  `local_db_unavailable`.
+- `TestPreflightUnsupportedMarkerVersion`: malformed ASCII marker syntax
+  (non-digit, extra LF/space, 19+ digits, >32 bytes, empty) ->
+  `source.unavailable` (3) reason `local_db_version_invalid`; valid other
+  integer ALPM marker/pacman DB version (including 0, 8, and non-9 18-digit
+  values) -> `source.unavailable` (3) reason `local_db_unavailable`; supported
+  marker `9`/`9\n` accepted.
 
 **Exact acquisition/query error mapping table (normative):**
 
@@ -740,13 +790,17 @@ No `internal/officialsearch` acquisition code/tests are added or modified.
 | Caller context cancellation/deadline | `cancelled` (5) | bounded cancel details; no partial snapshot/plan |
 | Strict config load/read failure: nil loader/config, missing/unreadable host config file, or loader I/O error | `config.unreadable` (3) | reason `pacman_config_unreadable`; no defaults |
 | Strict config syntax/Architecture/DBPath/HoldPkg rule failure (`StrictSyntaxError`/`ErrStrictSyntax`) | `config.syntax` (3) | fixed bounded reason/detail; no query |
-| Non-host adapted root / non-`/` RootDir | `policy.root_override_denied` (5) | details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` |
+| Non-host adapted root / raw `RootDir` not empty or exactly `/` (aliases rejected) | `policy.root_override_denied` (5) | details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` |
 
 **Strict config / root identity tests in orphanacq:** test config RootDir `""`
-and `"/"` accepted; `RootDir:"/alt"`, kind != `HOST`, `RootPath != "/"`,
+and `"/"` accepted; `RootDir:"/alt"` and alias forms `//`, `/.`, `/./`,
+`/tmp/..`, `/a/../..` rejected; kind != `HOST`, `RootPath != "/"`,
 `AllowsHostMutation != true`, relative/unclean DBPath reject closed before any
-runner query with exact code/reason above; config fingerprints preserved in
-snapshot.
+runner query with exact code/reason above (aliases map
+`policy.root_override_denied`); wrapped/joined bare `ErrStrictSyntax` maps
+`config.syntax` field `config`, concrete strict errors preserve sanitized
+reason/field, unsafe/overlong fields are sanitized, and joined non-strict
+errors stay `config.unreadable`; config fingerprints preserved in snapshot.
 
 ### 4.3 Bounded production runner tests (`internal/pacman/limited_runner_test.go`)
 
@@ -790,6 +844,11 @@ Required tests:
   executable returns bounded missing-tool error (no raw path/env leak); normal
   exit/result mirrors existing `ExecRunner` contract; nonzero exit includes
   bounded exit code only.
+- Coverage helper hygiene: the test-only `limitedDisableHelperCoverageWarning`
+  helper sets `GOCOVERDIR` only after the helper body returns and only when
+  unset, preventing `go test -cover ./internal/pacman` helper stderr warnings
+  without changing the sanitized environment observed by the helper or any
+  production behavior.
 - `TestLimitedExecRunnerNoPublicOverrideSeam`: AST/export check that no
   exported option/field/env/config path can loosen caps, choose executable,
   change cwd/env allowlist, or extend deadlines; only `MaxStdoutBytes`/
@@ -944,8 +1003,9 @@ Add app-local helpers in `internal/app/orphans_test.go`:
   `[unreadable]` forms), generic fixture names only;
 - `orphanSlqFixture(names...)` producing newline-delimited literal names;
 - `orphanDBFixture(t, repos...)` creating absolute temp `<DBPath>/local` real
-  dir, `<DBPath>/local/ALPM_DB_VERSION` regular file with valid decimal digits
-  (1..32 bytes), `<DBPath>/sync` real dir, and `<DBPath>/sync/<repo>.db`
+  dir, `<DBPath>/local/ALPM_DB_VERSION` regular file of size 1..32 bytes with
+  valid content 1..18 decimal digits optionally followed by one final LF
+  (normally `9\n`), `<DBPath>/sync` real dir, and `<DBPath>/sync/<repo>.db`
   regular files size >=1; optional deterministic mtime setting via `Chtimes`;
 - `orphanConfigFixture(t, dbpath, repos, holdPkg...)` returning strict
   `*pacmanconf.Config` with host `/` RootDir, absolute clean DBPath, non-empty
@@ -969,7 +1029,7 @@ Add app-local helpers in `internal/app/orphans_test.go`:
 | --- | --- | --- |
 | `TestOrphansValidationOrderAndGates` (`orphans_test.go`) | Full 13-step cases using injected counters; help/version with config missing; conflicts; source/kind; root+orphans with euid0 and valid root; dependency errors; euid0 variants; real non-TTY/`--no-input`/`--yes`; missing elevation; config load failure; effective offline; operand/keep validation; missing keep; digest mismatch; prompt/revalidation. | Exact step precedence and error code/exit/details from Section 6.3; counter zeros/order for config load, path stat, runner, stdin, elevation, logger, prompt; no side effects before failing step; help/version exits 0 with zero config/path/runner; real non-TTY/euid before step 9; dry-run config before step 9; supplied digest mismatch before prompt/second snapshot/elevation/logs. |
 | `TestOrphansEuidZeroEnvironmentFreeRefusal` | euid seam 0 with `remove --orphans --dry-run`, real `--yes`, real TTY, `--no-input`, zero-candidate fixture, post-syntax operand `remove --orphans extra`, `--json` and human, hostile/missing env and NO_COLOR/TERM unset; `LookupEnv`/path-stat/config/runner/stdin/logger/elevation instrumentation; compare ordinary non-orphan euid0 dry-run admission. | Every executed orphan form fails `policy.root_execution_denied` exit 5 details exactly `{"command":"remove"}`; `LookupEnv` count 0 (no `NO_COLOR`/`TERM`), no path stat/config/runner/stdin/prompt/logger/elevation; no log/state/cache files; help/version exit 0 no config; ordinary remove euid0 dry-run admission unchanged. |
-| `TestOrphansRootAndHostRootRejected` | `--root <valid temp dir>` with `--orphans` dry-run/real/`--yes`, euid0, missing/invalid root value, duplicate root; host config `RootDir` `""` vs `"/"` accepted; host config `RootDir:"/alt"`; adapted root kind != HOST / RootPath != `/` / AllowsHostMutation false; relative/unclean DBPath; explicit `remove --root --dry-run`. | `--root` + `--orphans` valid root -> `usage.unsupported_flag` 2 details command `"remove"`, option `"--root"`, before euid/config/root stat; parser syntax/duplicate earlier; non-`/` RootDir/non-host adapted root -> `policy.root_override_denied` 5 details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` with zero runner queries; relative/unclean DBPath -> `config.syntax` 3; empty/"/" RootDir accepted; ordinary `remove --root --dry-run` unchanged. |
+| `TestOrphansRootAndHostRootRejected` | `--root <valid temp dir>` with `--orphans` dry-run/real/`--yes`, euid0, missing/invalid root value, duplicate root; host config `RootDir` `""` vs `"/"` accepted; host config `RootDir:"/alt"` and alias forms `//`, `/.`, `/./`, `/tmp/..`; adapted root kind != HOST / RootPath != `/` / AllowsHostMutation false; relative/unclean DBPath; explicit `remove --root --dry-run`. | `--root` + `--orphans` valid root -> `usage.unsupported_flag` 2 details command `"remove"`, option `"--root"`, before euid/config/root stat; parser syntax/duplicate earlier; raw `RootDir` not empty/exactly `/` (including aliases) or non-host adapted root -> `policy.root_override_denied` 5 details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` with zero runner queries; relative/unclean DBPath -> `config.syntax` 3; empty/"/" RootDir accepted; ordinary `remove --root --dry-run` unchanged. |
 | `TestOrphansDryRunQueriesAndOutput` (`orphans_output_test.go`) | Non-root, TTY/non-TTY dry-run with R-01/R-07/R-08/R-12/R-06/R-14 fixtures; two repeated runs; `--offline --dry-run`; config repos core/extra. | Exit 0 JSON `ok:true`, `command:"remove"`, `data.dry_run:true`, `operation:"remove"`, exact dry-run shape includes `plan_digest` and `freshness`; `changes.remove` sorted bytewise exact names/versions/source null/action remove; `requires_confirmation` true iff non-empty; `orphans` exact shape/order/non-null; warnings exact order; repeated digest identical; fake runner calls exactly `-Qii --color never` then `-Slq --color never` per snapshot; no elevation/logger/logs/stdin/prompt/writes; no network/refresh. |
 | `TestOrphansRealConfirmationRevalidationElevationCompleted` | TTY real non-empty candidate + protected explicit; input `y\n`; `--yes` variant with tracking reader; second snapshot same; helper success. | Preview to stderr before prompt, prompt stderr/default no; after confirm second full snapshot/revalidation (runner calls = 4 total with exact query argv); `Elevation.Run` called exactly once with `ActionRemove` and exact sorted second-plan target operands, no `-s`/`-c`/`-n`/`--noconfirm`/`--root`/raw flags; completed JSON `dry_run:false`, `operation:"remove"`, `completed:true`, `changes.removed` exact sorted entries, no `freshness`, no top-level `plan_digest`, `orphans` present with `no_op:false`; logs four events exact `operation:"remove"`/`target_count`; exit 0; `--yes` skips only pscku prompt, does not read stdin, still revalidates (4 runner calls) and elevates once. |
 | `TestOrphansDeclineEOFAndCancel` | TTY real inputs `n\n`, empty `\n`, `nope\n`, EOF closed reader; context canceled during confirmation/revalidation. | Decline/EOF/invalid -> `cancelled` exit 5, no second snapshot (unless revalidation cancellation case), no elevation/logs/state writes/helper; prompt/preview stderr only, JSON success not emitted; context cancellation during confirmation/revalidation -> `cancelled` 5 exact (not `plan.stale`), no elevation/logs; no stdin read on `--yes`. |
@@ -985,6 +1045,10 @@ Add app-local helpers in `internal/app/orphans_test.go`:
 | `TestOrphansFreshnessAndDigestExclusion` (`orphans_digest_test.go`) | Same snapshot/policy with varied sync mtimes/ages/offline/dry-run/yes/TTY/JSON/human; age boundary; change repo order; backup state changes. | Freshness/mtime/age/offline/dry-run/yes/TTY/presentation/backup changes do NOT change plan digest; online dry-run, `--offline --dry-run`, and real online (where not refused) share same digest; repo order/config fingerprint change DOES change digest; stale warning appears without refresh; runner call count shows no `-Sy`/refresh. |
 | `TestOrphansUnresolvedOperation` | `writeRepairOperation(t, stateV1, "op-orphan")`; dry-run and real `--yes`/interactive. | Dry-run exit 0 with `planner.recovery.unresolved_operation` warning (read-only, no elevation/logs, supports documented order); real mutation blocked `state.unresolved_operation` exit 5 before confirmation/elevation/logs/helper regardless `--yes`; deterministic details operation IDs; no state mutation. |
 | `TestOrphansConcurrentInvocationIsolation` | Run multiple concurrent in-process orphan invocations with separate injected deps/fakes/clocks/readers; concurrent `orphan.Select` on shared immutable snapshots under `-race`; no shared global mutable state. | Each invocation uses its own snapshot/digest/output/log eligibility; no data races/deadlocks/mutation of shared snapshots; per-invocation results deterministic; race detector clean. |
+| `TestOrphanRemoveCancellationAfterPlanBoundaries` (`perf_audit_fixes_test.go`) | Cancel context at end of first plan during dry-run and real `--yes`; cancel at end of second plan after confirmation. | Exit 5 `cancelled`; first-plan cancel prevents dry-run success/confirmation; second-plan cancel prevents elevation/logging; zero stdin/elevation/logger/logs-dir writes; tree unchanged. |
+| `TestOrphanConfirmationNilStderrFailsClosedWithoutPanic` / `TestOrphanPromptWriterNilSafe` (`perf_audit_fixes_test.go`) | Real orphan confirmation with nil Stderr and nil/zero prompt writers. | Fails closed exit 5 `consent.required` without panic, stdin read, elevation, logger, or logs dir; `Write` returns error safely for nil receiver/underlying writer. |
+| `TestOfflineRefusedPreservesConfigWarnings` (`perf_audit_fixes_test.go`) | Effective offline real orphan invocation with skipped user config warning. | Exit 3 `offline.refused`; failure envelope preserves prior config warning; zero runner/stdin/elevation/logger/logs writes; tree unchanged. |
+| `TestRealLoadStrictOrphanConfigSyntaxFieldEnvelopes` / `TestOrphanConfigSyntaxFieldValidationAndNonConfigStability` (`perf_audit_fixes_test.go`) | Strict config files with relative DBPath secret, missing Architecture, invalid HoldPkg secret, duplicate repo secret, malformed section; synthetic bounded/unsafe field tokens. | Exit 3 `config.syntax` with exact `operation`/`reason`/closed `field`; no secret echo; non-config errors unchanged; invalid/overlong fields omitted; zero runner/elevation/logger side effects. |
 
 ### 7.2.1 Normative warning messages, human preview, and streams
 
@@ -1109,7 +1173,7 @@ These are the authoritative full-command E2E journeys (not built-binary):
 | Config/environment pscku load failure | `config.*` (3) | existing config mapping; orphan host pacman syntax/validation -> `config.syntax`, missing/unreadable host config or loader I/O -> `config.unreadable` (`pacman_config_unreadable`) |
 | Strict pacman config missing/unreadable file or loader I/O failure (including nil loader/config) | `config.unreadable` (3) | reason `pacman_config_unreadable`; no defaults |
 | Strict pacman config Include/repo/DBPath/Architecture/HoldPkg/compile limits (`StrictSyntaxError`/`ErrStrictSyntax`) | `config.syntax` (3) | fixed bounded reason/details; before query |
-| Non-host config RootDir/adapted root | `policy.root_override_denied` (5) | exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` |
+| Non-host config raw RootDir (aliases rejected)/adapted root | `policy.root_override_denied` (5) | exactly `{"operation":"remove","reason":"alternate_root_unsupported"}` |
 | `-Qii` failure/nonzero/stderr-on-exit0/runner error | `source.unavailable` (3) | operation remove, reason `local_db_unavailable` |
 | `-Slq` failure/nonzero/stderr-on-exit0/runner error | `source.unavailable` (3) | operation remove, reason `sync_db_unavailable` |
 | Missing runner/fixed binary | `environment.missing_tool` (3) | fixed bounded reason token (exact chosen constant), no raw path/env |
@@ -1239,7 +1303,7 @@ panic/unbounded allocation.
 | `internal/buildinfo/buildinfo.go` | Default `Version = "0.5.0"`; link-time injection docs updated. | `go test -count=1 ./internal/buildinfo` (updated `TestDefaults`); built version commands below. |
 | `scripts/build-release.sh` | Untagged/no-override fallback exactly `0.5.0-dev`; no credentials/push behavior change. | `TestV05OrphansReleaseDocsVersion` reuses release-script fake-toolchain fallback; release commands below. |
 | `.github/workflows/ci.yml` | `PSCKU_VERSION: 0.5.0`; version checks `pscku 0.5.0` and JSON `"version":"0.5.0"`; existing test/race/vet/fmt/build/checksum gates retained. | `TestV05OrphansReleaseDocsVersion` token checks; Section 10 commands. |
-| `docs/release/v0.5.0.md` (created and finalized for v0.5.0) | New release notes for fixed scope: `remove --orphans`, opt-ins, `--keep` per-invocation/dedup/caps with empty/control classification (Unicode Cc/Cf/invalid UTF-8), exact `-Qii` then `-Slq` vectors, strict config (syntax -> `config.syntax`; missing/unreadable loader -> `config.unreadable`) and preflight mapping (missing configured repo DB -> `sync_repository_missing`, EACCES/EPERM -> `orphan_preflight_permission`, symlink/non-regular/empty -> `sync_db_unavailable`, clean-stderr malformed -> `installed_metadata_invalid`), euid-0 refusal incl dry-run environment-free, `--root` rejection/alternate root policy, `--source` mutation rules (`external|aur` pre-config `policy.source_unsupported`; valid `auto|official` `usage.unsupported_flag`; invalid/missing parser errors), zero-repo/empty-sync fail-closed, no-op, unchanged helper/grammar, exact error mappings/reasons/details/warnings order/stderr format, output shapes/freshness (clock rollback keeps `fetched_at`, `age_seconds:null`, `stale:true`; `fetched_at` null only unknown/invalid/missing mtime), logging eligibility/4 events, package layout (`internal/orphan`/`internal/orphanacq`/`internal/pacman/limited_runner.go`, `internal/officialsearch` unchanged, `internal/orphans` absent), limitations (`--recursive`/`--no-save` unknown, no helper changes, no durable keep, no config path seam). | `TestV05OrphansReleaseDocsVersion` existence + required token assertions (not brittle exact prose); link targets exist; corrected reference `internal/app/external_v02_contract_test.go`; no nonexistent e2e path. |
+| `docs/release/v0.5.0.md` (finalized for v0.5.0) | New release notes for fixed scope: `remove --orphans`, opt-ins, `--keep` per-invocation/dedup/caps with empty/control classification (Unicode Cc/Cf/invalid UTF-8), exact `-Qii` then `-Slq` vectors, strict config (syntax -> `config.syntax`; missing/unreadable loader -> `config.unreadable`) and preflight mapping (missing configured repo DB -> `sync_repository_missing`, EACCES/EPERM -> `orphan_preflight_permission`, symlink/non-regular/empty -> `sync_db_unavailable`, clean-stderr malformed -> `installed_metadata_invalid`), euid-0 refusal incl dry-run environment-free, `--root` rejection/alternate root policy, `--source` mutation rules (`external|aur` pre-config `policy.source_unsupported`; valid `auto|official` `usage.unsupported_flag`; invalid/missing parser errors), zero-repo/empty-sync fail-closed, no-op, unchanged helper/grammar, exact error mappings/reasons/details/warnings order/stderr format, output shapes/freshness (clock rollback keeps `fetched_at`, `age_seconds:null`, `stale:true`; `fetched_at` null only unknown/invalid/missing mtime), logging eligibility/4 events, package layout (`internal/orphan`/`internal/orphanacq`/`internal/pacman/limited_runner.go`, `internal/officialsearch` unchanged, `internal/orphans` absent), limitations (`--recursive`/`--no-save` unknown, no helper changes, no durable keep, no config path seam). | `TestV05OrphansReleaseDocsVersion` existence + required token assertions (not brittle exact prose), including `d65f95fbc82a4248b183f4c796727cef6f85402c`, `1..18 decimal digits`, `1..32 bytes`, `MaxDependencyMatchWork`/`67108864`, and absent checks for stale intermediate hashes/old ALPM bounds/finalization-task claims; link targets exist; corrected reference `internal/app/external_v02_contract_test.go`; no nonexistent e2e path; release notes self-reference finalization note present. |
 | `CHANGELOG.md`, `README.md`, `docs/usage.md` | Add v0.5.0 summary/command usage/limits; remove stale claims that orphan remove is entirely deferred (historical v0.1-v0.4 notes remain clearly historical); document both remove usage forms, opt-ins, `--keep`, euid/root/offline/no-op, strict config, warnings/output/logging, limits. | Release test token checks; manual diff review; docs consistency grep for "orphans"/"deferred" scoped to relevant sections; historical entries unchanged. |
 | `docs/design/cli-contract.md`, `security-model.md`, `transaction-planner.md` | Normative updates: new options/help/applicability/keep raw caps/validation order; both `policy.root_execution_denied` exact `{"command":"remove"}` and `policy.root_override_denied` exact `{"operation":"remove","reason":"alternate_root_unsupported"}` rows; exact warning stderr format/order/messages; `policy.refused` reasons; `config.syntax` cases plus `config.unreadable` for missing/unreadable host config/loader I/O; `plan.stale` reasons; corrected preflight/sync-DB/`--source`/`--keep` mappings; completed vs dry-run output shapes/freshness (rollback keeps `fetched_at`, null only unknown/invalid/missing mtime); security-model migration states v0.5 supersedes prior euid-0 dry-run read-only admission and `--root` wording for `remove --orphans` only while ordinary commands keep prior rules; transaction-planner status-header update unconditional recording additive `plannerbridge` selection/context/digest fields, `--recursive`/`--no-save` deferred, helper unchanged, historical text preserved. | Release test token checks for required clauses/rows/link targets; existing contract tests remain passing. |
 | `docs/research/remove-orphans.md`, historical release notes/design docs | Preserve v0.1-v0.4 release notes, historical design/log docs, older CHANGELOG entries, and research body unchanged; only line 3 status header of research file may change. | Static/content diff test or review; no historical rewrites. |
@@ -1273,13 +1337,13 @@ checks were re-run versus not re-run. Make no reproducibility claim beyond
 observed output. `make release` additionally runs fmt/vet/test/build/checksum
 and MUST pass when actually run.
 
-## 12. Existing tests likely impacted (exhaustive inventory)
+## 12. Existing tests updated and regression boundaries (exhaustive inventory)
 
-The following existing tests/fixtures are expected to require changes in the
-same implementation/test change. Any other existing test failure is a
-regression unless caused by a documented behavior change above. Ordinary
-remove tests and `internal/officialsearch` tests should stay unchanged (except
-version assertions noted below) and must remain green.
+The following existing tests/fixtures were updated for the implemented v0.5
+behavior and hardening. Any other existing test failure is a regression unless
+caused by a documented behavior change above. Ordinary remove tests and
+`internal/officialsearch` tests remain unchanged (except version assertions
+noted below) and must stay green.
 
 ### 12.1 CLI grammar/count/rejection tests
 
@@ -1439,63 +1503,69 @@ version assertions noted below) and must remain green.
   notes clearly scoped. All links introduced/updated in docs and this test
   document MUST resolve.
 
-## 13. Acceptance checklist
+## 13. Coverage checklist
 
-- [ ] Only `docs/design/orphans-test-v0.5.md` changed in this planning task;
-      no Go implementation files touched; committed in the isolated worktree as
-      `docs(design): revise v0.5 orphan test strategy`.
-- [ ] Test package/file ownership matches Section 2.1: `internal/orphan`,
-      `internal/orphanacq`, `internal/pacparse`, `internal/pacman/
-      limited_runner_test.go`, `internal/plannerbridge`, `internal/app/
-      orphans*.go`, `internal/cliargs`, `internal/e2e`; `internal/orphans`
-      absent; `internal/officialsearch` unmodified; no production config-path
-      seam; built-binary limited to help/version/pure usage/no-host-config
-      refusals with success in-process app E2E.
-- [ ] R-01..R-21 exact outcomes cover unknown-reason/self-edge blockers no
-      plan, R-11 `Policy.Keep`/`keep`, R-14..R-18 orphan sweep outcomes with
-      targeted removal tests separate ordinary remove, zero-repo/empty-sync
-      fail closed, `[unreadable]` backup accepted/inert, HoldPkg supported
-      subset vs libc + unsupported `config.syntax` + match work cap.
-- [ ] CLI keeps: duplicate dedup after validation, raw occurrence/byte caps,
-      256 distinct cap, exact `value_index`/reason details, `--root`+`--orphans`
-      `usage.unsupported_flag` step 4, exact 13-step validation order,
-      `--keep`/operand details, usage lines/help/applicability.
-- [ ] euid-0 environment-free exact details, host non-`/` root
-      `policy.root_override_denied` exact details, strict `LoadStrict` cases,
-      preflight read-only checks, runner fixed path/env/caps/deadlines/
-      cancellation, query exact argv/order and exact error mappings (no
-      alternatives/or).
-- [ ] Planner bridge request/context/selection/digest tests cover offline
-      exclusion, domain separation, backup/freshness exclusion, ordinary
-      remove byte-identical canonical bytes/digests, target limit planner +
-      direct helper defense, revalidation cancellation/failure/drift reasons,
-      all graph/output/keep/hold caps and near-cap performance/iterative SCC.
-- [ ] App tests cover all gates/refusals/no-op/output shapes/human preview
-      including `protected (0)`/exact warning codes order messages and stderr
-      format/freshness boundary/digest exclusion/cancellation/failure mapping,
-      in-process E2E success journeys with injected config/runner/elevation/
-      logger/euid/clock.
-- [ ] Logging tests assert pre-boundary silence/no artifacts, post-boundary
-      finish records once, exact four-event fields/operation/backend/
-      target_count, privacy canaries, non-fatal sink failures; existing
-      logging tests remain green.
-- [ ] Limited built-binary E2E tests use temp shims/env/network sentinel, no
-      host config/seam, assert no tool/network/log/state writes and no secrets;
-      release/docs/version tests cover `0.5.0`/`0.5.0-dev`, corrected
-      `internal/app/external_v02_contract_test.go` path, package layout,
-      security supersession, unconditional transaction-planner update,
-      historical preservation, appendix link, final tag/checksum procedure,
-      and generated commands record only observed results.
-- [ ] Exact impacted tests in Section 12 updated; commands in Sections 10-11
-      are specified as required verification only and no unrun test result is
-      claimed by this document.
+- Test package/file ownership matches Section 2.1: `internal/orphan`,
+  `internal/orphanacq`, `internal/pacparse`, `internal/pacmanconf`,
+  `internal/pacman/limited_runner_test.go`, `internal/plannerbridge`,
+  `internal/app/orphans*.go` and hardening tests, `internal/cliargs`,
+  `internal/e2e`; `internal/orphans` absent; `internal/officialsearch`
+  unmodified; no production config-path seam; built-binary limited to
+  help/version/pure usage/no-host-config refusals with success in-process app
+  E2E.
+- R-01..R-21 exact outcomes cover unknown-reason/self-edge blockers no plan,
+  R-11 `Policy.Keep`/`keep`, R-14..R-18 orphan sweep outcomes with targeted
+  removal tests separate ordinary remove, zero-repo/empty-sync fail closed,
+  `[unreadable]` backup accepted/inert, HoldPkg supported subset vs libc +
+  unsupported `config.syntax` + match work cap.
+- CLI keeps: duplicate dedup after validation, validation of every occurrence
+  before raw caps/dedup, raw occurrence/byte/256-distinct caps, exact
+  `value_index`/reason details, `--root`+`--orphans` `usage.unsupported_flag`
+  step 4, exact 13-step validation order, `--keep`/operand details, usage
+  lines/help/applicability.
+- euid-0 environment-free exact details, raw `RootDir` empty/exactly `/` and
+  alias rejection, host non-`/` root `policy.root_override_denied` exact
+  details, strict `LoadStrict`/sentinel/closed-field cases, preflight
+  read-only checks and ALPM 1..18-digit/optional-LF bounds, runner fixed
+  path/env/caps/deadlines/cancellation plus residual PID/PGID race wording in
+  release limitations, query exact argv/order and exact error mappings (no
+  alternatives/or).
+- Planner bridge request/context/selection/digest tests cover offline
+  exclusion, domain separation, backup/freshness exclusion, ordinary remove
+  byte-identical canonical bytes/digests, target limit planner + direct helper
+  defense, revalidation cancellation/failure/drift reasons, all
+  graph/output/keep/hold/dependency-match caps, satisfier cache/duplicate-key
+  fast, budget boundary/overflow, snapshot/digest relation-total cap,
+  deterministic duplicate/snapshot/HoldPkg validation, and near-cap
+  performance/iterative SCC.
+- App tests cover all gates/refusals/no-op/output shapes/human preview
+  including `protected (0)`/exact warning codes order messages and stderr
+  format/freshness boundary/digest exclusion/cancellation/failure mapping,
+  cancellation after first and second plans, nil-stderr `consent.required`,
+  offline warning preservation, strict config field envelopes, in-process E2E
+  success journeys with injected config/runner/elevation/logger/euid/clock.
+- Logging tests assert pre-boundary silence/no artifacts, post-boundary
+  finish records once, exact four-event fields/operation/backend/
+  target_count, privacy canaries, non-fatal sink failures; existing logging
+  tests stay green.
+- Limited built-binary E2E tests use temp shims/env/network sentinel, no host
+  config/seam, assert no tool/network/log/state writes and no secrets;
+  release/docs/version tests cover `0.5.0`/`0.5.0-dev`, corrected
+  `internal/app/external_v02_contract_test.go` path, package layout, security
+  supersession, unconditional transaction-planner update, historical
+  preservation, appendix link, hardened ALPM/caps/verification tokens and
+  stale-claim absence, self-reference final-tag handling, and generated
+  commands record only observed results.
+- Exact impacted tests in Section 12 were updated; commands in Sections 10-11
+  are verification specifications, and test-result claims belong to the
+  release verification record, not this document.
 
 ## 14. Limitations and explicit non-claims
 
-- This document defines tests and commands only; **no tests were run to
-  produce this document**, and no pass/fail/release claim is implied by the
-  presence of this matrix. Actual verification evidence belongs in the
-  implementation/release report.
+- This document defines deterministic tests and commands; it does not itself
+  claim pass/fail/release results. Observed verification evidence for v0.5.0
+  is recorded in `docs/release/v0.5.0.md` and the release verification record,
+  not implied by the presence of this matrix.
 - There is no production config-path seam for built-binary orphan
   success/config journeys; built-binary E2E is intentionally limited to
   help/version, pure usage/grammar errors, and refusals requiring no host

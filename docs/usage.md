@@ -111,7 +111,7 @@ non-absolute `DBPath`, empty/missing `Architecture` with no host fallback, and
 `HoldPkg` patterns compiled with the conservative orphan fnmatch subset; no
 production config-path override seam is added). A read-only fd-based
 no-follow preflight checks `<DBPath>/local`, `<DBPath>/sync`,
-`<DBPath>/local/ALPM_DB_VERSION` (1..32 decimal digits), and each configured
+`<DBPath>/local/ALPM_DB_VERSION` (regular readable non-symlink file of size 1..32 bytes containing 1..18 decimal digits, optionally followed by exactly one final LF), and each configured
 `<DBPath>/sync/<repo>.db` before either query, creating or changing nothing,
 taking no locks, and performing no `db.lck` probes or directory creation. Orphan
 planning writes no local DB/`%REASON%` or pscku state/cache/lock files and never
@@ -506,7 +506,7 @@ Common options:
 | `--no-input` | Commands (ignored by help/version) | Disables all prompts; official real mutations (including real `remove --orphans` even with `--yes` or zero candidates) fail with `policy.unattended_unsupported` (5); `aur review` fails `review.required`; confirmations fail `consent.required` (including real `cache prune` and real `logs purge`); network build consent fails `consent.required`. Accepted and has no effect for read-only `cache status`/`cache verify`/`cache prune --dry-run` and `logs status`/`logs show`/`logs purge --dry-run`. |
 | `--config <path>`, `--no-config`, `--profile <name>` | Not accepted by `source`, `cache`, or `logs` commands; accepted by `aur review`/`build`/`install`, read-only/AUR metadata commands, and `remove` including `--orphans`; ignored by help/version | Config selection; `--no-config` conflicts with `--config` and `--profile`. For `remove --orphans`, `--no-config` disables only pscku config/profile/registry discovery and does not skip strict host pacman config (`pacmanconf.LoadStrict`), `HoldPkg`, local DB, or sync DB resolution. `cache` and `logs` commands reject these with `usage.unsupported_flag` (exit 2) and never read config/profile env or files. |
 | `--offline` | `search`, `info`, `install`, `remove`, `upgrade`, `upgradeable`, `list`, `doctor`, `aur search`, `aur info`, `aur review`, `aur build`, `aur install`; ignored by help/version | No network attempts. AUR `search`/`info` replay valid cached entries read-only or fail `offline.metadata_unavailable`; `aur review`/`build`/`install` fail closed offline/without tooling as described below. Real `remove --orphans` fails `offline.refused` (3); `remove --orphans --dry-run` is a read-only local/sync DB preview with no refresh/network and advisory mtime-only freshness. Not accepted by `source`, `cache`, or `logs` commands (`usage.unsupported_flag`, exit 2); `cache` and `logs` commands never read `network.offline` or `PSCKU_OFFLINE`. |
-| `--root <path>` | `search`, `info`, `list`, `upgradeable`, `doctor`, `install`, `remove`, `upgrade`; ignored by help/version | Existing absolute directory for unprivileged read-only alternate-root queries; also used for external `info` installed-version lookup. Real mutations with `--root` fail `policy.root_override_denied` (5). Combined with `--orphans` on `remove`, always pure applicability `usage.unsupported_flag` (exit 2) at step 4 with command `"remove"` and option `"--root"`, before euid/config/alternate DB access, for both `--dry-run` and real; after config resolution a non-host `RootDir`/resolved root fails `policy.root_override_denied` (exit 5, details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`) before any query. Ordinary `remove --dry-run --root` is unchanged. Not accepted by `source`, `aur`, `cache`, or `logs` commands. |
+| `--root <path>` | `search`, `info`, `list`, `upgradeable`, `doctor`, `install`, `remove`, `upgrade`; ignored by help/version | Existing absolute directory for unprivileged read-only alternate-root queries; also used for external `info` installed-version lookup. Real mutations with `--root` fail `policy.root_override_denied` (5). Combined with `--orphans` on `remove`, always pure applicability `usage.unsupported_flag` (exit 2) at step 4 with command `"remove"` and option `"--root"`, before euid/config/alternate DB access, for both `--dry-run` and real; after config resolution raw host `RootDir` must be empty or exactly `/` (aliases rejected) and a non-host `RootDir`/resolved root fails `policy.root_override_denied` (exit 5, details exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`) before any query. Ordinary `remove --dry-run --root` is unchanged. Not accepted by `source`, `aur`, `cache`, or `logs` commands. |
 | `--source <auto\|official\|external\|aur>` | `search`, `info` | Read-only source selection. External is now supported for signed-manifest metadata. On mutations, valid `--source external`/`--source aur` fail pre-config `policy.source_unsupported` (5); valid `--source auto`/`--source official` fail applicability `usage.unsupported_flag` (2); unknown/invalid enum values fail parser `usage.invalid_argument` (2), and a missing value fails parser `usage.missing_argument` (2). Not accepted by `aur`, `source`, `cache`, or `logs` commands. |
 | `--dry-run`, `--yes`, `--plan-digest <sha256:64-hex>` | `install`, `remove` (including `--orphans`), `upgrade`; `--dry-run` only also on `cache prune` and `logs purge` | See [package mutations](#install-remove-and-upgrade), [`remove --orphans`](#remove---orphans), [cache commands](#cache-commands), and [logs commands](#logs-commands). On `remove --orphans`, dry-run is read-only/advisory and never prompts; `--yes` skips only pscku's confirmation for real non-empty plans (never pacman/`HoldPkg` prompts) and has no effect on dry-run/no-op; `--plan-digest` mismatch fails `plan.stale` (`plan_digest_mismatch`, exit 5) even for dry-run/no-op before prompt/second snapshot/elevation/logs. `--dry-run` is accepted only by `cache prune`/`logs purge` (rejected on `cache status`/`cache verify` and `logs status`/`logs show`); `--yes` and `--plan-digest` are not accepted by any `cache` or `logs` command. |
 | `--kind`, `--fingerprint`, `--allowed-origin`, `--key-file` | `source add` | See [source commands](#source-commands). |
@@ -701,8 +701,10 @@ no new canonical error code. New/exact rows and details:
   validation step 6 before environment/path/config/runner/prompt/stdin access
   by an environment-free emitter.
 - `policy.root_override_denied` (5): after config resolution, host config
-  `RootDir` non-empty and not `/`, or adapted resolved root not host `/` (root
-  identity not `HOST`, `RootPath != "/"`, or `AllowsHostMutation != true`);
+  raw `RootDir` must be empty or exactly `/` (aliases such as `//`, `/.`,
+  `/./`, `/tmp/..` are rejected); if it is not, or the adapted resolved root is
+  not host `/` (root identity not `HOST`, `RootPath != "/"`, or
+  `AllowsHostMutation != true`);
   details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}` before any
   query; `DBPath` must be absolute and clean.
@@ -710,7 +712,13 @@ no new canonical error code. New/exact rows and details:
   globs, duplicate repository section names, non-absolute explicit `DBPath`,
   empty/missing `Architecture` (no host fallback), and
   invalid/unsupported/over-limit `HoldPkg` patterns (64 patterns, 256 bytes per
-  pattern, 4096 total pattern bytes).
+  pattern, 4096 total pattern bytes). Validation is deterministic: `HoldPkg`
+  patterns are sorted before compile validation, and both concrete
+  `StrictSyntaxError` and bare/joined `ErrStrictSyntax` sentinel errors map to
+  `config.syntax` with bounded `reason` and closed `field` details (for example
+  `config`, `include`, `repositories`, `db_path`, `architecture`, or
+  `HoldPkg`); raw config values, paths, and unwrapped loader errors are never
+  echoed, and joined non-strict errors remain `config.unreadable`.
 - `policy.refused` (5) reasons: `installed_metadata_invalid` (malformed/
   unparseable installed metadata, unsupported dependency/version/provider
   matching, clean-stderr malformed `-Qii`/`-Slq` output, self-dependency
@@ -738,7 +746,8 @@ no new canonical error code. New/exact rows and details:
   `{"option":"--keep","value_index":<1-based keep occurrence>}`; empty/control
   keep values are `usage.invalid_argument` (2) (parser option-validation for
   empty/NUL/C0/DEL controls; step 9 for Unicode Cc/Cf controls and invalid
-  UTF-8); raw keep caps are `usage.invalid_argument` (2) with details
+  UTF-8, validated for every occurrence before raw caps/dedup); raw keep caps
+  are `usage.invalid_argument` (2) with details
   `{"option":"--keep","reason":"too_many_values"|"value_bytes_exceeded"}`;
   orphan operand is `usage.invalid_argument` (2) with
   `{"command":"remove","option":"--orphans","argument_index":<first operand 1-based index>}`;
@@ -752,7 +761,14 @@ no new canonical error code. New/exact rows and details:
   raw occurrences, 64 KiB raw `--keep` value bytes before dedup, 256 distinct
   after dedup (`usage.invalid_argument`); `HoldPkg` 64 patterns/256 bytes per
   pattern/4096 total pattern bytes (`config.syntax`); `MaxHoldMatchWork`
-  67108864 (`graph_limit_exceeded`). Parser/acquisition caps:
+  67108864 and `MaxDependencyMatchWork` 67108864 (`graph_limit_exceeded`, fixed
+  satisfier-matching work cap, no plan). Satisfier matching is cached per unique
+  `(name,constraint)` key shared across `Depends`/`OptionalDeps`; duplicate
+  dependency keys are applied once per package, and deterministic pre-check plus
+  matching budgets charge candidate scans against `MaxDependencyMatchWork`
+  fail-closed before scanning. `MaxRelationEntriesTotal` is additionally
+  enforced by snapshot construction (`SnapshotFromRecords`) and snapshot/digest
+  validation APIs, not only selection. Parser/acquisition caps:
   `MaxQiiInputBytes` 16 MiB, `MaxQiiRecords` 16384, `MaxQiiLineBytes` 1 MiB,
   `MaxNameListInputBytes` 4 MiB, `MaxNameListRecords` 131072; optional
   description max 4096 bytes and entry max 6144 bytes; runner stdout/stderr
@@ -1025,7 +1041,7 @@ Targets and scope:
   mutations; combined with `--orphans` it is always pure applicability
   `usage.unsupported_flag` (exit 2) at validation step 4 (`command:"remove"`,
   `option:"--root"`), before euid/config/alternate DB access, for both dry-run
-  and real. After config resolution, a non-host `RootDir`/resolved root
+  and real. After config resolution, raw `RootDir` must be empty or exactly `/` (aliases rejected); a non-host `RootDir`/resolved root
   fails `policy.root_override_denied` (exit 5, details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}`) before any
   query.
@@ -1210,7 +1226,8 @@ Options and keep bounds:
   `usage.invalid_argument`: empty and ASCII/NUL controls (C0/DEL) are rejected
   by parser option-value validation, while Unicode control/format characters
   (categories Cc/Cf, including C1/bidi format controls) and invalid UTF-8 are
-  rejected at validation step 9. Any other malformed package name (baseline
+  rejected at validation step 9 before raw occurrence/byte/distinct caps are
+  applied. Any other malformed package name (baseline
   1–255 byte grammar `^[A-Za-z0-9@_+][A-Za-z0-9@._+-]{0,254}$`, no repository
   qualifier/version constraint/group/path/leading `-`/`.`/bare `-`) is
   `usage.invalid_target` with details
@@ -1229,8 +1246,9 @@ Options and keep bounds:
   (parser syntax/duplicate errors are earlier), command `"remove"`, option
   `"--root"`, before euid/config/alternate-DB access, for both dry-run and real
   modes. Ordinary `remove` keeps its `--root` behavior. After config resolution,
-  if host config `RootDir` is non-empty and not `/`, or the adapted resolved
-  root is not host `/` (root identity not `HOST`, `RootPath != "/"`, or
+  if host config raw `RootDir` is neither empty nor exactly `/` (aliases such as
+  `//`, `/.`, `/./`, `/tmp/..` are rejected), or the adapted resolved root is
+  not host `/` (root identity not `HOST`, `RootPath != "/"`, or
   `AllowsHostMutation != true`), pscku fails `policy.root_override_denied`
   (exit 5) with details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}` before any
@@ -1354,19 +1372,21 @@ Read-only acquisition, strict config, and preflight:
   production config-path override seam.
 - Before either query, fd-based no-follow open + `fstat` preflight checks
   `<DBPath>/local` is a real readable directory, `<DBPath>/sync` is a real
-  directory, `<DBPath>/local/ALPM_DB_VERSION` is a regular readable file of
-  1..32 bytes decimal digits, and each configured `<DBPath>/sync/<repo>.db` is
-  a regular non-symlink file of size `>= 1`. It performs no writes, locks,
+  directory, `<DBPath>/local/ALPM_DB_VERSION` is a regular readable non-symlink
+  file of size 1..32 bytes whose content is 1..18 ASCII decimal digits
+  optionally followed by exactly one final LF (the supported marker value is
+  `9`), and each configured `<DBPath>/sync/<repo>.db` is a regular non-symlink
+  file of size `>= 1`. It performs no writes, locks,
   `db.lck` probes, or directory creation. Root identity must be host `/` and
   `DBPath` absolute/clean. Preflight `EACCES`/`EPERM` on any required path maps
   `environment.permission` (3) reason `orphan_preflight_permission`. A missing
   `<DBPath>/local` (or unsafe/non-directory local path) maps
-  `source.unavailable` (3) reason `local_db_unavailable`. A missing, malformed,
-  non-regular, or symlinked `ALPM_DB_VERSION` marker (and malformed/too-long/
-  non-decimal marker bytes) maps `source.unavailable` (3) reason
-  `local_db_version_invalid`; a syntactically valid unsupported ALPM marker or
-  pacman DB version maps `source.unavailable` (3) reason
-  `local_db_unavailable`. A missing `<DBPath>/sync` directory or missing
+  `source.unavailable` (3) reason `local_db_unavailable`. A missing, empty,
+  unreadable, non-regular, or symlinked `ALPM_DB_VERSION` marker, more than 32
+  bytes, 19 or more digits, extra LF/space/other bytes, or any non-decimal
+  content maps `source.unavailable` (3) reason `local_db_version_invalid`; a
+  syntactically valid other integer marker/pacman DB version maps
+  `source.unavailable` (3) reason `local_db_unavailable`. A missing `<DBPath>/sync` directory or missing
   configured `<repo>.db` maps `source.unavailable` (3) reason
   `sync_repository_missing`; symlinked/non-regular/empty/open-failure sync DBs
   map `source.unavailable` (3) reason `sync_db_unavailable`.
@@ -1459,7 +1479,8 @@ Fixed caps and fail-closed limits:
 | `MaxSelectionTargets` | 256 | `policy.refused` (5) `target_limit_exceeded` |
 | `MaxSelectionTargetBytes` | 65536 | `policy.refused` (5) `target_limit_exceeded` |
 | `MaxHoldPatterns` / `MaxHoldPatternBytes` / `MaxHoldTotalPatternBytes` | 64 / 256 / 4096 | `config.syntax` (3) |
-| `MaxHoldMatchWork` | 67108864 | `policy.refused` (5) `graph_limit_exceeded` |
+| `MaxHoldMatchWork` | 67108864 | `policy.refused` (5) `graph_limit_exceeded` (no plan) |
+| `MaxDependencyMatchWork` | 67108864 | `policy.refused` (5) `graph_limit_exceeded` (no plan; fixed satisfier-matching work cap) |
 
 Derived/output/graph caps fail `policy.refused` (5) reason
 `graph_limit_exceeded`; target caps fail `policy.refused` (5) reason
@@ -1668,7 +1689,7 @@ pscku --yes remove --orphans --keep keepme
   permission denied: `environment.permission` (3, `orphan_preflight_permission`).
 - euid-0 (including `--dry-run`): `policy.root_execution_denied` (5, details
   exactly `{"command":"remove"}`). `--root` with `--orphans`:
-  `usage.unsupported_flag` (2, step 4). Non-host `RootDir`/resolved root:
+  `usage.unsupported_flag` (2, step 4). Raw `RootDir` must be empty or exactly `/` (aliases rejected); non-host `RootDir`/resolved root:
   `policy.root_override_denied` (5, details exactly
   `{"operation":"remove","reason":"alternate_root_unsupported"}`).
 - `--recursive`/`--no-save`: `usage.unknown_flag` (2). Malformed/extra operand:
@@ -4391,11 +4412,22 @@ and the orphan-only root/euid supersession.
   no-follow preflight checks DB paths and `ALPM_DB_VERSION` with no writes,
   locks, `db.lck` probes, or directory creation. `--root` with `--orphans` is
   rejected at applicability (`usage.unsupported_flag`, 2) and non-host
-  `RootDir`/resolved root fails `policy.root_override_denied` (5, details
+  `RootDir` (which must be empty or exactly `/`; aliases rejected)/resolved
+  root fails `policy.root_override_denied` (5, details
   exactly `{"operation":"remove","reason":"alternate_root_unsupported"}`) before
   any query. No sync refresh, network, pacman DB/`%REASON%` rewrite/`pacman -D`,
   durable requested/keep store, or production config-path override seam exists;
-  `--keep` is per-invocation only.
+  `--keep` is per-invocation only. Post-audit hardening: every `--keep`
+  occurrence is validated before caps/dedup (Unicode Cc/Cf and invalid UTF-8
+  fail `usage.invalid_argument`), duplicate package names and HoldPkg pattern
+  compilation are deterministic (sorted smallest-duplicate/name order, no input
+  mutation), `MaxRelationEntriesTotal` is enforced by snapshot/digest APIs as
+  well as selection, satisfier matching is cached per unique
+  `(name,constraint)` and bounded by `MaxDependencyMatchWork=67108864`
+  (`graph_limit_exceeded`, no plan), strict config syntax maps bare/joined
+  `ErrStrictSyntax` with a closed bounded `field` detail, and cancellation is
+  rechecked after the first and second plans before dry-run/no-op/confirmation
+  or elevation/logs.
 - **Read-only official queries.** Fixed `pacman -Ss/-Si/-Q/-Qu` argv, no
   `-Sy`/refresh, no shell, no elevation, literal escaped search matching.
 - **Strict local files and locks.** Strict JSON config/registry/manifest/state/
@@ -4554,7 +4586,7 @@ and the orphan-only root/euid supersession.
   --offline` uses existing local/sync DBs read-only with no refresh/network;
   real mutations with `--root` fail `policy.root_override_denied` (5), while
   `--root` with `--orphans` is always `usage.unsupported_flag` (2) at
-  applicability step 4 and non-host `RootDir`/resolved root fails
+  applicability step 4; raw `RootDir` must be empty or exactly `/` (aliases rejected) and non-host `RootDir`/resolved root fails
   `policy.root_override_denied` (5, reason `alternate_root_unsupported`);
   unsupported external/pacman-repo selections fail
   `policy.source_unsupported`; `aur install` fails
@@ -4745,9 +4777,17 @@ and the orphan-only root/euid supersession.
   may observe concurrent writer activity; purge locks only after confirmation,
   so concurrent changes yield `plan_changed`. `logs show` structural-only
   display is not an authenticity or tamper-evidence check.
+- **Residual upstream race:** if cancellation or timeout coincides with child
+  exit, os/exec may invoke the cancellation callback after the child has been
+  reaped. The best-effort process-group SIGKILL to -PGID could therefore
+  theoretically signal a recycled PID/PGID. Normal exits do not signal the
+  process group. Eliminating this requires kernel process-group handles or
+  custom reap sequencing outside the current bounded runner design.
 - **No network deployment.** The build/release script only creates local
-  `dist/` artifacts and checksums; it does not push, publish, deploy, or read
-  credentials. CI checks format/vet/tests/build/checksums only.
+  `dist/` artifacts and checksums; it neither pushes, publishes, deploys,
+  signs, nor reads credentials. CI runs `make fmt-check`, `make vet`, tests,
+  race tests, `PSCKU_VERSION=0.5.0` version assertions, build, and checksum
+  verification only (no push, publish, deploy, or credentials).
 - **Build metadata note.** The compiled default is `0.5.0`, but an untagged
   local `make build` reports the described version or `0.5.0-dev` unless
   `PSCKU_VERSION=0.5.0` is set (or a matching clean `v0.5.0` tag exists). See
@@ -4850,6 +4890,14 @@ and the orphan-only root/euid supersession.
   `environment.missing_tool` indicates missing fixed `/usr/bin/pacman` or nil
   runner. Preflight is read-only and never creates paths, takes locks, or
   probes `db.lck`; fix ownership/modes/config externally.
+- **`remove --orphans` confirmation/stream edge cases:** if stderr is nil/
+  unavailable to the confirmation prompt writer, real confirmation fails closed
+  with `consent.required` (exit 5) without panic, stdin read, elevation, or
+  logging. Context cancellation is rechecked after the first plan (preventing
+  dry-run/no-op/confirmation side effects) and after the second revalidation
+  plan (preventing elevation/logging). An effective-offline refusal preserves
+  warnings produced before the failure (for example `config.user_layer_skipped`)
+  in the failure envelope; other pre-planning failures keep `warnings:[]`.
 - **Held package prompt during `remove --orphans`:** a dependency package matching
   resolved `HoldPkg` is protected and shown in `hold exclusions`, protected
   `reasons` includes `hold`, and warning `remove.hold_excluded` is emitted.
@@ -4898,7 +4946,8 @@ and the orphan-only root/euid supersession.
   `--orphans` is always `usage.unsupported_flag` (exit 2) at validation step 4
   with command `"remove"` and option `"--root"` for both dry-run and real,
   before euid/config/alternate DB access; parser syntax/duplicate errors are
-  earlier. After config resolution, non-empty `RootDir` other than `/` or any
+  earlier. After config resolution, raw `RootDir` must be empty or exactly `/`
+  (alias forms such as `//`, `/.`, `/./`, `/tmp/..` are rejected) and any
   resolved root other than host `/` (`HOST` identity, `RootPath == "/"`,
   `AllowsHostMutation == true`) fails `policy.root_override_denied` (exit 5)
   with details exactly
