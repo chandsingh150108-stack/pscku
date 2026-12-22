@@ -147,7 +147,7 @@ func validateStrict(cfg *Config) error {
 	if len(cfg.Options.Architecture) == 0 {
 		return newStrictSyntaxError("architecture", strictReasonSyntax, "pacmanconf: Architecture is required")
 	}
-	patterns := collectHoldPkg(cfg.Options.Extra)
+	patterns := sortedStrictHoldPatterns(collectHoldPkg(cfg.Options.Extra))
 	if _, err := orphan.CompileHoldPatterns(patterns); err != nil {
 		reason := strictReasonSyntax
 		var oe *orphan.Error
@@ -180,4 +180,13 @@ func collectHoldPkg(extra map[string][]string) []string {
 		}
 	}
 	return patterns
+}
+
+func sortedStrictHoldPatterns(patterns []string) []string {
+	if len(patterns) == 0 {
+		return nil
+	}
+	ordered := append([]string(nil), patterns...)
+	sort.Strings(ordered)
+	return ordered
 }

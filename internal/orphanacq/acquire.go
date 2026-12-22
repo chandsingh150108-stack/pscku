@@ -84,6 +84,9 @@ func ResolveConfig(load LoadConfigFunc) (plannerbridge.ResolvedConfig, error) {
 			}
 			return plannerbridge.ResolvedConfig{}, configSyntaxError(reason, field)
 		}
+		if errors.Is(err, pacmanconf.ErrStrictSyntax) {
+			return plannerbridge.ResolvedConfig{}, configSyntaxError(reasonConfigSyntax, "config")
+		}
 		return plannerbridge.ResolvedConfig{}, configUnreadableError()
 	}
 	if cfg == nil {
@@ -104,10 +107,10 @@ func ResolveConfig(load LoadConfigFunc) (plannerbridge.ResolvedConfig, error) {
 	if !archOK {
 		return plannerbridge.ResolvedConfig{}, configSyntaxError(reasonConfigSyntax, "architecture")
 	}
-	if _, err := orphan.CompileHoldPatterns(collectHoldPkg(cfg)); err != nil {
+	if _, err := orphan.CompileHoldPatterns(sortedHoldPatterns(collectHoldPkg(cfg))); err != nil {
 		return plannerbridge.ResolvedConfig{}, errorFromOrphan(err)
 	}
-	if cfg.Options.RootDir != "" && filepath.Clean(cfg.Options.RootDir) != "/" {
+	if cfg.Options.RootDir != "" && cfg.Options.RootDir != "/" {
 		return plannerbridge.ResolvedConfig{}, rootOverrideError()
 	}
 
@@ -125,10 +128,19 @@ func ResolveConfig(load LoadConfigFunc) (plannerbridge.ResolvedConfig, error) {
 	if strings.TrimSpace(adapted.Architecture) == "" || len(adapted.AllowedArchitectures) == 0 {
 		return plannerbridge.ResolvedConfig{}, configSyntaxError(reasonConfigSyntax, "architecture")
 	}
-	if _, err := orphan.CompileHoldPatterns(adapted.HoldPkg); err != nil {
+	if _, err := orphan.CompileHoldPatterns(sortedHoldPatterns(adapted.HoldPkg)); err != nil {
 		return plannerbridge.ResolvedConfig{}, errorFromOrphan(err)
 	}
 	return adapted, nil
+}
+
+func sortedHoldPatterns(patterns []string) []string {
+	if len(patterns) == 0 {
+		return nil
+	}
+	ordered := append([]string(nil), patterns...)
+	sort.Strings(ordered)
+	return ordered
 }
 
 func collectHoldPkg(cfg *pacmanconf.Config) []string {
@@ -155,12 +167,29 @@ func mapAdaptError(err error) error {
 		switch te.Code() {
 		case "config.syntax":
 			field = "repositories"
+			if te.Diagnostic.Details != nil {
+				if raw, ok := te.Diagnostic.Details["field"].(string); ok {
+					if token := closedConfigFieldToken(raw); token != "" {
+						field = token
+					}
+				}
+			}
 		case "planner.metadata.invalid":
 			field = "architecture"
 		}
 		return configSyntaxError(reasonConfigSyntax, field)
 	}
 	return configSyntaxError(reasonConfigSyntax, "config")
+}
+
+func closedConfigFieldToken(s string) string {
+	token := boundedErrorToken(s)
+	switch token {
+	case "config", "include", "repositories", "db_path", "architecture", "HoldPkg":
+		return token
+	default:
+		return ""
+	}
 }
 
 // Acquirer performs bounded read-only orphan acquisition through one Runner.
