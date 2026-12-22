@@ -37,13 +37,33 @@ var (
 
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == limitedRunnerHelperName {
-		os.Exit(limitedRunHelper(os.Args[0]))
+		code := limitedRunHelper(os.Args[0])
+		limitedDisableHelperCoverageWarning(os.Args[0])
+		os.Exit(code)
 	}
 	if len(os.Args) > 1 && os.Args[1] == limitedRunnerChildMarker {
 		time.Sleep(30 * time.Second)
+		limitedDisableHelperCoverageWarning(os.Args[0])
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+// limitedDisableHelperCoverageWarning keeps coverage-instrumented helper
+// subprocesses from printing "warning: GOCOVERDIR not set, no coverage data
+// emitted" to the captured sanitized stderr when they exit via os.Exit.
+// Coverage data is written into the helper's temporary directory, which is
+// cleaned up with the test; the helper body still observes the exact
+// sanitized environment because this runs only after it returns.
+func limitedDisableHelperCoverageWarning(argv0 string) {
+	if os.Getenv("GOCOVERDIR") != "" {
+		return
+	}
+	dir, err := filepath.Abs(filepath.Dir(argv0))
+	if err != nil {
+		return
+	}
+	_ = os.Setenv("GOCOVERDIR", dir)
 }
 
 type limitedHelperConfig struct {

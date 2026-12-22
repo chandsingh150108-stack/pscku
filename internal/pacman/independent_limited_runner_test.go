@@ -37,7 +37,9 @@ func init() {
 	if filepath.Base(os.Args[0]) != indLimitedHelperName {
 		return
 	}
-	os.Exit(indLimitedHelperMain())
+	code := indLimitedHelperMain()
+	limitedDisableHelperCoverageWarning(os.Args[0])
+	os.Exit(code)
 }
 
 type indLimitedHelperConfig struct {
