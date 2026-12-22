@@ -509,11 +509,12 @@ func TestToolProbeFailureClasses(t *testing.T) {
 		const secretBearer = "topsecret"
 		f.runner.fn = func(ctx context.Context, name string, args ...string) (Result, error) {
 			if name == "/usr/bin/pacman" {
-				return Result{
+				result := Result{
 					Stdout:   "raw-child-stdout",
 					Stderr:   "raw-child-stderr",
 					ExitCode: 7,
-				}, fmt.Errorf("failed\npassword=%s https://alice:%s@example.test/x Authorization: Bearer %s\x1b[31mred\x1b[0m %s",
+				}
+				return result, fmt.Errorf("failed\npassword=%s https://alice:%s@example.test/x Authorization: Bearer %s\x1b[31mred\x1b[0m %s",
 					secretPassword, secretURLPass, secretBearer, strings.Repeat("A", 4096))
 			}
 			return healthyRunnerFunc()(ctx, name, args...)

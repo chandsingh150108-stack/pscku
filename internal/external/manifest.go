@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -442,6 +443,10 @@ func validatePackageURLAuthority(raw string, schemeColon int) error {
 	if strings.HasPrefix(authority, "[") {
 		closeIdx := strings.IndexByte(authority, ']')
 		if closeIdx <= 1 {
+			return errors.New("absolute package URL has a malformed IPv6 host")
+		}
+		addr, err := netip.ParseAddr(authority[1:closeIdx])
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
 			return errors.New("absolute package URL has a malformed IPv6 host")
 		}
 		tail := authority[closeIdx+1:]
