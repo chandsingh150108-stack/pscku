@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -170,7 +171,7 @@ func TestMutationGatesRefuseBeforeConfigAndPlanner(t *testing.T) {
 			name: "missing elevation boundary",
 			setup: func() {
 				e.enableTTY()
-				e.euid = 1000
+				e.euid = os.Geteuid()
 				e.deps.Elevation = nil
 			},
 			argv:     []string{"--json", "--config", missingConfig, "install", "app"},
@@ -180,7 +181,7 @@ func TestMutationGatesRefuseBeforeConfigAndPlanner(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			e.euid = 1000
+			e.euid = os.Geteuid()
 			e.deps.Elevation = e.elev
 			tc.setup()
 			code, out, errOut := e.run(tc.argv...)
@@ -201,7 +202,7 @@ func TestMutationGatesRefuseBeforeConfigAndPlanner(t *testing.T) {
 	}
 
 	// Effective config offline is refused before planning as well.
-	e.euid = 1000
+	e.euid = os.Geteuid()
 	e.deps.Elevation = e.elev
 	e.enableTTY()
 	offlineConfig := filepath.Join(e.root, "offline.json")

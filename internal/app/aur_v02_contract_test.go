@@ -1105,7 +1105,7 @@ func TestV02ContractAURBuildNetworkConsentOrdering(t *testing.T) {
 		}
 		if consent.Schema != opsjournal.ConsentSchema ||
 			consent.ConsentKind != opsjournal.ConsentAURBuildNetwork ||
-			consent.ConsentRef != ref || consent.Actor != "uid:1000" ||
+			consent.ConsentRef != ref || consent.Actor != fmt.Sprintf("uid:%d", e.euid) ||
 			!consent.TTYAttested || !consent.CreatedAt.Equal(fixedNow) {
 			t.Fatalf("consent record=%+v", consent)
 		}

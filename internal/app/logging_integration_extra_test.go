@@ -564,8 +564,8 @@ func TestExtraLoggingEligibleSuccessMatrix(t *testing.T) {
 			if cfg.Now == nil || cfg.Euid == nil {
 				t.Fatalf("logger factory config missing Now/Euid: %+v", cfg)
 			}
-			if cfg.Now().Unix() != fixedNow.Unix() || cfg.Euid() != 1000 {
-				t.Fatalf("logger factory config Now/Euid = %v/%d", cfg.Now(), cfg.Euid())
+			if cfg.Now().Unix() != fixedNow.Unix() || cfg.Euid() != os.Geteuid() {
+				t.Fatalf("logger factory config Now/Euid = %v/%d, want Unix=%d Euid=%d", cfg.Now(), cfg.Euid(), fixedNow.Unix(), os.Geteuid())
 			}
 		})
 	}

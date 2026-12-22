@@ -225,7 +225,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		elev:   &fakeElevation{},
 		aur:    &fakeAUR{},
 		gpg:    &fakeGPG{},
-		euid:   1000,
+		euid:   os.Geteuid(),
 	}
 	home := filepath.Join(root, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {

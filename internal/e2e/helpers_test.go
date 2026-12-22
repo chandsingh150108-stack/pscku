@@ -300,7 +300,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		elev:   &fakeElevation{},
 		aur:    &fakeAUR{},
 		gpg:    &fakeGPG{},
-		euid:   1000,
+		euid:   os.Geteuid(),
 	}
 	e.env = map[string]string{
 		"HOME":            home,

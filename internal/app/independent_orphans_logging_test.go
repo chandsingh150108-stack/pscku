@@ -415,8 +415,8 @@ func TestIndependentOrphanLoggingSuccessExactFourEvents(t *testing.T) {
 	if cfgSeen.Euid == nil {
 		t.Fatalf("logger config euid seam is nil")
 	}
-	if got := cfgSeen.Euid(); got != 1000 {
-		t.Fatalf("logger config euid seam = %d, want 1000", got)
+	if got, want := cfgSeen.Euid(), os.Geteuid(); got != want {
+		t.Fatalf("logger config euid seam = %d, want %d", got, want)
 	}
 
 	recs := sink.records(t)
@@ -473,11 +473,11 @@ func TestIndependentOrphanLoggingIneligibleUsageHelpVersionAndGates(t *testing.T
 			argv []string
 			euid int
 		}{
-			{"help", []string{"--json", "help"}, 1000},
-			{"help remove", []string{"--json", "help", "remove"}, 1000},
-			{"remove help", []string{"--json", "remove", "--help"}, 1000},
-			{"remove orphans help", []string{"--json", "remove", "--orphans", "--help"}, 1000},
-			{"version", []string{"--json", "version"}, 1000},
+			{"help", []string{"--json", "help"}, os.Geteuid()},
+			{"help remove", []string{"--json", "help", "remove"}, os.Geteuid()},
+			{"remove help", []string{"--json", "remove", "--help"}, os.Geteuid()},
+			{"remove orphans help", []string{"--json", "remove", "--orphans", "--help"}, os.Geteuid()},
+			{"version", []string{"--json", "version"}, os.Geteuid()},
 			{"root help ignored", []string{"--json", "remove", "--orphans", "--help"}, 0},
 			{"version at euid 0", []string{"--json", "version"}, 0},
 		}

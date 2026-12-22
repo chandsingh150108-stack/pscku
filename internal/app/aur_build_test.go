@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -677,7 +678,7 @@ func TestAURBuildNetworkConsentFlows(t *testing.T) {
 			t.Fatalf("load consent: %v", err)
 		}
 		if consent.Schema != opsjournal.ConsentSchema || consent.ConsentKind != opsjournal.ConsentAURBuildNetwork ||
-			consent.Actor != "uid:1000" || !consent.TTYAttested ||
+			consent.Actor != fmt.Sprintf("uid:%d", e.euid) || !consent.TTYAttested ||
 			!consent.CreatedAt.Equal(fixedNow) {
 			t.Fatalf("consent record = %+v", consent)
 		}
