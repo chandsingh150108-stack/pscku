@@ -26,10 +26,46 @@ import (
 const runnerHelperMarker = "__pscku_bwrap_runner_helper__"
 
 func TestMain(m *testing.M) {
+	sanitizeInheritedFDs()
 	if len(os.Args) > 1 && os.Args[1] == runnerHelperMarker {
 		os.Exit(runRunnerHelperProcess(os.Args[2:]))
 	}
 	os.Exit(m.Run())
+}
+
+// sanitizeInheritedFDs marks every inherited file descriptor above stdio as
+// close-on-exec. CI runners can leak non-CLOEXEC descriptors into the test
+// process; without this, helper children re-exec the test binary and inherit
+// those descriptors, failing the strict fd contract assertions.
+func sanitizeInheritedFDs() {
+	// Use raw syscalls rather than os.Open/os.ReadDir: opening a file via the
+	// os package can initialize the Go runtime netpoll and add eventpoll/eventfd
+	// descriptors to the helper child, defeating the strict fd assertions.
+	dirFD, err := syscall.Open("/proc/self/fd", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(dirFD)
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := syscall.Getdents(dirFD, buf)
+		if err != nil || n <= 0 {
+			return
+		}
+		var names []string
+		_, _, names = syscall.ParseDirent(buf[:n], -1, nil)
+		for _, name := range names {
+			fd, err := strconv.Atoi(name)
+			if err != nil || fd <= 2 || fd == dirFD {
+				continue
+			}
+			flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+			if errno != 0 {
+				continue
+			}
+			_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, flags|syscall.FD_CLOEXEC)
+		}
+	}
 }
 
 func runRunnerHelperProcess(args []string) int {
