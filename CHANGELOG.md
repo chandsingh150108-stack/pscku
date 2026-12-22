@@ -8,6 +8,24 @@ verification results for the current v0.5.0 line are in
 [`docs/release/v0.2.0.md`](docs/release/v0.2.0.md), and
 [`docs/release/v0.1.0.md`](docs/release/v0.1.0.md).
 
+## [Unreleased]
+
+### Added
+
+- Added a root `LICENSE` containing the canonical GNU General Public License,
+  version 2 only (`GPL-2.0-only`), and a `License` section in `README.md`.
+  `docs/research/licensing.md` records the current GPL-2.0-only repository
+  status while preserving historical unlicensed-posture research as historical
+  and informational.
+
+### Fixed
+
+- Post-v0.5.0 Go 1.23 compatibility: bracketed IPv6 URL validation in
+  `internal/external` and dual-gofmt formatting compatibility for CI checks.
+- Post-v0.5.0 CI test environment portability: ownership fixtures derived from
+  the current euid, inherited-fd sanitization in the build sandbox test
+  `TestMain`, and inode-pinning for log-management identity-drift fixtures.
+
 ## [0.5.0]
 
 This release adds the unprivileged protected-root orphan cleanup mode

@@ -552,3 +552,7 @@ expectations.
   [`docs/design/cli-contract.md`](docs/design/cli-contract.md): broader design
   contracts and rationale, with status headers describing version
   qualifications.
+
+## License
+
+pscku is licensed under the GNU General Public License, version 2 only (GPL-2.0-only). See [`LICENSE`](LICENSE) for the full license text.

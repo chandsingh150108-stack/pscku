@@ -32,6 +32,7 @@ var v05ReleaseChangedDocs = []string{
 	"README.md",
 	"CHANGELOG.md",
 	"docs/usage.md",
+	"docs/research/licensing.md",
 	"docs/research/remove-orphans.md",
 	"docs/release/v0.5.0.md",
 	"docs/design/cli-contract.md",
@@ -218,6 +219,24 @@ func TestV05OrphansReleaseDocsVersion(t *testing.T) {
 				t.Fatalf("version/help created %s (err=%v)", path, err)
 			}
 		}
+	})
+
+	t.Run("repository license", func(t *testing.T) {
+		license := v05ReleaseReadFile(t, filepath.Join(root, "LICENSE"))
+		v05ReleaseRequireTokens(t, "LICENSE", license,
+			"GNU GENERAL PUBLIC LICENSE",
+			"Version 2, June 1991",
+			"TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION",
+			"How to Apply These Terms to Your New Programs",
+		)
+		if !strings.HasSuffix(license, "\n") {
+			t.Errorf("LICENSE missing final newline")
+		}
+		readme := v05ReleaseReadFile(t, filepath.Join(root, "README.md"))
+		v05ReleaseRequireTokens(t, "README.md", readme,
+			"GPL-2.0-only",
+			"[`LICENSE`](LICENSE)",
+		)
 	})
 
 	t.Run("release notes and changed documentation tokens", func(t *testing.T) {
@@ -496,6 +515,8 @@ func TestV05OrphansReleaseDocsVersion(t *testing.T) {
 					"unchanged",
 					"policy.root_execution_denied",
 					"policy.root_override_denied",
+					"GPL-2.0-only",
+					"[`LICENSE`](LICENSE)",
 				},
 				absent: []string{
 					"internal/e2e/external_v02_contract_test.go",
